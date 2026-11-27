@@ -87,6 +87,8 @@ pub struct App {
     /// Thinking level sent as reasoning_effort, and the optional budget.
     pub thinking_level: crate::thinking::Level,
     pub thinking_budget: Option<u32>,
+    /// Where the base system prompt came from (for /system).
+    pub system_sources: crate::system_prompt::Sources,
     /// `ultrathink` in the current user turn: max level until the next one.
     pub turn_ultrathink: bool,
     /// Streaming reasoning (from the reasoning field) is open in the buffer.
@@ -102,7 +104,7 @@ pub struct App {
     pub subagent_call_id: Option<String>,
     pub bg_tasks: BackgroundTaskManager,
     #[allow(dead_code)]
-    project_dir: PathBuf,
+    pub(crate) project_dir: PathBuf,
     pub memory: Option<Arc<crate::memory::MemoryService>>,
     pub memory_session_id: Option<i64>,
     pub memory_disabled_reason: Option<String>,
@@ -202,39 +204,16 @@ impl App {
 
         let mut conversation = Vec::new();
 
-        // Core system prompt: instruct the model to act as a coding agent
-        // that uses its tools directly rather than explaining steps to the user.
-        let cwd = project_dir.display();
-        let system_prompt = format!(
-            "You are an expert software engineer working as a CLI coding assistant. \
-             You have access to tools that let you interact with the user's system: \
-             shell (run commands), read_file, write_file, edit_file, list_files, \
-             todo (track tasks), and subagent (spawn parallel workers).\n\n\
-             CRITICAL RULES:\n\
-             - ALWAYS use your tools to accomplish tasks. Do NOT tell the user to run \
-               commands themselves — execute them directly with the shell tool.\n\
-             - When asked to create files or projects, use shell and write_file to do it.\n\
-             - When asked to modify code, use read_file to see it, then edit_file or \
-               write_file to change it.\n\
-             - For multi-step tasks, use the todo tool to create a plan, then execute \
-               each step, marking items complete as you go.\n\
-             - Be concise in your text responses. Let tool outputs speak for themselves.\n\
-             - The working directory is: {cwd}\n\
-             - Every shell command runs in a NEW sh -c subprocess from {cwd}.\n\
-             - cd has no effect on subsequent commands — use 'cd /path && cmd' in ONE command.\n\
-             - You can run multiple tool calls in sequence — after each tool result you \
-               will get a chance to call more tools or respond to the user.\n\n\
-             SHELL COMMANDS MUST BE NON-INTERACTIVE:\n\
-             - stdin is /dev/null — commands cannot prompt for input.\n\
-             - Always use flags that skip confirmation prompts:\n\
-               npm: --yes or -y (e.g. 'npm init -y', 'npx --yes create-vite')\n\
-               apt: -y\n\
-               pip: --yes or use pip install directly\n\
-               git: --no-edit where applicable\n\
-               rm: use -f when deletion is intended\n\
-             - For commands that might prompt, pipe 'yes |' or use CI=true.\n\
-             - Never run interactive editors (vim, nano) — use write_file/edit_file instead."
+        // Base system prompt from SYSTEM.md (see system_prompt.rs for the
+        // lookup order); the built-in default is src/prompts/SYSTEM.md.
+        let config_root = dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config"));
+        let loaded = crate::system_prompt::load(
+            &project_dir,
+            &config_root,
+            config.defaults.system_prompt_file.as_deref(),
         );
+        let system_prompt = loaded.text;
+        let system_sources = loaded.sources;
         conversation.push(Message {
             role: "system".into(),
             content: Some(system_prompt),
@@ -346,6 +325,7 @@ impl App {
             last_summary: None,
             thinking_level,
             thinking_budget,
+            system_sources,
             turn_ultrathink: false,
             tool_output_dir: None,
             reasoning_open: false,
@@ -708,6 +688,10 @@ impl App {
                 self.messages
                     .push(ChatEntry::System("Conversation cleared.".into()));
             }
+            "/system" => {
+                let text = self.handle_system_command(arg);
+                self.messages.push(ChatEntry::System(text));
+            }
             "/context" if arg == Some("summary") => {
                 let text = match self.last_summary {
                     Some(ref s) => format!("Last compaction summary:\n\n{s}"),
@@ -855,7 +839,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|init [project]|reload] — system prompt source (SYSTEM.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
                 ));
             }
             other => {

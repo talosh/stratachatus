@@ -10,6 +10,7 @@ mod mcp;
 mod memory;
 mod skills;
 mod subagent;
+mod system_prompt;
 mod thinking;
 mod tools;
 mod ui;

@@ -137,6 +137,117 @@ impl App {
         }
     }
 
+    /// `/system`, `/system show`, `/system init [project]`, `/system reload`.
+    pub fn handle_system_command(&mut self, arg: Option<&str>) -> String {
+        use crate::system_prompt as sp;
+        let config_root =
+            dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from("~/.config"));
+        let mut words = arg.unwrap_or("").split_whitespace();
+        match (words.next(), words.next()) {
+            (None, _) => {
+                let s = &self.system_sources;
+                let base = match &s.base {
+                    Some(p) => p.display().to_string(),
+                    None => "built-in default".into(),
+                };
+                let mut out = format!("System prompt: {base}");
+                for p in &s.appended {
+                    out.push_str(&format!("\n  + {}", p.display()));
+                }
+                if let Some(p) = &s.missing_override {
+                    out.push_str(&format!(
+                        "\n  ! system_prompt_file {} not found or empty; ignored",
+                        p.display()
+                    ));
+                }
+                let tokens = self.conversation.first().map_or(0, compact::est_tokens);
+                out.push_str(&format!(
+                    "\n  ≈{} tokens\n\nLookup (first found replaces the built-in):\n  \
+                     1. [defaults] system_prompt_file\n  2. {}\n  3. {}\n  \
+                     APPEND_SYSTEM.md next to either is appended.\n  \
+                     Placeholders: {{{{cwd}}}} {{{{date}}}} {{{{os}}}} {{{{shell}}}}\n\n  \
+                     /system show · /system init [project] · /system reload",
+                    short(tokens),
+                    sp::project_dir(&self.project_dir)
+                        .join(sp::FILE_NAME)
+                        .display(),
+                    sp::global_dir(&config_root).join(sp::FILE_NAME).display(),
+                ));
+                out
+            }
+            (Some("show"), _) => match self.conversation.first() {
+                Some(m) if m.role == "system" => m.content.clone().unwrap_or_default(),
+                _ => "No system prompt in the conversation.".into(),
+            },
+            (Some("init"), scope) => {
+                let dir = match scope {
+                    Some("project") => sp::project_dir(&self.project_dir),
+                    None | Some("global") => sp::global_dir(&config_root),
+                    Some(other) => {
+                        return format!("/system init: unknown scope '{other}' (global|project)");
+                    }
+                };
+                match sp::init(&dir) {
+                    Ok(p) => format!(
+                        "Wrote the built-in prompt to {}. Edit it, then /system reload.",
+                        p.display()
+                    ),
+                    Err(e) => format!("/system init: {e}"),
+                }
+            }
+            (Some("reload"), _) => {
+                if self.waiting_for_response || self.compaction.is_some() {
+                    return "Busy: wait for the current reply to finish, then /system reload."
+                        .into();
+                }
+                let loaded = sp::load(
+                    &self.project_dir,
+                    &config_root,
+                    self.config.defaults.system_prompt_file.as_deref(),
+                );
+                let changed = match self.conversation.first_mut() {
+                    Some(m) if m.role == "system" => {
+                        let changed = m.content.as_deref() != Some(loaded.text.as_str());
+                        m.content = Some(loaded.text);
+                        changed
+                    }
+                    _ => {
+                        self.conversation.insert(
+                            0,
+                            crate::api::types::Message {
+                                role: "system".into(),
+                                content: Some(loaded.text),
+                                tool_calls: None,
+                                tool_call_id: None,
+                                reasoning_content: None,
+                            },
+                        );
+                        true
+                    }
+                };
+                self.system_sources = loaded.sources;
+                let from = match &self.system_sources.base {
+                    Some(p) => p.display().to_string(),
+                    None => "built-in default".into(),
+                };
+                if !changed {
+                    format!("System prompt unchanged ({from}).")
+                } else if self.conversation.len() > 1 {
+                    format!(
+                        "System prompt reloaded from {from}. The next request re-reads the \
+                         whole conversation (the server's prompt cache starts at the system \
+                         prompt)."
+                    )
+                } else {
+                    format!("System prompt reloaded from {from}.")
+                }
+            }
+            (Some(other), _) => {
+                format!("/system: unknown subcommand '{other}' (show|init|reload)")
+            }
+        }
+    }
+
     /// Cap one tool output for the conversation. Over the limit, the head
     /// and tail are kept and the full text is saved under `tool_output_dir`
     /// with instructions for reading the rest.

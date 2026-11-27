@@ -38,6 +38,10 @@ pub struct DefaultsConfig {
     /// Thinking token budget at start (strata/llama.cpp).
     #[serde(default)]
     pub reasoning_budget_tokens: Option<u32>,
+    /// Base system prompt file; replaces .llama-chat/SYSTEM.md,
+    /// ~/.config/llama-chat/SYSTEM.md and the built-in prompt.
+    #[serde(default)]
+    pub system_prompt_file: Option<String>,
 }
 
 fn default_server() -> String {
@@ -58,6 +62,7 @@ impl Default for DefaultsConfig {
             show_thinking: default_show_thinking(),
             reasoning_effort: None,
             reasoning_budget_tokens: None,
+            system_prompt_file: None,
         }
     }
 }
