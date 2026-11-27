@@ -31,6 +31,9 @@ pub struct App {
     pub pattern_input: Option<String>,
     pub yolo: bool,
     pub should_quit: bool,
+    /// End-of-session memory extraction started by /exit or /quit; main()
+    /// waits for it (up to `memory.extraction_timeout_secs`) before exiting.
+    pub exit_task: Option<tokio::task::JoinHandle<()>>,
     pub show_thinking: bool,
 
     pub config: AppConfig,
@@ -232,6 +235,7 @@ impl App {
             pattern_input: None,
             yolo: false,
             should_quit: false,
+            exit_task: None,
             show_thinking: config.defaults.show_thinking,
             config,
             theme,
@@ -409,13 +413,11 @@ impl App {
                     let svc = svc.clone();
                     let api = self.api_client.clone();
                     let model = self.active_model.clone();
-                    tokio::spawn(async move {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
-                            svc.extract_session(&api, sid, model),
-                        )
-                        .await;
-                    });
+                    // Kept (not detached): the runtime shuts down as soon as main()
+                    // returns, which used to cancel this before it ever ran.
+                    self.exit_task = Some(tokio::spawn(async move {
+                        let _ = svc.extract_session(&api, sid, model).await;
+                    }));
                 }
                 self.should_quit = true;
             }

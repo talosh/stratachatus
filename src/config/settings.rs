@@ -100,6 +100,9 @@ pub struct MemoryConfig {
     /// (query, saved memory) is truncated for its vector only.
     #[serde(default)]
     pub embed_max_chars: usize,
+    /// Seconds /exit and /quit wait for end-of-session extraction to finish.
+    #[serde(default = "default_extraction_timeout")]
+    pub extraction_timeout_secs: u64,
 }
 
 fn default_embedding_server() -> String {
@@ -120,6 +123,9 @@ fn default_chunk_words() -> usize {
 fn default_chunk_overlap() -> usize {
     50
 }
+fn default_extraction_timeout() -> u64 {
+    10
+}
 
 impl Default for MemoryConfig {
     fn default() -> Self {
@@ -133,6 +139,7 @@ impl Default for MemoryConfig {
             chunk_words: default_chunk_words(),
             chunk_overlap: default_chunk_overlap(),
             embed_max_chars: 0,
+            extraction_timeout_secs: default_extraction_timeout(),
         }
     }
 }
