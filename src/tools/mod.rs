@@ -43,8 +43,12 @@ impl ToolRegistry {
         self.tools.insert(tool.name().into(), tool);
     }
 
+    /// Sorted by name: HashMap order differs per process, and the tool list
+    /// is part of the prompt prefix the server caches.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.values().map(|t| t.to_definition()).collect()
+        let mut defs: Vec<_> = self.tools.values().map(|t| t.to_definition()).collect();
+        defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+        defs
     }
 
     pub fn tool_count(&self) -> usize {

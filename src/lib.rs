@@ -8,3 +8,4 @@ pub mod line_edit;
 pub mod memory;
 pub mod system_prompt;
 pub mod thinking;
+pub mod web;

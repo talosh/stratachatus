@@ -300,6 +300,14 @@ async fn execute_tool_directly(
             Ok(o) => (o, true),
             Err(e) => (e.to_string(), false),
         },
+        crate::web::RESEARCH => (
+            "research is not available inside background subagents".into(),
+            false,
+        ),
+        name if crate::web::handles(name) => match crate::web::execute(name, arguments).await {
+            Ok(o) => (o, true),
+            Err(e) => (format!("{e:#}"), false),
+        },
         name if name.starts_with("mcp_") => {
             if let Some((server_name, real_tool_name)) = mcp_tool_map.get(name) {
                 if let Some(server) = mcp_servers.get(server_name) {

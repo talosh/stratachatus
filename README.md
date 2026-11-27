@@ -244,6 +244,64 @@ and at most a quarter of the compaction threshold) keeps its head and tail in th
 conversation; the full output is saved to `~/.cache/llama-chat/tool-output/`
 (newest 200 kept) and the model is told how to read the rest with `sed`/`grep`.
 
+### Web tools
+
+Three built-in tools, offered to the model automatically:
+
+| Tool | What it does | Permission |
+|---|---|---|
+| `web_search` | Search; returns titles, URLs, snippets | runs without asking |
+| `web_fetch` | Read a page as markdown: main article extracted (readability), converted with htmd, returned in chunks of `fetch_chunk_chars` with a `start=` to continue; pages cached for an hour | runs without asking |
+| `research` | Hand a hard question to an external agent CLI (Claude Code or Codex) that searches and reads the web itself and returns a sourced report (1–10 min) | asks every time; max calls per session |
+
+Fetched text and reports are wrapped in `<web_page>` / `<research_report>`
+tags marked as untrusted data. Reports are saved in
+`~/.cache/llama-chat/research/`, pages in `~/.cache/llama-chat/web/`.
+Test a tool without the model: `cargo run --example webtool -- web_search '{"query":"ratatui"}'`.
+
+**Search backends**, tried in order until one returns results:
+
+- `searxng`: a local [SearXNG](https://docs.searxng.org/) instance (free, no key;
+  needs `search.formats: [html, json]` in its settings).
+- `exa`, `tavily`, `brave`: used only when a key is configured (or
+  `EXA_API_KEY` / `TAVILY_API_KEY` / `BRAVE_API_KEY` is set).
+
+**Page fallback:** `fetch_fallback = "jina"` sends pages that extract to almost
+nothing (JavaScript-only sites) and PDFs to [Jina Reader](https://jina.ai/reader)
+(keyless: 20 requests/min; the URL leaves your machine). Off by default.
+
+**Research backends**, both run from an empty scratch directory with no project
+files:
+
+- `claude`: `claude -p` limited to WebSearch/WebFetch, no MCP servers, no user
+  or project settings, no saved session. Uses your Claude subscription.
+- `codex`: `codex --search exec` with its shell, apps/connectors, plugins, image,
+  browser and computer tools disabled, read-only, user config ignored. Uses your
+  ChatGPT subscription. (On Linux Codex warns when bubblewrap cannot create user
+  namespaces; its shell is disabled here, so that sandbox is not relied on.)
+
+```toml
+[web]
+enabled = true
+search_backends = ["searxng", "exa", "tavily", "brave"]
+searxng_url = "http://127.0.0.1:8888"
+# exa_api_key = "..."   tavily_api_key = "..."   brave_api_key = "..."
+max_results = 8
+fetch_chunk_chars = 20000
+fetch_max_bytes = 5000000
+timeout_secs = 20
+cache_ttl_secs = 3600
+fetch_fallback = "none"   # or "jina"
+
+[research]
+backends = ["claude", "codex"]   # first one installed is the default
+# claude_model = "sonnet"   codex_model = "..."
+timeout_secs = 600
+max_calls_per_session = 10
+```
+
+`/tools` lists the active tools, backends, and the size of the tool definitions.
+
 ### System prompt
 
 The system prompt is a markdown file, `SYSTEM.md`. The first one found is used:

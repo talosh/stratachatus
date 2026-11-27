@@ -14,6 +14,7 @@ mod system_prompt;
 mod thinking;
 mod tools;
 mod ui;
+mod web;
 
 use std::io;
 use std::path::PathBuf;
@@ -46,6 +47,13 @@ async fn main() -> Result<()> {
 
     let config = AppConfig::load(&config_dir.join("config.toml"))?;
     let mcp_config = McpConfig::load(&config_dir.join("mcp.json"))?;
+    crate::web::init(
+        config.web.clone(),
+        config.research.clone(),
+        dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("llama-chat"),
+    );
 
     let project_dir = std::env::current_dir()?;
     let (memory, memory_disabled_reason) = if config.memory.enabled {

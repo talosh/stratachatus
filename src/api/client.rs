@@ -85,7 +85,7 @@ impl ApiClient {
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
         let url = format!("{}/chat/completions", self.server.url);
-        let mut req = self.http.post(&url).json(&request);
+        let mut req = self.http.post(&url).json(&request_body(&request)?);
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
@@ -146,6 +146,18 @@ impl ApiClient {
     }
 }
 
+/// The JSON body for a chat request. Streaming requests ask for the usage
+/// chunk explicitly (OpenAI `stream_options.include_usage`); strata usually
+/// sends it anyway, but once in a tool loop it did not and the context gauge
+/// went stale. Not part of the rendered prompt, so the cache is unaffected.
+pub fn request_body(request: &crate::api::types::ChatRequest) -> Result<serde_json::Value> {
+    let mut body = serde_json::to_value(request)?;
+    if request.stream {
+        body["stream_options"] = serde_json::json!({"include_usage": true});
+    }
+    Ok(body)
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Token(String),
@@ -158,6 +170,25 @@ pub enum StreamEvent {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn streaming_body_requests_usage() {
+        let mut r = crate::api::types::ChatRequest {
+            model: "m".into(),
+            messages: vec![],
+            stream: true,
+            tools: None,
+            think: false,
+            max_tokens: None,
+            chat_template_kwargs: None,
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
+        };
+        let b = request_body(&r).unwrap();
+        assert_eq!(b["stream_options"]["include_usage"], true);
+        r.stream = false;
+        assert!(request_body(&r).unwrap().get("stream_options").is_none());
+    }
     use super::*;
 
     #[test]

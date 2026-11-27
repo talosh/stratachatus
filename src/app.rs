@@ -191,7 +191,7 @@ impl App {
         tool_registry.register(Box::new(BgRunTool));
         tool_registry.register(Box::new(BgStatusTool));
         tool_registry.register(Box::new(BgCancelTool));
-        let tool_count = tool_registry.tool_count() + 4; // +3 todo + 1 subagent
+        let tool_count = tool_registry.tool_count() + 4 + crate::web::definitions().len(); // +3 todo + 1 subagent + web
 
         let permissions = PermissionManager::load(&project_dir);
 
@@ -296,6 +296,8 @@ impl App {
                 "todo_complete",
                 "wipe_todo",
                 "subagent",
+                crate::web::WEB_SEARCH,
+                crate::web::WEB_FETCH,
             ]
             .iter()
             .map(|s| s.to_string())
@@ -779,14 +781,43 @@ impl App {
                 }
             }
             "/tools" => {
+                let names = |defs: Vec<ToolDefinition>| {
+                    defs.into_iter()
+                        .map(|d| d.function.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 let mut lines = vec![format!(
-                    "Built-in tools: {}",
-                    self.tool_registry.tool_count()
+                    "Built-in: {}",
+                    names(self.tool_registry.definitions())
                 )];
-                if !self.mcp_tool_defs.is_empty() {
-                    lines.push(format!("MCP tools: {}", self.mcp_tool_defs.len()));
+                let web = crate::web::definitions();
+                if !web.is_empty() {
+                    lines.push(format!("Web: {}", names(web)));
+                    let s = crate::web::setup();
+                    lines.push(format!(
+                        "  search backends: {} · fetch fallback: {}",
+                        s.web.search_backends.join(" → "),
+                        s.web.fetch_fallback
+                    ));
+                    if !s.research_backends.is_empty() {
+                        lines.push(format!(
+                            "  research backends: {} (asks permission; {} calls/session max)",
+                            s.research_backends.join(", "),
+                            s.research.max_calls_per_session
+                        ));
+                    }
                 }
-                lines.push("Todo tools: todo, todo_complete, wipe_todo".into());
+                if !self.mcp_tool_defs.is_empty() {
+                    lines.push(format!("MCP: {}", names(self.mcp_tool_defs.clone())));
+                }
+                lines.push("Todo: todo, todo_complete, wipe_todo · Subagents: subagent".into());
+                let tokens = serde_json::to_string(&self.all_tool_definitions())
+                    .map_or(0, |j| crate::compact::est_text_tokens(&j));
+                lines.push(format!(
+                    "Tool definitions: ≈{} tokens per request (cached by the server)",
+                    crate::api::context::short(tokens)
+                ));
                 self.messages.push(ChatEntry::System(lines.join("\n")));
             }
             "/skills" => {
@@ -1580,6 +1611,7 @@ impl App {
                             .collect();
 
                         let mut tool_defs = self.tool_registry.definitions();
+                        tool_defs.extend(crate::web::definitions());
                         tool_defs.extend(self.mcp_tool_defs.clone());
                         tool_defs.extend(self.todo_tool_definitions());
                         tool_defs.push(crate::subagent::tool_definition());
@@ -1811,6 +1843,7 @@ impl App {
                 "write_file" => WriteFileTool.execute(&arguments).await,
                 "edit_file" => EditFileTool.execute(&arguments).await,
                 "list_files" => ListFilesTool.execute(&arguments).await,
+                name if crate::web::handles(name) => crate::web::execute(name, &arguments).await,
                 _ => Err(anyhow::anyhow!("unknown tool")),
             };
             match result {
@@ -1967,6 +2000,7 @@ impl App {
             "subagent" => match crate::subagent::parse_args(&arguments) {
                 Ok(args) => {
                     let mut all_tool_defs = self.tool_registry.definitions();
+                    all_tool_defs.extend(crate::web::definitions());
                     all_tool_defs.extend(self.mcp_tool_defs.clone());
 
                     let server = self.api_client.server().clone();
@@ -2042,24 +2076,25 @@ impl App {
                 let tool_name_clone = tool_name.clone();
                 tokio::spawn(async move {
                     let result = tokio::select! {
-                        res = async {
-                            match tool_name_clone.as_str() {
-                                "read_file" => ReadFileTool.execute(&arguments).await,
-                                "write_file" => WriteFileTool.execute(&arguments).await,
-                                "edit_file" => EditFileTool.execute(&arguments).await,
-                                "list_files" => ListFilesTool.execute(&arguments).await,
-                                _ => Err(anyhow::anyhow!("Unknown tool '{}' for background execution", tool_name_clone)),
+                            res = async {
+                                match tool_name_clone.as_str() {
+                                    "read_file" => ReadFileTool.execute(&arguments).await,
+                                    "write_file" => WriteFileTool.execute(&arguments).await,
+                                    "edit_file" => EditFileTool.execute(&arguments).await,
+                                    "list_files" => ListFilesTool.execute(&arguments).await,
+                    name if crate::web::handles(name) => crate::web::execute(name, &arguments).await,
+                                    _ => Err(anyhow::anyhow!("Unknown tool '{}' for background execution", tool_name_clone)),
+                                }
+                            } => {
+                                match res {
+                                    Ok(output) => (output, true),
+                                    Err(e) => (e.to_string(), false),
+                                }
                             }
-                        } => {
-                            match res {
-                                Ok(output) => (output, true),
-                                Err(e) => (e.to_string(), false),
+                            _ = abort_rx => {
+                                ("(cancelled)".to_string(), false)
                             }
-                        }
-                        _ = abort_rx => {
-                            ("(cancelled)".to_string(), false)
-                        }
-                    };
+                        };
                     let _ = tx.send(AppEvent::BackgroundTaskDone {
                         label,
                         result: result.0,
@@ -2406,6 +2441,7 @@ impl App {
                 "write_file" => WriteFileTool.execute(&arguments).await,
                 "edit_file" => EditFileTool.execute(&arguments).await,
                 "list_files" => ListFilesTool.execute(&arguments).await,
+                name if crate::web::handles(name) => crate::web::execute(name, &arguments).await,
                 _ => Err(anyhow::anyhow!("unknown tool")),
             };
             match result {
@@ -2472,6 +2508,7 @@ impl App {
     fn start_subagent_streaming(&mut self, index: usize) {
         let state = &self.subagent_states[index];
         let mut tool_defs = self.tool_registry.definitions();
+        tool_defs.extend(crate::web::definitions());
         tool_defs.extend(self.mcp_tool_defs.clone());
         tool_defs.extend(self.todo_tool_definitions());
         tool_defs.push(crate::subagent::tool_definition());
@@ -2883,7 +2920,7 @@ mod app_tests {
         let mut app = test_app();
         app.handle_slash_command("/tools");
         assert!(
-            matches!(&app.messages[0], ChatEntry::System(s) if s.contains("Built-in tools: 8") && s.contains("Todo tools:"))
+            matches!(&app.messages[0], ChatEntry::System(s) if s.contains("Built-in: bg_cancel, bg_run") && s.contains("Web: web_search, web_fetch") && s.contains("Todo: todo"))
         );
     }
 
@@ -2901,8 +2938,8 @@ mod app_tests {
         app.handle_slash_command("/tools");
         match &app.messages[0] {
             ChatEntry::System(s) => {
-                assert!(s.contains("Built-in tools:"));
-                assert!(s.contains("MCP tools: 1"));
+                assert!(s.contains("Built-in:"));
+                assert!(s.contains("MCP: mcp_test"));
             }
             _ => panic!("Expected System message"),
         }
@@ -3712,7 +3749,8 @@ mod app_tests {
         assert!(app.streaming_buffer.is_empty());
         assert_eq!(app.active_model, "llama3:8b");
         assert_eq!(app.active_server_name, "Local Ollama");
-        assert_eq!(app.tool_count, 12); // 8 built-in + 3 todo + 1 subagent
+        // 8 built-in + 3 todo + 1 subagent + web tools (research only if claude/codex is installed)
+        assert_eq!(app.tool_count, 12 + crate::web::definitions().len());
         assert!(!app.should_quit);
         assert!(!app.yolo);
         assert!(app.pending_permission.is_none());

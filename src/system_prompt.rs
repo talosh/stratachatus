@@ -57,10 +57,14 @@ pub fn render(template: &str, project: &Path) -> String {
 }
 
 fn today() -> String {
-    // Days since the epoch -> civil date (Howard Hinnant's algorithm), UTC.
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs()) as i64;
+    date_of(secs)
+}
+
+/// Unix seconds -> "YYYY-MM-DD" (UTC), Howard Hinnant's civil-from-days.
+pub fn date_of(secs: i64) -> String {
     let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -114,6 +118,13 @@ mod tests {
         assert!(load(&project, &config).is_none());
         std::fs::write(config.join("llama-chat").join(FILE_NAME), "g").unwrap();
         assert_eq!(load(&project, &config).unwrap().text, "g");
+    }
+
+    #[test]
+    fn known_dates() {
+        assert_eq!(date_of(0), "1970-01-01");
+        assert_eq!(date_of(951_782_400), "2000-02-29");
+        assert_eq!(date_of(1_795_812_278), "2026-11-27");
     }
 
     #[test]

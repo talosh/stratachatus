@@ -288,6 +288,7 @@ impl App {
     /// are rendered into it) stays byte-identical for the server's cache.
     pub(crate) fn all_tool_definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = self.tool_registry.definitions();
+        defs.extend(crate::web::definitions());
         defs.extend(self.mcp_tool_defs.clone());
         defs.extend(self.todo_tool_definitions());
         defs.push(crate::subagent::tool_definition());

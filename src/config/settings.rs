@@ -15,6 +15,10 @@ pub struct AppConfig {
     pub background: BackgroundConfig,
     #[serde(default)]
     pub context: ContextConfig,
+    #[serde(default)]
+    pub web: WebConfig,
+    #[serde(default)]
+    pub research: ResearchConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -158,6 +162,97 @@ impl Default for MemoryConfig {
     }
 }
 
+/// `[web]`: the built-in `web_search` and `web_fetch` tools.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Offer web_search / web_fetch to the model.
+    pub enabled: bool,
+    /// Search backends, tried in order until one returns results:
+    /// "searxng", "exa", "tavily", "brave". Keyed backends without a key
+    /// (config or EXA_API_KEY / TAVILY_API_KEY / BRAVE_API_KEY) are skipped.
+    pub search_backends: Vec<String>,
+    pub searxng_url: String,
+    pub exa_api_key: Option<String>,
+    pub tavily_api_key: Option<String>,
+    pub brave_api_key: Option<String>,
+    /// Default number of search results (the model may ask for 1..=20).
+    pub max_results: usize,
+    /// Characters per web_fetch chunk; the model pages with `start`.
+    pub fetch_chunk_chars: usize,
+    /// Download cap per page.
+    pub fetch_max_bytes: usize,
+    /// HTTP timeout for searches and fetches.
+    pub timeout_secs: u64,
+    /// Fetched pages are cached this long (paging re-reads the cache).
+    pub cache_ttl_secs: u64,
+    /// Second try for pages that extract to almost nothing (JS-only sites)
+    /// or PDFs: "none" or "jina" (r.jina.ai; the URL is sent to Jina).
+    pub fetch_fallback: String,
+    pub jina_api_key: Option<String>,
+    pub user_agent: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            search_backends: vec![
+                "searxng".into(),
+                "exa".into(),
+                "tavily".into(),
+                "brave".into(),
+            ],
+            searxng_url: "http://127.0.0.1:8888".into(),
+            exa_api_key: None,
+            tavily_api_key: None,
+            brave_api_key: None,
+            max_results: 8,
+            fetch_chunk_chars: 20_000,
+            fetch_max_bytes: 5_000_000,
+            timeout_secs: 20,
+            cache_ttl_secs: 3600,
+            fetch_fallback: "none".into(),
+            jina_api_key: None,
+            user_agent: "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+                .into(),
+        }
+    }
+}
+
+/// `[research]`: the `research` tool, which hands a question to an external
+/// agent CLI (Claude Code, Codex) that searches and reads the web itself and
+/// returns a report.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct ResearchConfig {
+    /// Backends in order of preference: "claude", "codex". The first one whose
+    /// binary is found is the default; the model may pick another listed one.
+    /// Empty = no research tool.
+    pub backends: Vec<String>,
+    pub claude_command: String,
+    pub claude_model: Option<String>,
+    pub codex_command: String,
+    pub codex_model: Option<String>,
+    pub timeout_secs: u64,
+    /// Calls allowed per llama-chat session (each one uses your subscription).
+    pub max_calls_per_session: usize,
+}
+
+impl Default for ResearchConfig {
+    fn default() -> Self {
+        Self {
+            backends: vec!["claude".into(), "codex".into()],
+            claude_command: "claude".into(),
+            claude_model: None,
+            codex_command: "codex".into(),
+            codex_model: None,
+            timeout_secs: 600,
+            max_calls_per_session: 10,
+        }
+    }
+}
+
 /// Context compaction: replace older conversation with a model-written
 /// summary, keeping the system prompt and a verbatim tail of recent messages.
 #[derive(Debug, Deserialize, Clone)]
@@ -277,6 +372,8 @@ impl Default for AppConfig {
             memory: MemoryConfig::default(),
             background: BackgroundConfig::default(),
             context: ContextConfig::default(),
+            web: WebConfig::default(),
+            research: ResearchConfig::default(),
         }
     }
 }
