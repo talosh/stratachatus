@@ -137,114 +137,89 @@ impl App {
         }
     }
 
-    /// `/system`, `/system show`, `/system init [project]`, `/system reload`.
+    /// `/system`, `/system show`, `/system reload`.
     pub fn handle_system_command(&mut self, arg: Option<&str>) -> String {
         use crate::system_prompt as sp;
         let config_root =
             dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from("~/.config"));
-        let mut words = arg.unwrap_or("").split_whitespace();
-        match (words.next(), words.next()) {
-            (None, _) => {
-                let s = &self.system_sources;
-                let base = match &s.base {
-                    Some(p) => p.display().to_string(),
-                    None => "built-in default".into(),
-                };
-                let mut out = format!("System prompt: {base}");
-                for p in &s.appended {
-                    out.push_str(&format!("\n  + {}", p.display()));
+        let [project_file, global_file] = sp::candidates(&self.project_dir, &config_root);
+        let lookup = format!(
+            "Lookup (first found is used, none = no system prompt):\n  1. {}\n  2. {}\n  \
+             Placeholders: {{{{cwd}}}} {{{{date}}}} {{{{os}}}} {{{{shell}}}}\n  \
+             /system show · /system reload",
+            project_file.display(),
+            global_file.display(),
+        );
+        match arg.map(str::trim).filter(|a| !a.is_empty()) {
+            None => match &self.system_prompt_path {
+                Some(p) => {
+                    let tokens = self.conversation.first().map_or(0, compact::est_tokens);
+                    format!(
+                        "System prompt: {} (≈{} tokens)\n\n{lookup}",
+                        p.display(),
+                        short(tokens)
+                    )
                 }
-                if let Some(p) = &s.missing_override {
-                    out.push_str(&format!(
-                        "\n  ! system_prompt_file {} not found or empty; ignored",
-                        p.display()
-                    ));
-                }
-                let tokens = self.conversation.first().map_or(0, compact::est_tokens);
-                out.push_str(&format!(
-                    "\n  ≈{} tokens\n\nLookup (first found replaces the built-in):\n  \
-                     1. [defaults] system_prompt_file\n  2. {}\n  3. {}\n  \
-                     APPEND_SYSTEM.md next to either is appended.\n  \
-                     Placeholders: {{{{cwd}}}} {{{{date}}}} {{{{os}}}} {{{{shell}}}}\n\n  \
-                     /system show · /system init [project] · /system reload",
-                    short(tokens),
-                    sp::project_dir(&self.project_dir)
-                        .join(sp::FILE_NAME)
-                        .display(),
-                    sp::global_dir(&config_root).join(sp::FILE_NAME).display(),
-                ));
-                out
-            }
-            (Some("show"), _) => match self.conversation.first() {
-                Some(m) if m.role == "system" => m.content.clone().unwrap_or_default(),
-                _ => "No system prompt in the conversation.".into(),
+                None => format!("No system prompt (no SYSTEM.md found).\n\n{lookup}"),
             },
-            (Some("init"), scope) => {
-                let dir = match scope {
-                    Some("project") => sp::project_dir(&self.project_dir),
-                    None | Some("global") => sp::global_dir(&config_root),
-                    Some(other) => {
-                        return format!("/system init: unknown scope '{other}' (global|project)");
-                    }
-                };
-                match sp::init(&dir) {
-                    Ok(p) => format!(
-                        "Wrote the built-in prompt to {}. Edit it, then /system reload.",
-                        p.display()
-                    ),
-                    Err(e) => format!("/system init: {e}"),
-                }
-            }
-            (Some("reload"), _) => {
+            Some("show") => match (&self.system_prompt_path, self.conversation.first()) {
+                (Some(_), Some(m)) => m.content.clone().unwrap_or_default(),
+                _ => "No system prompt (no SYSTEM.md found).".into(),
+            },
+            Some("reload") => {
                 if self.waiting_for_response || self.compaction.is_some() {
                     return "Busy: wait for the current reply to finish, then /system reload."
                         .into();
                 }
-                let loaded = sp::load(
-                    &self.project_dir,
-                    &config_root,
-                    self.config.defaults.system_prompt_file.as_deref(),
-                );
-                let changed = match self.conversation.first_mut() {
-                    Some(m) if m.role == "system" => {
-                        let changed = m.content.as_deref() != Some(loaded.text.as_str());
-                        m.content = Some(loaded.text);
-                        changed
+                let loaded = sp::load(&self.project_dir, &config_root);
+                let had = self.system_prompt_path.is_some();
+                let old = if had {
+                    self.conversation.first().and_then(|m| m.content.clone())
+                } else {
+                    None
+                };
+                let new_text = loaded.as_ref().map(|l| l.text.clone());
+                let changed = old != new_text;
+                match (had, loaded) {
+                    (true, Some(l)) => {
+                        self.conversation[0].content = Some(l.text);
+                        self.system_prompt_path = Some(l.path);
                     }
-                    _ => {
+                    (true, None) => {
+                        self.conversation.remove(0);
+                        self.system_prompt_path = None;
+                    }
+                    (false, Some(l)) => {
                         self.conversation.insert(
                             0,
                             crate::api::types::Message {
                                 role: "system".into(),
-                                content: Some(loaded.text),
+                                content: Some(l.text),
                                 tool_calls: None,
                                 tool_call_id: None,
                                 reasoning_content: None,
                             },
                         );
-                        true
+                        self.system_prompt_path = Some(l.path);
                     }
-                };
-                self.system_sources = loaded.sources;
-                let from = match &self.system_sources.base {
-                    Some(p) => p.display().to_string(),
-                    None => "built-in default".into(),
+                    (false, None) => {}
+                }
+                let state = match &self.system_prompt_path {
+                    Some(p) => format!("from {}", p.display()),
+                    None => "(none: no SYSTEM.md found)".into(),
                 };
                 if !changed {
-                    format!("System prompt unchanged ({from}).")
+                    format!("System prompt unchanged {state}.")
                 } else if self.conversation.len() > 1 {
                     format!(
-                        "System prompt reloaded from {from}. The next request re-reads the \
-                         whole conversation (the server's prompt cache starts at the system \
-                         prompt)."
+                        "System prompt reloaded {state}. The next request re-reads the whole \
+                         conversation (the server's prompt cache starts at the system prompt)."
                     )
                 } else {
-                    format!("System prompt reloaded from {from}.")
+                    format!("System prompt reloaded {state}.")
                 }
             }
-            (Some(other), _) => {
-                format!("/system: unknown subcommand '{other}' (show|init|reload)")
-            }
+            Some(other) => format!("/system: unknown subcommand '{other}' (show|reload)"),
         }
     }
 
@@ -1012,6 +987,50 @@ mod tests {
             text.matches('⛁').count() + text.matches('⛶').count() + text.matches('⛝').count()
                 >= 200,
             true
+        );
+    }
+
+    #[test]
+    fn system_reload_inserts_replaces_and_removes() {
+        let global = dirs::config_dir().map(|d| d.join("llama-chat").join("SYSTEM.md"));
+        if global.as_ref().is_some_and(|g| g.exists()) {
+            return; // a real global SYSTEM.md would change the expectations
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_with(|_| {});
+        app.project_dir = tmp.path().to_path_buf();
+        app.conversation.clear();
+        app.system_prompt_path = None;
+        // A project rule (CLAUDE.md) sits first when there is no SYSTEM.md.
+        push(&mut app, "system", 10);
+        let rule = app.conversation[0].content.clone();
+
+        let file = tmp.path().join("SYSTEM.md");
+        std::fs::write(&file, "v1 in {{cwd}}").unwrap();
+        app.handle_system_command(Some("reload"));
+        assert_eq!(app.system_prompt_path.as_deref(), Some(file.as_path()));
+        assert_eq!(app.conversation.len(), 2);
+        assert_eq!(
+            app.conversation[0].content.as_deref(),
+            Some(format!("v1 in {}", tmp.path().display()).as_str())
+        );
+
+        std::fs::write(&file, "v2").unwrap();
+        app.handle_system_command(Some("reload"));
+        assert_eq!(app.conversation[0].content.as_deref(), Some("v2"));
+        assert!(
+            app.handle_system_command(Some("reload"))
+                .contains("unchanged")
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        app.handle_system_command(Some("reload"));
+        assert!(app.system_prompt_path.is_none());
+        assert_eq!(app.conversation.len(), 1);
+        assert_eq!(app.conversation[0].content, rule, "rule message kept");
+        assert!(
+            app.handle_system_command(Some("show"))
+                .starts_with("No system prompt")
         );
     }
 }

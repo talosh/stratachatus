@@ -167,7 +167,7 @@ llama-chat --yolo   # skip all permission prompts
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
 | `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
-| `/system [show\|init [project]\|reload]` | Where the system prompt comes from; print it; write the built-in default to `SYSTEM.md` for editing; re-read it |
+| `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
 | `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens |
 | `/help` | Show commands |
 | `/exit` | Quit (runs extraction if enabled) |
@@ -246,35 +246,28 @@ conversation; the full output is saved to `~/.cache/llama-chat/tool-output/`
 
 ### System prompt
 
-The base system prompt is a markdown file. The first of these that exists (and
-is not empty) replaces the built-in one:
+The system prompt is a markdown file, `SYSTEM.md`. The first one found is used:
 
-1. `[defaults] system_prompt_file = "path.md"` in `config.toml` (`~` expanded,
-   relative paths are from the project root)
-2. `<project>/.llama-chat/SYSTEM.md`
-3. `~/.config/llama-chat/SYSTEM.md`
-4. the built-in default, [`src/prompts/SYSTEM.md`](src/prompts/SYSTEM.md)
+1. `<project>/SYSTEM.md` (project root)
+2. `~/.config/llama-chat/SYSTEM.md`
 
-`APPEND_SYSTEM.md` in `~/.config/llama-chat/` and then in `.llama-chat/` is
-appended to whichever base was chosen, to add rules without copying the
-default. Project rules (`CLAUDE.md`, `AGENTS.md`, `.llama-chat/context.md`,
-`.cursor/rules`) still follow as separate system messages.
+With neither, no system prompt is sent and the model starts clean. Project
+rules (`CLAUDE.md`, `AGENTS.md`, `.llama-chat/context.md`, `.cursor/rules`)
+are still added as separate system messages.
 
 Placeholders: `{{cwd}}`, `{{date}}`, `{{os}}`, `{{shell}}`.
 
-`/system init` writes the built-in prompt to `~/.config/llama-chat/SYSTEM.md`
-(`/system init project` to `.llama-chat/`) as a starting point; after editing,
-`/system reload` applies it to the running session. The server's prompt cache
-starts at the system prompt, so a reload in a long conversation costs one full
-re-read.
+`/system` shows which file is in use, `/system show` prints it, and
+`/system reload` re-reads it into the running session. The server's prompt
+cache starts at the system prompt, so a reload in a long conversation costs
+one full re-read.
 
 ### Per-Project Config
 
 ```
+SYSTEM.md              # system prompt (overrides ~/.config/llama-chat/SYSTEM.md)
 .llama-chat/
 ├── permissions.json   # saved allow rules
-├── SYSTEM.md          # replaces the base system prompt
-├── APPEND_SYSTEM.md   # appended to the base system prompt
 ├── context.md         # project rules (extra system message)
 └── skills/            # project-specific skills
 ```

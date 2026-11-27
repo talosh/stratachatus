@@ -87,8 +87,8 @@ pub struct App {
     /// Thinking level sent as reasoning_effort, and the optional budget.
     pub thinking_level: crate::thinking::Level,
     pub thinking_budget: Option<u32>,
-    /// Where the base system prompt came from (for /system).
-    pub system_sources: crate::system_prompt::Sources,
+    /// SYSTEM.md in use; when Some, it is conversation[0].
+    pub system_prompt_path: Option<PathBuf>,
     /// `ultrathink` in the current user turn: max level until the next one.
     pub turn_ultrathink: bool,
     /// Streaming reasoning (from the reasoning field) is open in the buffer.
@@ -204,23 +204,20 @@ impl App {
 
         let mut conversation = Vec::new();
 
-        // Base system prompt from SYSTEM.md (see system_prompt.rs for the
-        // lookup order); the built-in default is src/prompts/SYSTEM.md.
+        // Base system prompt: <project>/SYSTEM.md, else
+        // ~/.config/llama-chat/SYSTEM.md, else none (the model starts clean).
         let config_root = dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config"));
-        let loaded = crate::system_prompt::load(
-            &project_dir,
-            &config_root,
-            config.defaults.system_prompt_file.as_deref(),
-        );
-        let system_prompt = loaded.text;
-        let system_sources = loaded.sources;
-        conversation.push(Message {
-            role: "system".into(),
-            content: Some(system_prompt),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        });
+        let mut system_prompt_path = None;
+        if let Some(loaded) = crate::system_prompt::load(&project_dir, &config_root) {
+            system_prompt_path = Some(loaded.path);
+            conversation.push(Message {
+                role: "system".into(),
+                content: Some(loaded.text),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
 
         // Load repository rules from standard files, in priority order.
         // Each file's content is injected as a system message so the model
@@ -325,7 +322,7 @@ impl App {
             last_summary: None,
             thinking_level,
             thinking_budget,
-            system_sources,
+            system_prompt_path,
             turn_ultrathink: false,
             tool_output_dir: None,
             reasoning_open: false,
@@ -839,7 +836,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|init [project]|reload] — system prompt source (SYSTEM.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
                 ));
             }
             other => {
