@@ -68,7 +68,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let input = Paragraph::new(visual_lines);
     f.render_widget(input, area);
 
-    let total_offset = prompt_str.width() + app.input_buffer.width();
+    let total_offset = prompt_str.width() + app.input_buffer[..app.input_cursor_pos()].width();
     let cursor_x = area.x + (total_offset % width) as u16;
     let cursor_y = area.y + (total_offset / width) as u16;
     f.set_cursor_position((cursor_x, cursor_y));

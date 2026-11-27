@@ -25,7 +25,9 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
         let total_width = h_chunks[0].width as usize;
         let prompt_len = "▸ ".width() + app.input_buffer.width(); // display width
         let wrapped_lines = if total_width > 0 {
-            prompt_len.div_ceil(total_width).max(1)
+            // +1 line when the text exactly fills its last row: the cursor
+            // then sits at column 0 of the next row.
+            prompt_len / total_width + 1
         } else {
             1
         };

@@ -3,6 +3,7 @@ mod app;
 mod config;
 mod event;
 mod history;
+mod line_edit;
 mod mcp;
 mod memory;
 mod skills;
@@ -229,28 +230,14 @@ async fn main() -> Result<()> {
                                     app.should_quit = true;
                                 }
                             }
-                            KeyCode::Char(c @ ('t' | 'T')) => {
-                                if app.waiting_for_response {
-                                    app.toggle_thinking();
-                                } else {
-                                    app.input_buffer.push(c);
-                                }
+                            KeyCode::Char('t' | 'T') if app.waiting_for_response => {
+                                app.toggle_thinking();
                             }
-                            KeyCode::Char(' ') => {
-                                if app.waiting_for_response {
-                                    app.abort_streaming();
-                                } else {
-                                    app.input_buffer.push(' ');
-                                }
+                            KeyCode::Char(' ') if app.waiting_for_response => {
+                                app.abort_streaming();
                             }
                             KeyCode::Enter => {
                                 app.submit_message();
-                            }
-                            KeyCode::Char(c) => {
-                                app.input_buffer.push(c);
-                            }
-                            KeyCode::Backspace => {
-                                app.input_buffer.pop();
                             }
                             KeyCode::Up => {
                                 app.history_prev();
@@ -261,7 +248,11 @@ async fn main() -> Result<()> {
                             KeyCode::Esc => {
                                 app.should_quit = true;
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(op) = line_edit::op_for_key(&key) {
+                                    app.edit_input(op);
+                                }
+                            }
                         }
                     }
                 }

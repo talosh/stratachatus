@@ -23,6 +23,9 @@ pub struct App {
     pub messages: Vec<ChatEntry>,
     pub conversation: Vec<Message>,
     pub input_buffer: String,
+    /// Cursor in `input_buffer` as a byte offset (clamped on every use, so
+    /// direct writes to the buffer cannot make it invalid).
+    pub input_cursor: usize,
     /// Up/Down recall of submitted inputs; main() attaches the history file.
     pub history: crate::history::InputHistory,
     pub streaming_buffer: String,
@@ -229,6 +232,7 @@ impl App {
             messages: Vec::new(),
             conversation,
             input_buffer: String::new(),
+            input_cursor: 0,
             history: crate::history::InputHistory::new(crate::history::DEFAULT_MAX_ENTRIES),
             streaming_buffer: String::new(),
             active_model: config.defaults.model.clone(),
@@ -311,15 +315,32 @@ impl App {
     /// Up arrow: replace the input with the previous history entry.
     pub fn history_prev(&mut self) {
         if let Some(e) = self.history.prev(&self.input_buffer) {
-            self.input_buffer = e.to_string();
+            let e = e.to_string();
+            self.set_input(e);
         }
     }
 
     /// Down arrow: next history entry, or back to what was being typed.
     pub fn history_next(&mut self) {
         if let Some(e) = self.history.next() {
-            self.input_buffer = e.to_string();
+            let e = e.to_string();
+            self.set_input(e);
         }
+    }
+
+    /// Replace the input line, cursor at the end.
+    pub fn set_input(&mut self, text: String) {
+        self.input_cursor = text.len();
+        self.input_buffer = text;
+    }
+
+    pub fn edit_input(&mut self, op: crate::line_edit::EditOp) {
+        crate::line_edit::apply(&mut self.input_buffer, &mut self.input_cursor, op);
+    }
+
+    /// Cursor position as a valid byte offset into `input_buffer`.
+    pub fn input_cursor_pos(&self) -> usize {
+        crate::line_edit::clamp(&self.input_buffer, self.input_cursor)
     }
 
     pub fn submit_message(&mut self) {
@@ -328,6 +349,7 @@ impl App {
             return;
         }
         self.input_buffer.clear();
+        self.input_cursor = 0;
         self.history.push(&input);
 
         if input.starts_with('/') {
