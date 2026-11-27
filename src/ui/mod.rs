@@ -6,7 +6,6 @@ pub mod sidebar;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
-use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::config::theme::Theme;
@@ -22,16 +21,9 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     let input_height = if app.pending_permission.is_some() {
         3
     } else {
-        let total_width = h_chunks[0].width as usize;
-        let prompt_len = "▸ ".width() + app.input_buffer.width(); // display width
-        let wrapped_lines = if total_width > 0 {
-            // +1 line when the text exactly fills its last row: the cursor
-            // then sits at column 0 of the next row.
-            prompt_len / total_width + 1
-        } else {
-            1
-        };
-        (wrapped_lines as u16 + 1).max(2) // +1 for hints, at least 2
+        // At most half the screen; taller input scrolls inside the box.
+        let max_rows = (h_chunks[0].height as usize / 2).max(1);
+        input::height(app, h_chunks[0].width as usize, max_rows)
     };
 
     // Vertical split for main area: header | chat | input

@@ -16,7 +16,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use crossterm::{
-    event::{self as ct_event, Event, KeyCode, KeyModifiers},
+    event::{
+        self as ct_event, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyModifiers,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -111,7 +113,9 @@ async fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    // Bracketed paste: a paste arrives as one Event::Paste instead of key
+    // presses, so its newlines do not submit it line by line.
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -133,6 +137,7 @@ async fn main() -> Result<()> {
                     let sent = match event {
                         Event::Key(key) => input_tx.send(AppEvent::Key(key)),
                         Event::Resize(_, _) => input_tx.send(AppEvent::Resize),
+                        Event::Paste(text) => input_tx.send(AppEvent::Paste(text)),
                         _ => Ok(()),
                     };
                     if sent.is_err() {
@@ -236,14 +241,21 @@ async fn main() -> Result<()> {
                             KeyCode::Char(' ') if app.waiting_for_response => {
                                 app.abort_streaming();
                             }
+                            KeyCode::Enter
+                                if key
+                                    .modifiers
+                                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                            {
+                                app.edit_input(line_edit::EditOp::Insert('\n'));
+                            }
                             KeyCode::Enter => {
                                 app.submit_message();
                             }
                             KeyCode::Up => {
-                                app.history_prev();
+                                app.arrow_up();
                             }
                             KeyCode::Down => {
-                                app.history_next();
+                                app.arrow_down();
                             }
                             KeyCode::Esc => {
                                 app.should_quit = true;
@@ -305,6 +317,9 @@ async fn main() -> Result<()> {
                     app.messages.push(app::ChatEntry::System(format!(
                         "MCP '{server_name}' failed: {error}"
                     )));
+                }
+                AppEvent::Paste(text) => {
+                    app.paste(&text);
                 }
                 AppEvent::Resize => {
                     // Redraw with new dimensions happens at top of loop
@@ -414,7 +429,11 @@ async fn main() -> Result<()> {
     }
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
 
     // /exit or /quit started end-of-session memory extraction: give it a

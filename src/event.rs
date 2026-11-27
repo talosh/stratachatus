@@ -40,6 +40,8 @@ pub enum AppEvent {
     },
     ModelsLoaded(Vec<String>),
     HealthCheck(bool),
+    /// Bracketed paste from the terminal.
+    Paste(String),
     Resize,
     Error(String),
     MemoryStatus {

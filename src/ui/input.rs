@@ -3,73 +3,167 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::App;
 use crate::config::theme::Theme;
 
-/// Split text into lines at character display-width boundaries.
-fn char_wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_w = 0;
+pub const PROMPT: &str = "▸ ";
 
-    for ch in text.chars() {
-        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if current_w + ch_w > width && current_w > 0 {
-            lines.push(std::mem::take(&mut current));
-            current_w = 0;
+/// Screen layout of the prompt + input: display rows (hard breaks at '\n',
+/// soft wraps at `width` display columns) and the cursor's (column, row).
+#[derive(Debug, PartialEq, Eq)]
+pub struct InputLayout {
+    pub rows: Vec<String>,
+    pub cursor: (usize, usize),
+}
+
+/// `cursor` is a byte offset into `buf` (already clamped to a char boundary).
+pub fn layout(buf: &str, cursor: usize, width: usize) -> InputLayout {
+    let width = width.max(1);
+    let text = format!("{PROMPT}{buf}");
+    let cursor_byte = PROMPT.len() + cursor;
+    let mut rows = vec![String::new()];
+    let mut col = 0usize;
+    let mut cur = None;
+
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            if idx == cursor_byte {
+                cur = Some((col, rows.len() - 1));
+            }
+            rows.push(String::new());
+            col = 0;
+            continue;
         }
-        current.push(ch);
-        current_w += ch_w;
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + w > width && col > 0 {
+            rows.push(String::new());
+            col = 0;
+        }
+        if idx == cursor_byte {
+            cur = Some((col, rows.len() - 1));
+        }
+        rows.last_mut().unwrap().push(ch);
+        col += w;
     }
-    lines.push(current);
-    lines
+    let cursor = cur.unwrap_or_else(|| {
+        // Cursor at the end; a full last row pushes it to a fresh one.
+        if col >= width {
+            rows.push(String::new());
+            col = 0;
+        }
+        (col, rows.len() - 1)
+    });
+    InputLayout {
+        rows,
+        cursor: (cursor.0.min(width - 1), cursor.1),
+    }
+}
+
+/// Rows the input area needs: text rows (capped at `max_text_rows`, beyond
+/// which it scrolls) plus one for the hint line.
+pub fn height(app: &App, width: usize, max_text_rows: usize) -> u16 {
+    let n = layout(&app.input_buffer, app.input_cursor_pos(), width)
+        .rows
+        .len();
+    (n.min(max_text_rows.max(1)) + 1) as u16
 }
 
 #[cfg(not(tarpaulin_include))]
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let width = area.width as usize;
-    if width == 0 {
+    if width == 0 || area.height == 0 {
         return;
     }
-
-    let prompt_str = "▸ ";
-    let prompt_byte_len = prompt_str.len();
-    let full_text = format!("{prompt_str}{}", app.input_buffer);
-    let segments = char_wrap(&full_text, width);
+    let lay = layout(&app.input_buffer, app.input_cursor_pos(), width);
+    let visible = (area.height as usize).saturating_sub(1).max(1);
+    // Scroll so the cursor row stays visible.
+    let first = (lay.cursor.1 + 1).saturating_sub(visible);
 
     let mut visual_lines: Vec<Line> = Vec::new();
-    for (i, seg) in segments.iter().enumerate() {
-        if i == 0 && seg.len() >= prompt_byte_len {
+    for (i, row) in lay.rows.iter().enumerate().skip(first).take(visible) {
+        if i == 0 && row.starts_with(PROMPT) {
             visual_lines.push(Line::from(vec![
+                Span::styled(PROMPT, Style::default().fg(theme.muted)),
                 Span::styled(
-                    seg[..prompt_byte_len].to_string(),
-                    Style::default().fg(theme.muted),
-                ),
-                Span::styled(
-                    seg[prompt_byte_len..].to_string(),
+                    row[PROMPT.len()..].to_string(),
                     Style::default().fg(theme.fg),
                 ),
             ]));
         } else {
             visual_lines.push(Line::from(Span::styled(
-                seg.clone(),
-                Style::default().fg(if i == 0 { theme.muted } else { theme.fg }),
+                row.clone(),
+                Style::default().fg(theme.fg),
             )));
         }
     }
 
+    let more = if lay.rows.len() > visible {
+        format!(" · {} lines", lay.rows.len())
+    } else {
+        String::new()
+    };
     visual_lines.push(Line::from(Span::styled(
-        "/help · /model · /server",
+        format!("/help · /model · /server · Alt+Enter newline{more}"),
         Style::default().fg(theme.border),
     )));
 
-    let input = Paragraph::new(visual_lines);
-    f.render_widget(input, area);
+    f.render_widget(Paragraph::new(visual_lines), area);
 
-    let total_offset = prompt_str.width() + app.input_buffer[..app.input_cursor_pos()].width();
-    let cursor_x = area.x + (total_offset % width) as u16;
-    let cursor_y = area.y + (total_offset / width) as u16;
+    let cursor_x = area.x + lay.cursor.0 as u16;
+    let cursor_y = area.y + (lay.cursor.1 - first) as u16;
     f.set_cursor_position((cursor_x, cursor_y));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_row_cursor_at_end() {
+        let l = layout("hi", 2, 20);
+        assert_eq!(l.rows, ["▸ hi"]);
+        assert_eq!(l.cursor, (4, 0));
+    }
+
+    #[test]
+    fn cursor_in_middle() {
+        assert_eq!(layout("hello", 1, 20).cursor, (3, 0));
+    }
+
+    #[test]
+    fn soft_wrap() {
+        // width 5: "▸ abc" fills row 0, "de" on row 1.
+        let l = layout("abcde", 5, 5);
+        assert_eq!(l.rows, ["▸ abc", "de"]);
+        assert_eq!(l.cursor, (2, 1));
+        // Cursor before 'd' is at the start of row 1, not past row 0.
+        assert_eq!(layout("abcde", 3, 5).cursor, (0, 1));
+    }
+
+    #[test]
+    fn exactly_full_row_moves_cursor_to_new_row() {
+        let l = layout("abc", 3, 5);
+        assert_eq!(l.rows, ["▸ abc", ""]);
+        assert_eq!(l.cursor, (0, 1));
+    }
+
+    #[test]
+    fn newlines_are_hard_breaks() {
+        let l = layout("one\ntwo\n", 8, 20);
+        assert_eq!(l.rows, ["▸ one", "two", ""]);
+        assert_eq!(l.cursor, (0, 2));
+        // Cursor on the newline itself = end of the first line.
+        assert_eq!(layout("one\ntwo", 3, 20).cursor, (5, 0));
+        assert_eq!(layout("one\ntwo", 5, 20).cursor, (1, 1));
+    }
+
+    #[test]
+    fn wide_chars() {
+        // '日' is 2 columns: "▸ 日" = 4 cols, next '日' does not fit in 5.
+        let l = layout("日日", 6, 5);
+        assert_eq!(l.rows, ["▸ 日", "日"]);
+        assert_eq!(l.cursor, (2, 1));
+    }
 }

@@ -328,6 +328,32 @@ impl App {
         }
     }
 
+    /// Up arrow: previous line of a multi-line input, else history.
+    pub fn arrow_up(&mut self) {
+        if !crate::line_edit::move_line(&self.input_buffer, &mut self.input_cursor, true) {
+            self.history_prev();
+        }
+    }
+
+    /// Down arrow: next line of a multi-line input, else history.
+    pub fn arrow_down(&mut self) {
+        if !crate::line_edit::move_line(&self.input_buffer, &mut self.input_cursor, false) {
+            self.history_next();
+        }
+    }
+
+    /// Bracketed paste: insert at the cursor, newlines kept. While a pattern
+    /// prompt is open it goes there (one line); during a permission prompt it
+    /// is ignored so a paste cannot answer it.
+    pub fn paste(&mut self, text: &str) {
+        let text = crate::line_edit::clean_paste(text);
+        if let Some(ref mut buf) = self.pattern_input {
+            buf.push_str(&text.replace('\n', " "));
+        } else if self.pending_permission.is_none() {
+            crate::line_edit::insert_str(&mut self.input_buffer, &mut self.input_cursor, &text);
+        }
+    }
+
     /// Replace the input line, cursor at the end.
     pub fn set_input(&mut self, text: String) {
         self.input_cursor = text.len();

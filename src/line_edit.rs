@@ -21,9 +21,9 @@ pub enum EditOp {
     DeleteWordBack,
     /// Alt+D: delete the word after the cursor.
     DeleteWordForward,
-    /// Ctrl+U: delete from line start to cursor.
+    /// Ctrl+U: delete from the start of the current line to the cursor.
     KillToStart,
-    /// Ctrl+K: delete from cursor to line end.
+    /// Ctrl+K: delete from the cursor to the end of the current line.
     KillToEnd,
 }
 
@@ -115,6 +115,67 @@ fn word_end(buf: &str, c: usize) -> usize {
     buf.len()
 }
 
+/// Start of the logical line (after the previous '\n') containing `c`.
+fn line_start(buf: &str, c: usize) -> usize {
+    buf[..c].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// End of the logical line (before the next '\n') containing `c`.
+fn line_end(buf: &str, c: usize) -> usize {
+    buf[c..].find('\n').map_or(buf.len(), |i| c + i)
+}
+
+/// Move to the same column (in chars) on the previous (`up`) or next logical
+/// line. Returns false, cursor unchanged, when already on the first/last line
+/// — the caller then falls back to history.
+pub fn move_line(buf: &str, cursor: &mut usize, up: bool) -> bool {
+    let c = clamp(buf, *cursor);
+    let start = line_start(buf, c);
+    let col = buf[start..c].chars().count();
+    let target_start = if up {
+        if start == 0 {
+            return false;
+        }
+        line_start(buf, start - 1)
+    } else {
+        let end = line_end(buf, c);
+        if end == buf.len() {
+            return false;
+        }
+        end + 1
+    };
+    let target_end = line_end(buf, target_start);
+    *cursor = buf[target_start..target_end]
+        .char_indices()
+        .nth(col)
+        .map_or(target_end, |(i, _)| target_start + i);
+    true
+}
+
+/// Normalise pasted text: CRLF/CR become '\n', tabs become 4 spaces (a tab
+/// has no fixed display width, which would break cursor placement), other
+/// control characters are dropped.
+pub fn clean_paste(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Insert `text` at the cursor.
+pub fn insert_str(buf: &mut String, cursor: &mut usize, text: &str) {
+    let c = clamp(buf, *cursor);
+    buf.insert_str(c, text);
+    *cursor = c + text.len();
+}
+
 pub fn apply(buf: &mut String, cursor: &mut usize, op: EditOp) {
     let c = clamp(buf, *cursor);
     *cursor = match op {
@@ -126,8 +187,8 @@ pub fn apply(buf: &mut String, cursor: &mut usize, op: EditOp) {
         EditOp::Right => next_char(buf, c),
         EditOp::WordLeft => word_start(buf, c),
         EditOp::WordRight => word_end(buf, c),
-        EditOp::Home => 0,
-        EditOp::End => buf.len(),
+        EditOp::Home => line_start(buf, c),
+        EditOp::End => line_end(buf, c),
         EditOp::Backspace => {
             let p = prev_char(buf, c);
             buf.replace_range(p..c, "");
@@ -149,11 +210,15 @@ pub fn apply(buf: &mut String, cursor: &mut usize, op: EditOp) {
             c
         }
         EditOp::KillToStart => {
-            buf.replace_range(..c, "");
-            0
+            let p = line_start(buf, c);
+            buf.replace_range(p..c, "");
+            p
         }
         EditOp::KillToEnd => {
-            buf.truncate(c);
+            // At the end of a line, join it with the next one (emacs Ctrl+K).
+            let e = line_end(buf, c);
+            let e = if e == c { next_char(buf, c) } else { e };
+            buf.replace_range(c..e, "");
             c
         }
     };
@@ -248,6 +313,58 @@ mod tests {
             run("hello world", 5, &[EditOp::KillToEnd]),
             ("hello".into(), 5)
         );
+    }
+
+    #[test]
+    fn home_end_and_kills_are_per_line() {
+        let t = "one\ntwo three\nfour";
+        assert_eq!(run(t, 8, &[EditOp::Home]).1, 4);
+        assert_eq!(run(t, 8, &[EditOp::End]).1, 13);
+        assert_eq!(
+            run(t, 8, &[EditOp::KillToStart]),
+            ("one\nthree\nfour".into(), 4)
+        );
+        assert_eq!(
+            run(t, 8, &[EditOp::KillToEnd]),
+            ("one\ntwo \nfour".into(), 8)
+        );
+        // Ctrl+K at a line end joins the next line.
+        assert_eq!(
+            run(t, 3, &[EditOp::KillToEnd]),
+            ("onetwo three\nfour".into(), 3)
+        );
+    }
+
+    #[test]
+    fn move_between_lines_keeps_column() {
+        let t = "abcdef\nxy\n12345";
+        let mut c = 4; // after "abcd"
+        assert!(move_line(t, &mut c, false));
+        assert_eq!(c, 9, "clamped to end of short line \"xy\"");
+        assert!(move_line(t, &mut c, false));
+        assert_eq!(c, 12, "column 2 of \"12345\"");
+        assert!(
+            !move_line(t, &mut c, false),
+            "last line: fall back to history"
+        );
+        assert!(move_line(t, &mut c, true));
+        assert!(move_line(t, &mut c, true));
+        assert_eq!(c, 2);
+        assert!(
+            !move_line(t, &mut c, true),
+            "first line: fall back to history"
+        );
+        let mut c = 0;
+        assert!(!move_line("single", &mut c, true));
+    }
+
+    #[test]
+    fn paste_is_cleaned_and_inserted_at_cursor() {
+        assert_eq!(clean_paste("a\r\nb\rc\td\x1be"), "a\nb\nc    de");
+        let mut b = "ac".to_string();
+        let mut c = 1;
+        insert_str(&mut b, &mut c, "β\nb");
+        assert_eq!((b.as_str(), c), ("aβ\nbc", 5));
     }
 
     #[test]
