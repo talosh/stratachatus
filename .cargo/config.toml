@@ -9,6 +9,7 @@
 # profile, so this does not affect optimisation levels.
 CXXFLAGS = { value = "", force = true }
 
-# sqlite-vector-rs needs to load its extension library at runtime.
-# Point it to the built library so tests can find it automatically.
-SQLITE_VECTOR_RS_LIB = { value = "target/debug/libsqlite_vector_rs.so", relative = true }
+# sqlite-vector-rs loads its extension library at runtime. Cargo only leaves
+# it as target/<profile>/deps/libsqlite_vector_rs-<hash>.so, which
+# src/memory/vector_ext.rs finds by itself (also for `cargo test`), so no
+# SQLITE_VECTOR_RS_LIB is needed here. Set it in the environment to override.

@@ -178,7 +178,7 @@ mod tests {
 
     fn open_with_extension() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        sqlite_vector_rs::register(&conn).unwrap();
+        crate::memory::vector_ext::register(&conn).unwrap();
         conn
     }
 

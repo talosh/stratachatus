@@ -9,6 +9,7 @@ mod extract;
 mod retrieval;
 mod schema;
 mod store;
+pub mod vector_ext;
 
 use std::path::Path;
 use std::sync::Arc;

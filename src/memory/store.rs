@@ -30,7 +30,7 @@ impl Store {
         }
 
         let mut conn = Connection::open(&path)?;
-        sqlite_vector_rs::register(&conn)
+        crate::memory::vector_ext::register(&conn)
             .map_err(|e| MemoryError::Http(format!("vector extension register: {e}")))?;
 
         schema::init(&mut conn, embedding_model, embedding_dim)?;

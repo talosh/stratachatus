@@ -26,7 +26,7 @@ pub fn open_test_db(dim: i64) -> (TempDir, PathBuf, Arc<Mutex<Connection>>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.db");
     let mut conn = Connection::open(&path).unwrap();
-    sqlite_vector_rs::register(&conn).unwrap();
+    llama_chat::memory::vector_ext::register(&conn).unwrap();
     llama_chat::memory::__test::init_schema(&mut conn, "test-model", dim).unwrap();
     (dir, path, Arc::new(Mutex::new(conn)))
 }
