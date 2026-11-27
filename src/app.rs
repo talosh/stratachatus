@@ -320,26 +320,34 @@ impl App {
         if self.memory_session_id.is_none()
             && let Some(ref svc) = self.memory
         {
+            // Inline, not spawned: the id must exist before this very message is
+            // archived below. Spawning it (and learning the id later from a
+            // MemoryStatus event) meant the first user message of every session
+            // was never archived. It is one SQLite insert, so blocking is fine.
             let svc = svc.clone();
             let server = Some(self.active_server_name.clone());
             let model = Some(self.active_model.clone());
-            let tx = self.event_tx.clone();
-            tokio::spawn(async move {
-                match svc.begin_session(server, model).await {
-                    Ok(id) => {
-                        let _ = tx.send(crate::event::AppEvent::MemoryStatus {
-                            disabled: false,
-                            reason: format!("session:{id}"),
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(crate::event::AppEvent::MemoryStatus {
-                            disabled: true,
-                            reason: format!("begin_session: {e}"),
-                        });
-                    }
-                }
+            let begun = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    svc.begin_session(server, model),
+                ))
             });
+            match begun {
+                Ok(Ok(id)) => self.memory_session_id = Some(id),
+                Ok(Err(e)) => {
+                    let _ = self.event_tx.send(crate::event::AppEvent::MemoryStatus {
+                        disabled: true,
+                        reason: format!("begin_session: {e}"),
+                    });
+                }
+                Err(_) => {
+                    let _ = self.event_tx.send(crate::event::AppEvent::MemoryStatus {
+                        disabled: true,
+                        reason: "begin_session: timed out".into(),
+                    });
+                }
+            }
         }
 
         // Inject retrieved memories before the user turn
