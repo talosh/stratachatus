@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod config;
 mod event;
+mod history;
 mod mcp;
 mod memory;
 mod skills;
@@ -55,6 +56,10 @@ async fn main() -> Result<()> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
 
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
+    app.history = history::InputHistory::with_file(
+        config_dir.join("history.jsonl"),
+        history::DEFAULT_MAX_ENTRIES,
+    );
 
     if let Some(reason) = memory_disabled_reason {
         app.memory_disabled_reason = Some(reason);
@@ -246,6 +251,12 @@ async fn main() -> Result<()> {
                             }
                             KeyCode::Backspace => {
                                 app.input_buffer.pop();
+                            }
+                            KeyCode::Up => {
+                                app.history_prev();
+                            }
+                            KeyCode::Down => {
+                                app.history_next();
                             }
                             KeyCode::Esc => {
                                 app.should_quit = true;

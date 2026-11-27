@@ -23,6 +23,8 @@ pub struct App {
     pub messages: Vec<ChatEntry>,
     pub conversation: Vec<Message>,
     pub input_buffer: String,
+    /// Up/Down recall of submitted inputs; main() attaches the history file.
+    pub history: crate::history::InputHistory,
     pub streaming_buffer: String,
     pub active_model: String,
     pub active_server_name: String,
@@ -227,6 +229,7 @@ impl App {
             messages: Vec::new(),
             conversation,
             input_buffer: String::new(),
+            history: crate::history::InputHistory::new(crate::history::DEFAULT_MAX_ENTRIES),
             streaming_buffer: String::new(),
             active_model: config.defaults.model.clone(),
             active_server_name: server_name,
@@ -305,12 +308,27 @@ impl App {
         Some(s)
     }
 
+    /// Up arrow: replace the input with the previous history entry.
+    pub fn history_prev(&mut self) {
+        if let Some(e) = self.history.prev(&self.input_buffer) {
+            self.input_buffer = e.to_string();
+        }
+    }
+
+    /// Down arrow: next history entry, or back to what was being typed.
+    pub fn history_next(&mut self) {
+        if let Some(e) = self.history.next() {
+            self.input_buffer = e.to_string();
+        }
+    }
+
     pub fn submit_message(&mut self) {
         let input = self.input_buffer.trim().to_string();
         if input.is_empty() {
             return;
         }
         self.input_buffer.clear();
+        self.history.push(&input);
 
         if input.starts_with('/') {
             self.handle_slash_command(&input);
@@ -2398,6 +2416,23 @@ mod app_tests {
         app.input_buffer = "".into();
         app.submit_message();
         assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn arrows_recall_submitted_inputs() {
+        let mut app = test_app();
+        app.input_buffer = "/help".into();
+        app.submit_message();
+        app.input_buffer = "/clear".into();
+        app.submit_message();
+        app.input_buffer = "draft".into();
+        app.history_prev();
+        assert_eq!(app.input_buffer, "/clear");
+        app.history_prev();
+        assert_eq!(app.input_buffer, "/help");
+        app.history_next();
+        app.history_next();
+        assert_eq!(app.input_buffer, "draft");
     }
 
     #[test]
