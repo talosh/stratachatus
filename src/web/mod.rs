@@ -122,25 +122,25 @@ pub fn definitions() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search query"},
-                    "num_results": {"type": "integer", "description": "Results to return (1-20, default 8)"},
-                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"], "description": "Only recent results"}
+                    "query": {"type": "string"},
+                    "num_results": {"type": "integer", "description": "1-20, default 8"},
+                    "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]}
                 },
                 "required": ["query"]
             }),
         ));
         defs.push(def(
             WEB_FETCH,
-            "Read a web page as markdown (main article text). Long pages come in chunks: \
-             call again with the `start` it reports to continue."
+            "Read a web page as markdown (main article). Long pages come in chunks; continue \
+             with the start= it reports."
                 .into(),
             json!({
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "http(s) URL"},
-                    "start": {"type": "integer", "description": "Character offset to read from (default 0)"},
-                    "max_chars": {"type": "integer", "description": "Chunk size (default 20000)"},
-                    "full_page": {"type": "boolean", "description": "Whole page instead of the extracted article (navigation, sidebars, footers included)"}
+                    "url": {"type": "string"},
+                    "start": {"type": "integer", "description": "Character offset"},
+                    "max_chars": {"type": "integer", "description": "Default 20000"},
+                    "full_page": {"type": "boolean", "description": "Whole page, not just the article"}
                 },
                 "required": ["url"]
             }),

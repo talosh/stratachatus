@@ -19,6 +19,8 @@ pub struct AppConfig {
     pub web: WebConfig,
     #[serde(default)]
     pub research: ResearchConfig,
+    #[serde(default)]
+    pub tools: ToolsConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -158,6 +160,31 @@ impl Default for MemoryConfig {
             embed_max_chars: 0,
             global_db: None,
             extraction_timeout_secs: default_extraction_timeout(),
+        }
+    }
+}
+
+/// `[tools]`: which tools are sent in full with every request and which are
+/// only listed by name (the model reads them with `tool_info` and calls
+/// them through `use_tool`). The tool list is part of the cached prompt
+/// prefix, so deferring keeps it short without ever changing it.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct ToolsConfig {
+    /// Built-in tools to defer.
+    pub deferred: Vec<String>,
+    /// Defer MCP tools too (per server: `"alwaysLoadTools": true` in
+    /// mcp.json keeps that server's tools in full).
+    pub defer_mcp: bool,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            deferred: ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
+                .map(String::from)
+                .to_vec(),
+            defer_mcp: true,
         }
     }
 }
@@ -374,6 +401,7 @@ impl Default for AppConfig {
             context: ContextConfig::default(),
             web: WebConfig::default(),
             research: ResearchConfig::default(),
+            tools: ToolsConfig::default(),
         }
     }
 }

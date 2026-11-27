@@ -2,12 +2,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PermissionsConfig {
     #[serde(default)]
     pub allow: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct PermissionManager {
     config: PermissionsConfig,
     path: PathBuf,

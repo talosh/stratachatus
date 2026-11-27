@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod app_context;
+mod app_tools;
 mod compact;
 mod config;
 mod event;

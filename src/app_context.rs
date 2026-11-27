@@ -227,72 +227,26 @@ impl App {
     /// and tail are kept and the full text is saved under `tool_output_dir`
     /// with instructions for reading the rest.
     pub fn fit_tool_output(&self, text: String, label: &str) -> String {
-        let cfg = &self.config.context;
-        let mut max_tokens = cfg.max_tool_output_tokens;
-        if max_tokens == 0 {
-            return text;
-        }
-        if let Some(t) = self.compact_threshold() {
+        let (max_tokens, dir) = self.tool_output_limits();
+        fit_output(text, label, max_tokens, dir.as_deref())
+    }
+
+    /// (token budget, save directory) for tool outputs; 0 = no cap.
+    pub fn tool_output_limits(&self) -> (u64, Option<std::path::PathBuf>) {
+        let mut max_tokens = self.config.context.max_tool_output_tokens;
+        if max_tokens > 0
+            && let Some(t) = self.compact_threshold()
+        {
             max_tokens = max_tokens.min((t / 4).max(1000));
         }
-        let budget = compact::char_budget(&text, max_tokens);
-        let (out, info) = compact::cap_output(&text, budget);
-        let Some((lines, chars, total)) = info else {
-            return text;
-        };
-        let saved = self.tool_output_dir.as_ref().and_then(|dir| {
-            let safe: String = label
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .take(40)
-                .collect();
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis());
-            let path = dir.join(format!("{stamp}-{safe}.txt"));
-            std::fs::create_dir_all(dir).ok()?;
-            std::fs::write(&path, &text).ok()?;
-            prune_dir(dir, 200);
-            Some(path)
-        });
-        let how = match saved {
-            Some(p) => {
-                let p = p.display();
-                format!(
-                    "Full output ({total} lines) saved to {p}. To see more, run e.g. \
-                     `sed -n '100,200p' {p}`, `grep -n PATTERN {p}` or `tail -n 50 {p}`; \
-                     prefer filtering over printing it whole."
-                )
-            }
-            None => "The full output was not saved; re-run the command with a filter \
-                     (grep, head, tail, sed -n) to see other parts."
-                .to_string(),
-        };
-        out.replace(
-            "{MARKER}",
-            &format!(
-                "\n[... llama-chat: {lines} lines ({chars} chars) omitted here to save context. \
-                 {how}]\n"
-            ),
-        )
+        (max_tokens, self.tool_output_dir.clone())
     }
 
     /// All tool definitions sent with main-conversation requests. The summary
     /// and warm-up requests send the same list so the prompt prefix (tools
     /// are rendered into it) stays byte-identical for the server's cache.
     pub(crate) fn all_tool_definitions(&self) -> Vec<ToolDefinition> {
-        let mut defs = self.tool_registry.definitions();
-        defs.extend(crate::web::definitions());
-        defs.extend(self.mcp_tool_defs.clone());
-        defs.extend(self.todo_tool_definitions());
-        defs.push(crate::subagent::tool_definition());
-        defs
+        self.catalog(crate::app_tools::Scope::Main).request_tools()
     }
 
     fn tool_defs_est_tokens(&self) -> u64 {
@@ -738,6 +692,66 @@ impl App {
         )]);
         lines
     }
+}
+
+/// Cap one tool output for the conversation. Over the limit, the head and
+/// tail are kept and the full text is saved under `dir` with instructions
+/// for reading the rest.
+pub fn fit_output(
+    text: String,
+    label: &str,
+    max_tokens: u64,
+    dir: Option<&std::path::Path>,
+) -> String {
+    if max_tokens == 0 {
+        return text;
+    }
+    let budget = compact::char_budget(&text, max_tokens);
+    let (out, info) = compact::cap_output(&text, budget);
+    let Some((lines, chars, total)) = info else {
+        return text;
+    };
+    let saved = dir.and_then(|dir| {
+        let safe: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(40)
+            .collect();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let path = dir.join(format!("{stamp}-{safe}.txt"));
+        std::fs::create_dir_all(dir).ok()?;
+        std::fs::write(&path, &text).ok()?;
+        prune_dir(dir, 200);
+        Some(path)
+    });
+    let how = match saved {
+        Some(p) => {
+            let p = p.display();
+            format!(
+                "Full output ({total} lines) saved to {p}. To see more, run e.g. \
+                 `sed -n '100,200p' {p}`, `grep -n PATTERN {p}` or `tail -n 50 {p}`; \
+                 prefer filtering over printing it whole."
+            )
+        }
+        None => "The full output was not saved; re-run the command with a filter \
+                 (grep, head, tail, sed -n) to see other parts."
+            .to_string(),
+    };
+    out.replace(
+        "{MARKER}",
+        &format!(
+            "\n[... llama-chat: {lines} lines ({chars} chars) omitted here to save context. \
+             {how}]\n"
+        ),
+    )
 }
 
 /// Keep only the newest `keep` files in `dir`.

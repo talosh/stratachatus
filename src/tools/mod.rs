@@ -1,7 +1,10 @@
 pub mod background;
 pub mod background_subagent;
+pub mod catalog;
+pub mod exec;
 pub mod filesystem;
 pub mod permissions;
+pub mod policy;
 pub mod shell;
 
 use anyhow::Result;

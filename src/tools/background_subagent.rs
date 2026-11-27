@@ -1,17 +1,32 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::api::client::{ApiClient, StreamEvent};
 use crate::api::types::*;
+use crate::app_tools::UnattendedPolicy;
 use crate::config::settings::ServerConfig;
 use crate::event::AppEvent;
-use crate::mcp::McpServer;
 use crate::subagent::AgentSpec;
-use crate::tools::Tool;
-use crate::tools::filesystem::{EditFileTool, ListFilesTool, ReadFileTool, WriteFileTool};
-use crate::tools::shell::ShellTool;
+use crate::tools::catalog::{Catalog, TOOL_INFO};
+use crate::tools::exec::{self, ExecEnv};
+use crate::tools::policy::Decision;
+
+/// Everything a background subagent needs, snapshotted when it starts.
+#[derive(Clone)]
+pub struct Context {
+    pub server: ServerConfig,
+    pub model: String,
+    /// Tools for background subagents (no todo, subagent, bg_*, research).
+    pub catalog: Arc<Catalog>,
+    pub env: ExecEnv,
+    /// Same rules as the foreground, but anything that would prompt is
+    /// refused: nobody is there to answer.
+    pub decide: UnattendedPolicy,
+    /// (token budget, save directory) for tool outputs.
+    pub output_limits: (u64, Option<std::path::PathBuf>),
+}
 
 /// Run one or more subagents to completion inside a background task.
 ///
@@ -21,46 +36,21 @@ use crate::tools::shell::ShellTool;
 /// `BackgroundTaskOutput`; the combined result is sent as
 /// `BackgroundTaskDone` when all agents finish.
 #[cfg(not(tarpaulin_include))]
-#[allow(clippy::too_many_arguments)]
 pub async fn run_background_subagents(
     agents: Vec<AgentSpec>,
-    server: ServerConfig,
-    model: String,
-    tool_defs: Vec<ToolDefinition>,
-    mcp_servers: HashMap<String, Arc<Mutex<McpServer>>>,
-    mcp_tool_map: HashMap<String, (String, String)>,
+    ctx: Context,
     tx: mpsc::UnboundedSender<AppEvent>,
     label: String,
     mut abort_rx: oneshot::Receiver<()>,
 ) {
     let run_agents = async {
-        let mcp_servers = Arc::new(mcp_servers);
-        let mcp_tool_map = Arc::new(mcp_tool_map);
-
         let mut handles = Vec::new();
-
         for (i, agent) in agents.into_iter().enumerate() {
-            let server = server.clone();
-            let model = model.clone();
-            let tool_defs = tool_defs.clone();
-            let mcp_servers = Arc::clone(&mcp_servers);
-            let mcp_tool_map = Arc::clone(&mcp_tool_map);
+            let ctx = ctx.clone();
             let tx = tx.clone();
             let label = label.clone();
-
             handles.push(tokio::spawn(async move {
-                run_single_agent(
-                    i,
-                    agent,
-                    server,
-                    model,
-                    tool_defs,
-                    mcp_servers,
-                    mcp_tool_map,
-                    tx,
-                    label,
-                )
-                .await
+                run_single_agent(i, agent, ctx, tx, label).await
             }));
         }
 
@@ -71,8 +61,6 @@ pub async fn run_background_subagents(
                 Err(e) => agent_results.push((usize::MAX, vec![format!("Agent panicked: {e}")])),
             }
         }
-
-        // Sort by agent index so output is deterministic
         agent_results.sort_by_key(|(idx, _)| *idx);
 
         let mut combined = String::new();
@@ -81,17 +69,12 @@ pub async fn run_background_subagents(
             combined.push_str(&parts.join("\n"));
             combined.push_str("\n\n");
         }
-
         combined.trim().to_string()
     };
 
     tokio::select! {
         result = run_agents => {
-            let _ = tx.send(AppEvent::BackgroundTaskDone {
-                label,
-                result,
-                success: true,
-            });
+            let _ = tx.send(AppEvent::BackgroundTaskDone { label, result, success: true });
         }
         _ = &mut abort_rx => {
             let _ = tx.send(AppEvent::BackgroundTaskDone {
@@ -103,18 +86,41 @@ pub async fn run_background_subagents(
     }
 }
 
+/// One tool call inside a background subagent: unwrap use_tool, apply the
+/// unattended policy, run, cap the output.
+pub async fn run_tool(ctx: &Context, tc: &ToolCall, label: &str) -> (ToolCall, String, bool) {
+    let tc = match ctx.catalog.unwrap_use_tool(tc) {
+        Ok(Some(inner)) => inner,
+        Ok(None) => tc.clone(),
+        Err(e) => return (tc.clone(), e, false),
+    };
+    let (name, args) = (tc.function.name.as_str(), tc.function.arguments.as_str());
+    let (out, ok) = if name == TOOL_INFO {
+        ctx.catalog.info(args)
+    } else if ctx.catalog.find(name).is_none() || !exec::is_stateless(name) {
+        (
+            format!("{name} is not available in background subagents"),
+            false,
+        )
+    } else {
+        match (ctx.decide)(name, args) {
+            Decision::Allow => exec::run(name, args, &ctx.env, None).await,
+            Decision::Deny(reason) => (reason, false),
+            Decision::Ask { .. } => unreachable!("unattended policy never asks"),
+        }
+    };
+    let (max_tokens, dir) = &ctx.output_limits;
+    let out = crate::app_context::fit_output(out, label, *max_tokens, dir.as_deref());
+    (tc, out, ok)
+}
+
 /// Run a single agent through the stream-tool-loop cycle until it produces
 /// a final text response with no tool calls.
 #[cfg(not(tarpaulin_include))]
-#[allow(clippy::too_many_arguments)]
 async fn run_single_agent(
     index: usize,
     agent: AgentSpec,
-    server: ServerConfig,
-    model: String,
-    tool_defs: Vec<ToolDefinition>,
-    mcp_servers: Arc<HashMap<String, Arc<Mutex<McpServer>>>>,
-    mcp_tool_map: Arc<HashMap<String, (String, String)>>,
+    ctx: Context,
     tx: mpsc::UnboundedSender<AppEvent>,
     label: String,
 ) -> (usize, Vec<String>) {
@@ -136,39 +142,32 @@ async fn run_single_agent(
         reasoning_content: None,
     });
 
+    let tool_defs = ctx.catalog.request_tools();
     let mut result_parts: Vec<String> = Vec::new();
 
     loop {
-        // --- (a) Stream from LLM ---
         let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
-        let client = ApiClient::new(server.clone());
+        let client = ApiClient::new(ctx.server.clone());
         let request = ChatRequest {
-            model: model.clone(),
+            model: ctx.model.clone(),
             messages: conversation.clone(),
             stream: true,
-            tools: if tool_defs.is_empty() {
-                None
-            } else {
-                Some(tool_defs.clone())
-            },
+            tools: (!tool_defs.is_empty()).then(|| tool_defs.clone()),
             think: true,
             max_tokens: None,
             chat_template_kwargs: None,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
         };
-
         tokio::spawn(async move {
             let _ = client.chat_stream(request, stream_tx).await;
         });
 
-        // --- (b) Process stream events locally ---
         let mut streaming_buffer = String::new();
         let mut assembling_tool_calls: HashMap<u32, ToolCall> = HashMap::new();
-
         while let Some(event) = stream_rx.recv().await {
             match event {
-                StreamEvent::Reasoning(_) => {}
+                StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
                 StreamEvent::Token(text) => {
                     streaming_buffer.push_str(&text);
                     let _ = tx.send(AppEvent::BackgroundTaskOutput {
@@ -200,60 +199,47 @@ async fn run_single_agent(
                         }
                     }
                 }
-                StreamEvent::Usage(_) => {}
                 StreamEvent::Done => break,
             }
         }
 
-        // --- (c) Finalize the stream turn ---
-        if !streaming_buffer.is_empty() {
-            conversation.push(Message {
-                role: "assistant".into(),
-                content: Some(streaming_buffer.clone()),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            });
-            result_parts.push(streaming_buffer);
-        }
-
-        if assembling_tool_calls.is_empty() {
-            // No tool calls — agent is done
-            break;
-        }
-
-        // Sort by index for deterministic ordering
         let mut sorted: Vec<(u32, ToolCall)> = assembling_tool_calls.into_iter().collect();
         sorted.sort_by_key(|(idx, _)| *idx);
         let tool_calls: Vec<ToolCall> = sorted.into_iter().map(|(_, tc)| tc).collect();
 
-        // Push assistant message with tool calls
+        if !streaming_buffer.is_empty() {
+            result_parts.push(streaming_buffer.clone());
+        }
+        if tool_calls.is_empty() {
+            if !streaming_buffer.is_empty() {
+                conversation.push(Message {
+                    role: "assistant".into(),
+                    content: Some(streaming_buffer),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+            }
+            break;
+        }
         conversation.push(Message {
             role: "assistant".into(),
-            content: None,
+            content: (!streaming_buffer.is_empty()).then_some(streaming_buffer),
             tool_calls: Some(tool_calls.clone()),
             tool_call_id: None,
             reasoning_content: None,
         });
 
-        // --- (d) Execute each tool call ---
         for tc in &tool_calls {
-            let tool_name = &tc.function.name;
-            let arguments = &tc.function.arguments;
-
-            // Send progress summary
             let _ = tx.send(AppEvent::BackgroundTaskOutput {
                 label: label.clone(),
                 chunk: format!(
                     "\u{2699} {}: {}\n",
-                    tool_name,
-                    truncate_args(arguments, 120)
+                    tc.function.name,
+                    truncate_args(&tc.function.arguments, 120)
                 ),
             });
-
-            let (output, _success) =
-                execute_tool_directly(tool_name, arguments, &mcp_servers, &mcp_tool_map).await;
-
+            let (_, output, _ok) = run_tool(&ctx, tc, &format!("{label}-agent{index}")).await;
             conversation.push(Message {
                 role: "tool".into(),
                 content: Some(output),
@@ -262,90 +248,16 @@ async fn run_single_agent(
                 reasoning_content: None,
             });
         }
-
-        // Loop back to step (a) for the next LLM turn
     }
 
     (index, result_parts)
 }
 
-/// Execute a tool directly without going through the event loop.
-///
-/// Returns `(output, success)`.
-#[cfg(not(tarpaulin_include))]
-async fn execute_tool_directly(
-    tool_name: &str,
-    arguments: &str,
-    mcp_servers: &HashMap<String, Arc<Mutex<McpServer>>>,
-    mcp_tool_map: &HashMap<String, (String, String)>,
-) -> (String, bool) {
-    match tool_name {
-        "shell" => match ShellTool.execute(arguments).await {
-            Ok(o) => (o, true),
-            Err(e) => (e.to_string(), false),
-        },
-        "read_file" => match ReadFileTool.execute(arguments).await {
-            Ok(o) => (o, true),
-            Err(e) => (e.to_string(), false),
-        },
-        "write_file" => match WriteFileTool.execute(arguments).await {
-            Ok(o) => (o, true),
-            Err(e) => (e.to_string(), false),
-        },
-        "edit_file" => match EditFileTool.execute(arguments).await {
-            Ok(o) => (o, true),
-            Err(e) => (e.to_string(), false),
-        },
-        "list_files" => match ListFilesTool.execute(arguments).await {
-            Ok(o) => (o, true),
-            Err(e) => (e.to_string(), false),
-        },
-        crate::web::RESEARCH => (
-            "research is not available inside background subagents".into(),
-            false,
-        ),
-        name if crate::web::handles(name) => match crate::web::execute(name, arguments).await {
-            Ok(o) => (o, true),
-            Err(e) => (format!("{e:#}"), false),
-        },
-        name if name.starts_with("mcp_") => {
-            if let Some((server_name, real_tool_name)) = mcp_tool_map.get(name) {
-                if let Some(server) = mcp_servers.get(server_name) {
-                    let mut srv = server.lock().await;
-                    let args: serde_json::Value =
-                        serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
-                    match srv.call_tool(real_tool_name, args).await {
-                        Ok(output) => (output, true),
-                        Err(e) => (e.to_string(), false),
-                    }
-                } else {
-                    (format!("MCP server not found: {}", server_name), false)
-                }
-            } else {
-                (format!("Unknown MCP tool: {}", name), false)
-            }
-        }
-        "todo" | "todo_complete" | "wipe_todo" => (
-            "(todo tools not available in background subagents)".into(),
-            false,
-        ),
-        "subagent" | "bg_run" | "bg_status" | "bg_cancel" => (
-            format!(
-                "Tool '{}' cannot be used inside background subagents",
-                tool_name
-            ),
-            false,
-        ),
-        _ => (format!("Unknown tool: {}", tool_name), false),
-    }
-}
-
 /// Truncate a string for display in progress messages.
 fn truncate_args(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len])
+    match s.char_indices().nth(max_len) {
+        None => s.to_string(),
+        Some((i, _)) => format!("{}...", &s[..i]),
     }
 }
 
@@ -361,6 +273,62 @@ mod tests {
     #[test]
     fn truncate_args_exact_length() {
         assert_eq!(truncate_args("12345", 5), "12345");
+    }
+
+    fn ctx_with(decide: UnattendedPolicy) -> Context {
+        use crate::tools::Tool;
+        let defs = vec![
+            crate::tools::shell::ShellTool.to_definition(),
+            crate::tools::filesystem::ReadFileTool.to_definition(),
+        ];
+        Context {
+            server: ServerConfig {
+                name: "x".into(),
+                url: "http://127.0.0.1:9".into(),
+                api_key: None,
+            },
+            model: "m".into(),
+            catalog: Arc::new(Catalog::new(defs, |_| false)),
+            env: ExecEnv::default(),
+            decide,
+            output_limits: (0, None),
+        }
+    }
+
+    fn call(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: "c".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn background_tools_follow_the_policy() {
+        let deny_shell: UnattendedPolicy = Arc::new(|t: &str, _a: &str| {
+            if t == "shell" {
+                Decision::Deny("needs approval".into())
+            } else {
+                Decision::Allow
+            }
+        });
+        let ctx = ctx_with(deny_shell);
+        let (_, out, ok) =
+            run_tool(&ctx, &call("shell", r#"{"command":"echo hacked"}"#), "t").await;
+        assert!(!ok && out == "needs approval", "{out}");
+        let (_, out, ok) =
+            run_tool(&ctx, &call("read_file", r#"{"path":"/nonexistent"}"#), "t").await;
+        assert!(!ok && out.contains("No such file"));
+        let (_, out, ok) = run_tool(&ctx, &call("subagent", "{}"), "t").await;
+        assert!(!ok && out.contains("not available in background"));
+        let (_, out, ok) = run_tool(&ctx, &call("write_file", "{}"), "t").await;
+        assert!(
+            !ok && out.contains("not available"),
+            "not in the catalog: {out}"
+        );
     }
 
     #[test]

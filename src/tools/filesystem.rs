@@ -1,14 +1,32 @@
-use anyhow::Result;
+//! File tools: read_file, write_file, edit_file, list_files, grep.
+//! Relative paths are relative to the project directory (the process cwd).
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::tools::Tool;
+
+const DEFAULT_READ_LINES: usize = 2000;
+const MAX_LINE_CHARS: usize = 2000;
+const MAX_LIST: usize = 500;
+const DEFAULT_GREP: usize = 100;
+const MAX_GREP: usize = 500;
+/// Directories skipped by list_files patterns and grep unless named.
+const NOISE_DIRS: [&str; 5] = [".git", "target", "node_modules", ".venv", "__pycache__"];
+
+// --- read_file -------------------------------------------------------------
 
 pub struct ReadFileTool;
 
 #[derive(Deserialize)]
 struct ReadFileArgs {
     path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[async_trait]
@@ -17,21 +35,77 @@ impl Tool for ReadFileTool {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Read the contents of a file at the given path."
+        "Read a text file. Lines are numbered (number, tab, text); the numbers are not part \
+         of the file. Long files: use offset/limit."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
-            "properties": { "path": { "type": "string", "description": "File path to read" } },
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "description": "First line (1-based)"},
+                "limit": {"type": "integer", "description": "Max lines (default 2000)"}
+            },
             "required": ["path"]
         })
     }
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args: ReadFileArgs = serde_json::from_str(arguments)?;
-        let contents = tokio::fs::read_to_string(&args.path).await?;
-        Ok(contents)
+        let meta = tokio::fs::metadata(&args.path).await?;
+        if meta.is_dir() {
+            bail!("{} is a directory; use list_files", args.path);
+        }
+        let bytes = tokio::fs::read(&args.path).await?;
+        if bytes[..bytes.len().min(8192)].contains(&0) {
+            bail!(
+                "{} looks binary ({} bytes); inspect it with shell (file, xxd | head) if needed",
+                args.path,
+                bytes.len()
+            );
+        }
+        Ok(number_lines(
+            &String::from_utf8_lossy(&bytes),
+            args.offset.unwrap_or(1),
+            args.limit.unwrap_or(DEFAULT_READ_LINES),
+        ))
     }
 }
+
+/// `cat -n`-style view of lines `offset..offset+limit` (1-based).
+pub fn number_lines(text: &str, offset: usize, limit: usize) -> String {
+    if text.is_empty() {
+        return "(empty file)".into();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let start = offset.max(1);
+    if start > total {
+        return format!("(offset {start} is past the end: the file has {total} lines)");
+    }
+    let end = (start - 1 + limit.max(1)).min(total);
+    let mut out = String::new();
+    for (i, line) in lines[start - 1..end].iter().enumerate() {
+        let n = start + i;
+        match line.char_indices().nth(MAX_LINE_CHARS) {
+            Some((cut, _)) => out.push_str(&format!(
+                "{n:>6}\t{}…[+{} chars]\n",
+                &line[..cut],
+                line[cut..].chars().count()
+            )),
+            None => out.push_str(&format!("{n:>6}\t{line}\n")),
+        }
+    }
+    if end < total || start > 1 {
+        out.push_str(&format!("[lines {start}-{end} of {total}"));
+        if end < total {
+            out.push_str(&format!("; continue with offset={}", end + 1));
+        }
+        out.push(']');
+    }
+    out.trim_end().to_string()
+}
+
+// --- write_file ------------------------------------------------------------
 
 pub struct WriteFileTool;
 
@@ -47,31 +121,39 @@ impl Tool for WriteFileTool {
         "write_file"
     }
     fn description(&self) -> &str {
-        "Write content to a file at the given path. Creates the file if it doesn't exist, overwrites if it does."
+        "Create or overwrite a file with the given content (parent directories are created). \
+         Prefer edit_file for changes to existing files."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File path to write" },
-                "content": { "type": "string", "description": "Content to write" }
+                "path": {"type": "string"},
+                "content": {"type": "string"}
             },
             "required": ["path", "content"]
         })
     }
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args: WriteFileArgs = serde_json::from_str(arguments)?;
-        if let Some(parent) = std::path::Path::new(&args.path).parent() {
+        let existed = Path::new(&args.path).exists();
+        if let Some(parent) = Path::new(&args.path).parent()
+            && !parent.as_os_str().is_empty()
+        {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::write(&args.path, &args.content).await?;
         Ok(format!(
-            "Wrote {} bytes to {}",
-            args.content.len(),
-            args.path
+            "{} {} ({} lines, {} bytes)",
+            if existed { "Overwrote" } else { "Created" },
+            args.path,
+            args.content.lines().count(),
+            args.content.len()
         ))
     }
 }
+
+// --- edit_file -------------------------------------------------------------
 
 pub struct EditFileTool;
 
@@ -80,6 +162,8 @@ struct EditFileArgs {
     path: String,
     old_string: String,
     new_string: String,
+    #[serde(default)]
+    replace_all: bool,
 }
 
 #[async_trait]
@@ -88,46 +172,119 @@ impl Tool for EditFileTool {
         "edit_file"
     }
     fn description(&self) -> &str {
-        "Edit a file by replacing an exact string match with new content. The old_string must match exactly once in the file."
+        "Replace exact text in a file. old_string must match exactly (whitespace included) \
+         and be unique unless replace_all is true."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File path to edit" },
-                "old_string": { "type": "string", "description": "The exact string to find and replace (must be unique in the file)" },
-                "new_string": { "type": "string", "description": "The replacement string" }
+                "path": {"type": "string"},
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+                "replace_all": {"type": "boolean"}
             },
             "required": ["path", "old_string", "new_string"]
         })
     }
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args: EditFileArgs = serde_json::from_str(arguments)?;
+        if args.old_string.is_empty() {
+            bail!("old_string is empty; use write_file to create a file");
+        }
         let contents = tokio::fs::read_to_string(&args.path).await?;
-        let count = contents.matches(&args.old_string).count();
-        if count == 0 {
-            anyhow::bail!("old_string not found in {}", args.path);
+        let lines = match_lines(&contents, &args.old_string);
+        match lines.len() {
+            0 => bail!(
+                "old_string not found in {}. {}",
+                args.path,
+                not_found_hint(&contents, &args.old_string)
+            ),
+            n if n > 1 && !args.replace_all => bail!(
+                "old_string matches {n} times in {} (lines {}). Include more surrounding text \
+                 to make it unique, or set replace_all=true.",
+                args.path,
+                list_lines(&lines)
+            ),
+            _ => {}
         }
-        if count > 1 {
-            anyhow::bail!(
-                "old_string matches {} times in {} — must be unique",
-                count,
-                args.path
-            );
-        }
-        let new_contents = contents.replacen(&args.old_string, &args.new_string, 1);
-        tokio::fs::write(&args.path, &new_contents).await?;
-        Ok(format!("Edited {} — replaced 1 occurrence", args.path))
+        let updated = if args.replace_all {
+            contents.replace(&args.old_string, &args.new_string)
+        } else {
+            contents.replacen(&args.old_string, &args.new_string, 1)
+        };
+        tokio::fs::write(&args.path, &updated).await?;
+        Ok(format!(
+            "Edited {}: {} replacement{} (line{} {})",
+            args.path,
+            lines.len(),
+            if lines.len() == 1 { "" } else { "s" },
+            if lines.len() == 1 { "" } else { "s" },
+            list_lines(&lines)
+        ))
     }
 }
+
+/// 1-based line numbers where `needle` starts (non-overlapping).
+fn match_lines(hay: &str, needle: &str) -> Vec<usize> {
+    hay.match_indices(needle)
+        .map(|(i, _)| hay[..i].matches('\n').count() + 1)
+        .collect()
+}
+
+fn list_lines(lines: &[usize]) -> String {
+    let mut s: Vec<String> = lines.iter().take(10).map(|n| n.to_string()).collect();
+    if lines.len() > 10 {
+        s.push("…".into());
+    }
+    s.join(", ")
+}
+
+fn not_found_hint(contents: &str, old: &str) -> String {
+    let numbered = old.lines().filter(|l| !l.trim().is_empty()).all(|l| {
+        let t = l.trim_start();
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        digits > 0 && t[digits..].starts_with('\t')
+    });
+    if numbered {
+        return "old_string contains read_file line numbers: remove the number+tab prefix \
+                from each line."
+            .into();
+    }
+    let first = old
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    if !first.is_empty()
+        && let Some((n, line)) = contents
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.trim() == first)
+    {
+        return format!(
+            "Its first line matches line {} when whitespace is ignored: {:?}. Copy the exact \
+             indentation and line breaks from read_file.",
+            n + 1,
+            crate::web::clip(line, 120)
+        );
+    }
+    "Read the file again with read_file and copy the text exactly.".into()
+}
+
+// --- list_files ------------------------------------------------------------
 
 pub struct ListFilesTool;
 
 #[derive(Deserialize)]
 struct ListFilesArgs {
+    #[serde(default = "dot")]
     path: String,
-    #[serde(default)]
     pattern: Option<String>,
+}
+
+fn dot() -> String {
+    ".".into()
 }
 
 #[async_trait]
@@ -136,290 +293,431 @@ impl Tool for ListFilesTool {
         "list_files"
     }
     fn description(&self) -> &str {
-        "List files in a directory. Optionally filter with a glob pattern."
+        "List a directory, or find files with a glob pattern ('**/*.rs' searches \
+         subdirectories; .git, target, node_modules are skipped)."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Directory path to list" },
-                "pattern": { "type": "string", "description": "Optional glob pattern (e.g. '*.rs')" }
-            },
-            "required": ["path"]
+                "path": {"type": "string", "description": "Directory (default .)"},
+                "pattern": {"type": "string"}
+            }
         })
     }
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args: ListFilesArgs = serde_json::from_str(arguments)?;
-        let glob_pattern = if let Some(ref pat) = args.pattern {
-            format!("{}/{}", args.path, pat)
-        } else {
-            format!("{}/*", args.path)
+        let base = args.path.trim_end_matches('/');
+        let base = if base.is_empty() { "/" } else { base };
+        let mut entries: Vec<String> = match &args.pattern {
+            None => {
+                let mut rd = tokio::fs::read_dir(base).await?;
+                let mut v = Vec::new();
+                while let Some(e) = rd.next_entry().await? {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let dir = e.file_type().await.is_ok_and(|t| t.is_dir());
+                    v.push(if dir { format!("{name}/") } else { name });
+                }
+                v
+            }
+            Some(pat) => {
+                let named = |d: &str| pat.contains(d);
+                glob::glob(&format!("{base}/{pat}"))?
+                    .flatten()
+                    .filter(|p| {
+                        !p.components().any(|c| {
+                            let c = c.as_os_str().to_string_lossy();
+                            NOISE_DIRS.contains(&c.as_ref()) && !named(&c)
+                        })
+                    })
+                    .map(|p| {
+                        let s = p.display().to_string();
+                        if p.is_dir() { format!("{s}/") } else { s }
+                    })
+                    .collect()
+            }
         };
-        let mut entries = Vec::new();
-        for path in glob::glob(&glob_pattern)?.flatten() {
-            entries.push(path.display().to_string());
-        }
         entries.sort();
-        Ok(entries.join("\n"))
+        let total = entries.len();
+        if total == 0 {
+            return Ok("(no matches)".into());
+        }
+        entries.truncate(MAX_LIST);
+        let mut out = entries.join("\n");
+        if total > MAX_LIST {
+            out.push_str(&format!(
+                "\n[{} more not shown; use a narrower path or pattern]",
+                total - MAX_LIST
+            ));
+        }
+        Ok(out)
+    }
+}
+
+// --- grep ------------------------------------------------------------------
+
+pub struct GrepTool;
+
+#[derive(Deserialize)]
+struct GrepArgs {
+    pattern: String,
+    #[serde(default = "dot")]
+    path: String,
+    glob: Option<String>,
+    #[serde(default)]
+    ignore_case: bool,
+    max_results: Option<usize>,
+}
+
+#[async_trait]
+impl Tool for GrepTool {
+    fn name(&self) -> &str {
+        "grep"
+    }
+    fn description(&self) -> &str {
+        "Search file contents with a regular expression; returns path:line:text. Skips \
+         binary files and .git/target/node_modules."
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Extended regex"},
+                "path": {"type": "string"},
+                "glob": {"type": "string", "description": "e.g. *.rs"},
+                "ignore_case": {"type": "boolean"},
+                "max_results": {"type": "integer"}
+            },
+            "required": ["pattern"]
+        })
+    }
+    async fn execute(&self, arguments: &str) -> Result<String> {
+        let args: GrepArgs = serde_json::from_str(arguments)?;
+        let max = args.max_results.unwrap_or(DEFAULT_GREP).clamp(1, MAX_GREP);
+        let mut cmd;
+        if crate::web::find_executable("rg").is_some() {
+            cmd = tokio::process::Command::new("rg");
+            cmd.args(["--line-number", "--no-heading", "--color", "never"]);
+            if args.ignore_case {
+                cmd.arg("-i");
+            }
+            if let Some(g) = &args.glob {
+                cmd.args(["-g", g]);
+            }
+            for d in NOISE_DIRS {
+                cmd.args(["-g", &format!("!{d}/")]);
+            }
+        } else {
+            cmd = tokio::process::Command::new("grep");
+            cmd.args(["-rnIE", "--color=never"]);
+            if args.ignore_case {
+                cmd.arg("-i");
+            }
+            if let Some(g) = &args.glob {
+                cmd.arg(format!("--include={g}"));
+            }
+            for d in NOISE_DIRS {
+                cmd.arg(format!("--exclude-dir={d}"));
+            }
+        }
+        cmd.arg("-e")
+            .arg(&args.pattern)
+            .arg(&args.path)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+            Ok(r) => r?,
+            Err(_) => bail!("grep timed out after 30 s; narrow the path or pattern"),
+        };
+        match out.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok("(no matches)".into()),
+            _ => bail!(
+                "grep failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut result: Vec<String> = lines
+            .iter()
+            .take(max)
+            .map(|l| crate::web::clip(l, 300))
+            .collect();
+        if lines.len() > max {
+            result.push(format!(
+                "[{} more matches not shown; narrow the pattern, path or glob]",
+                lines.len() - max
+            ));
+        }
+        Ok(result.join("\n"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::Tool;
     use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("llama-chat-fs-test-{}", name));
+        let dir = std::env::temp_dir().join(format!("llama-chat-fs-test-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    // --- ReadFileTool ---
-
-    #[test]
-    fn read_file_tool_metadata() {
-        let tool = ReadFileTool;
-        assert_eq!(tool.name(), "read_file");
-        assert!(!tool.description().is_empty());
-        let schema = tool.parameters_schema();
-        assert_eq!(schema["type"], "object");
+    fn args(v: serde_json::Value) -> String {
+        v.to_string()
     }
 
-    #[tokio::test]
-    async fn read_file_existing() {
-        let dir = temp_dir("read-existing");
-        let file = dir.join("hello.txt");
-        std::fs::write(&file, "hello world").unwrap();
+    // --- read_file ---
 
-        let tool = ReadFileTool;
-        let result = tool
-            .execute(&format!(r#"{{"path": "{}"}}"#, file.display()))
+    #[tokio::test]
+    async fn read_numbers_lines_and_pages() {
+        let dir = temp_dir("read");
+        let f = dir.join("a.txt");
+        let text: String = (1..=10).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&f, &text).unwrap();
+        let p = f.display().to_string();
+        let all = ReadFileTool
+            .execute(&args(serde_json::json!({"path": p})))
             .await
             .unwrap();
-        assert_eq!(result, "hello world");
-
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[tokio::test]
-    async fn read_file_nonexistent() {
-        let tool = ReadFileTool;
-        let result = tool
-            .execute(r#"{"path": "/tmp/llama-chat-fs-test-nonexistent-file-xyz"}"#)
-            .await;
-        assert!(result.is_err());
-    }
-
-    // --- WriteFileTool ---
-
-    #[test]
-    fn write_file_tool_metadata() {
-        let tool = WriteFileTool;
-        assert_eq!(tool.name(), "write_file");
-        assert!(!tool.description().is_empty());
-    }
-
-    #[tokio::test]
-    async fn write_file_new() {
-        let dir = temp_dir("write-new");
-        let file = dir.join("output.txt");
-
-        let tool = WriteFileTool;
-        let result = tool
-            .execute(&format!(
-                r#"{{"path": "{}", "content": "test content"}}"#,
-                file.display()
+        assert!(all.starts_with("     1\tline 1\n"));
+        assert!(
+            all.ends_with("    10\tline 10"),
+            "no footer when complete: {all}"
+        );
+        let part = ReadFileTool
+            .execute(&args(
+                serde_json::json!({"path": p, "offset": 3, "limit": 2}),
             ))
             .await
             .unwrap();
-
-        assert!(result.contains("12 bytes"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "test content");
-
+        assert_eq!(
+            part,
+            "     3\tline 3\n     4\tline 4\n[lines 3-4 of 10; continue with offset=5]"
+        );
+        let past = ReadFileTool
+            .execute(&args(serde_json::json!({"path": p, "offset": 50})))
+            .await
+            .unwrap();
+        assert!(past.contains("past the end"));
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
-    async fn write_file_overwrite() {
-        let dir = temp_dir("write-overwrite");
-        let file = dir.join("existing.txt");
-        std::fs::write(&file, "old content").unwrap();
-
-        let tool = WriteFileTool;
-        tool.execute(&format!(
-            r#"{{"path": "{}", "content": "new content"}}"#,
-            file.display()
-        ))
-        .await
-        .unwrap();
-
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new content");
-
+    async fn read_refuses_binary_and_dirs() {
+        let dir = temp_dir("read-bin");
+        let f = dir.join("b.bin");
+        std::fs::write(&f, [0u8, 1, 2, 3]).unwrap();
+        let e = ReadFileTool
+            .execute(&args(serde_json::json!({"path": f.display().to_string()})))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("binary"));
+        let e = ReadFileTool
+            .execute(&args(
+                serde_json::json!({"path": dir.display().to_string()}),
+            ))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("directory"));
+        assert!(
+            ReadFileTool
+                .execute(r#"{"path":"/nonexistent/x"}"#)
+                .await
+                .is_err()
+        );
         std::fs::remove_dir_all(dir).ok();
     }
-
-    #[tokio::test]
-    async fn write_file_creates_parent_dirs() {
-        let dir = temp_dir("write-parent");
-        let file = dir.join("sub/dir/deep.txt");
-
-        let tool = WriteFileTool;
-        tool.execute(&format!(
-            r#"{{"path": "{}", "content": "deep"}}"#,
-            file.display()
-        ))
-        .await
-        .unwrap();
-
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "deep");
-
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    // --- EditFileTool ---
 
     #[test]
-    fn edit_file_tool_metadata() {
-        let tool = EditFileTool;
-        assert_eq!(tool.name(), "edit_file");
-        assert!(!tool.description().is_empty());
+    fn long_lines_are_cut_and_empty_files_reported() {
+        let long = "x".repeat(MAX_LINE_CHARS + 5);
+        assert!(number_lines(&long, 1, 10).ends_with("…[+5 chars]"));
+        assert_eq!(number_lines("", 1, 10), "(empty file)");
     }
+
+    // --- write_file ---
 
     #[tokio::test]
-    async fn edit_file_successful() {
-        let dir = temp_dir("edit-success");
-        let file = dir.join("code.rs");
-        std::fs::write(&file, "fn main() {\n    println!(\"old\");\n}\n").unwrap();
-
-        let tool = EditFileTool;
-        let result = tool.execute(&format!(
-            r#"{{"path": "{}", "old_string": "println!(\"old\")", "new_string": "println!(\"new\")"}}"#,
-            file.display()
-        )).await.unwrap();
-
-        assert!(result.contains("Edited"));
-        let content = std::fs::read_to_string(&file).unwrap();
-        assert!(content.contains("println!(\"new\")"));
-        assert!(!content.contains("println!(\"old\")"));
-
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[tokio::test]
-    async fn edit_file_old_string_not_found() {
-        let dir = temp_dir("edit-not-found");
-        let file = dir.join("test.txt");
-        std::fs::write(&file, "abc def").unwrap();
-
-        let tool = EditFileTool;
-        let result = tool
-            .execute(&format!(
-                r#"{{"path": "{}", "old_string": "xyz", "new_string": "new"}}"#,
-                file.display()
-            ))
-            .await;
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("not found"));
-
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[tokio::test]
-    async fn edit_file_multiple_matches() {
-        let dir = temp_dir("edit-multi");
-        let file = dir.join("test.txt");
-        std::fs::write(&file, "aaa bbb aaa").unwrap();
-
-        let tool = EditFileTool;
-        let result = tool
-            .execute(&format!(
-                r#"{{"path": "{}", "old_string": "aaa", "new_string": "ccc"}}"#,
-                file.display()
-            ))
-            .await;
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("2 times"));
-
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[tokio::test]
-    async fn edit_file_nonexistent() {
-        let tool = EditFileTool;
-        let result = tool.execute(
-            r#"{"path": "/tmp/llama-chat-fs-test-nonexistent-edit.txt", "old_string": "a", "new_string": "b"}"#
-        ).await;
-        assert!(result.is_err());
-    }
-
-    // --- ListFilesTool ---
-
-    #[test]
-    fn list_files_tool_metadata() {
-        let tool = ListFilesTool;
-        assert_eq!(tool.name(), "list_files");
-        assert!(!tool.description().is_empty());
-    }
-
-    #[tokio::test]
-    async fn list_files_directory() {
-        let dir = temp_dir("list-dir");
-        std::fs::write(dir.join("alpha.txt"), "").unwrap();
-        std::fs::write(dir.join("beta.txt"), "").unwrap();
-        std::fs::write(dir.join("gamma.rs"), "").unwrap();
-
-        let tool = ListFilesTool;
-        let result = tool
-            .execute(&format!(r#"{{"path": "{}"}}"#, dir.display()))
+    async fn write_reports_created_and_overwrote() {
+        let dir = temp_dir("write");
+        let f = dir.join("sub/dir/x.txt").display().to_string();
+        let r = WriteFileTool
+            .execute(&args(serde_json::json!({"path": f, "content": "a\nb\n"})))
             .await
             .unwrap();
-
-        assert!(result.contains("alpha.txt"));
-        assert!(result.contains("beta.txt"));
-        assert!(result.contains("gamma.rs"));
-
+        assert_eq!(r, format!("Created {f} (2 lines, 4 bytes)"));
+        let r = WriteFileTool
+            .execute(&args(serde_json::json!({"path": f, "content": "new"})))
+            .await
+            .unwrap();
+        assert!(r.starts_with("Overwrote"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
         std::fs::remove_dir_all(dir).ok();
     }
 
-    #[tokio::test]
-    async fn list_files_with_pattern() {
-        let dir = temp_dir("list-pattern");
-        std::fs::write(dir.join("foo.rs"), "").unwrap();
-        std::fs::write(dir.join("bar.rs"), "").unwrap();
-        std::fs::write(dir.join("baz.txt"), "").unwrap();
+    // --- edit_file ---
 
-        let tool = ListFilesTool;
-        let result = tool
-            .execute(&format!(
-                r#"{{"path": "{}", "pattern": "*.rs"}}"#,
-                dir.display()
+    #[tokio::test]
+    async fn edit_unique_multiple_and_replace_all() {
+        let dir = temp_dir("edit");
+        let f = dir.join("c.rs");
+        std::fs::write(&f, "fn a() {}\nlet x = 1;\nlet x = 1;\n").unwrap();
+        let p = f.display().to_string();
+        let r = EditFileTool
+            .execute(&args(
+                serde_json::json!({"path": p, "old_string": "fn a()", "new_string": "fn b()"}),
             ))
             .await
             .unwrap();
-
-        assert!(result.contains("foo.rs"));
-        assert!(result.contains("bar.rs"));
-        assert!(!result.contains("baz.txt"));
-
+        assert_eq!(r, format!("Edited {p}: 1 replacement (line 1)"));
+        let e = EditFileTool
+            .execute(&args(serde_json::json!({"path": p, "old_string": "let x = 1;", "new_string": "let y = 2;"})))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("matches 2 times") && e.contains("lines 2, 3") && e.contains("replace_all"),
+            "{e}"
+        );
+        let r = EditFileTool
+            .execute(&args(serde_json::json!({"path": p, "old_string": "let x = 1;", "new_string": "let y = 2;", "replace_all": true})))
+            .await
+            .unwrap();
+        assert!(r.contains("2 replacements (lines 2, 3)"));
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "fn b() {}\nlet y = 2;\nlet y = 2;\n"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
-    async fn list_files_empty_directory() {
-        let dir = temp_dir("list-empty");
+    async fn edit_not_found_hints() {
+        let dir = temp_dir("edit-hint");
+        let f = dir.join("d.rs");
+        std::fs::write(&f, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        let p = f.display().to_string();
+        let e = EditFileTool
+            .execute(&args(serde_json::json!({"path": p, "old_string": "     2\t    println!(\"hi\");", "new_string": "x"})))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("line numbers"), "{e}");
+        let e = EditFileTool
+            .execute(&args(serde_json::json!({"path": p, "old_string": "fn main() {\nprintln!(\"hi\");", "new_string": "x"})))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("matches line 1 when whitespace is ignored"),
+            "{e}"
+        );
+        let e = EditFileTool
+            .execute(&args(
+                serde_json::json!({"path": p, "old_string": "nothing like it", "new_string": "x"}),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Read the file again"));
+        assert!(
+            EditFileTool
+                .execute(&args(
+                    serde_json::json!({"path": p, "old_string": "", "new_string": "x"})
+                ))
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
 
-        let tool = ListFilesTool;
-        let result = tool
-            .execute(&format!(r#"{{"path": "{}"}}"#, dir.display()))
+    // --- list_files ---
+
+    #[tokio::test]
+    async fn list_dir_pattern_recursive_and_noise() {
+        let dir = temp_dir("list");
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "").unwrap();
+        std::fs::write(dir.join("src/deep/c.rs"), "").unwrap();
+        std::fs::write(dir.join("target/debug/junk.rs"), "").unwrap();
+        let p = dir.display().to_string();
+        let top = ListFilesTool
+            .execute(&args(serde_json::json!({"path": p})))
             .await
             .unwrap();
-        assert!(result.is_empty());
+        assert_eq!(top, "a.txt\nsrc/\ntarget/");
+        let rs = ListFilesTool
+            .execute(&args(serde_json::json!({"path": p, "pattern": "**/*.rs"})))
+            .await
+            .unwrap();
+        assert!(rs.contains("src/b.rs") && rs.contains("src/deep/c.rs"));
+        assert!(!rs.contains("junk.rs"), "target/ skipped: {rs}");
+        let t = ListFilesTool
+            .execute(&args(
+                serde_json::json!({"path": p, "pattern": "target/**/*.rs"}),
+            ))
+            .await
+            .unwrap();
+        assert!(t.contains("junk.rs"), "named noise dir is searched");
+        let none = ListFilesTool
+            .execute(&args(serde_json::json!({"path": p, "pattern": "*.zzz"})))
+            .await
+            .unwrap();
+        assert_eq!(none, "(no matches)");
+        std::fs::remove_dir_all(dir).ok();
+    }
 
+    // --- grep ---
+
+    #[tokio::test]
+    async fn grep_finds_caps_and_filters() {
+        let dir = temp_dir("grep");
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn alpha() {}\nfn Beta() {}\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "fn alpha in text\n").unwrap();
+        std::fs::write(dir.join("target/x.rs"), "fn alpha() {}\n").unwrap();
+        let p = dir.display().to_string();
+        let r = GrepTool
+            .execute(&args(serde_json::json!({"pattern": "fn alpha", "path": p})))
+            .await
+            .unwrap();
+        assert!(
+            r.contains("a.rs:1:fn alpha() {}") && r.contains("b.txt:1:"),
+            "{r}"
+        );
+        assert!(!r.contains("target"), "{r}");
+        let r = GrepTool
+            .execute(&args(
+                serde_json::json!({"pattern": "alpha", "path": p, "glob": "*.rs"}),
+            ))
+            .await
+            .unwrap();
+        assert!(!r.contains("b.txt"));
+        let r = GrepTool
+            .execute(&args(
+                serde_json::json!({"pattern": "beta", "path": p, "ignore_case": true}),
+            ))
+            .await
+            .unwrap();
+        assert!(r.contains("Beta"));
+        let r = GrepTool
+            .execute(&args(
+                serde_json::json!({"pattern": "fn", "path": p, "max_results": 1}),
+            ))
+            .await
+            .unwrap();
+        assert!(r.contains("more matches not shown"));
+        let r = GrepTool
+            .execute(&args(serde_json::json!({"pattern": "zzzz", "path": p})))
+            .await
+            .unwrap();
+        assert_eq!(r, "(no matches)");
         std::fs::remove_dir_all(dir).ok();
     }
 }

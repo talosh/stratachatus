@@ -7,17 +7,21 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::api::client::{ApiClient, StreamEvent};
 use crate::api::types::*;
+use crate::app_tools::{Caller, Scope};
 use crate::config::mcp_config::McpConfig;
 use crate::config::settings::AppConfig;
 use crate::config::theme::Theme;
 use crate::event::AppEvent;
 use crate::mcp::McpServer;
 use crate::skills::{self, Skill};
+use crate::tools::ToolRegistry;
 use crate::tools::background::{BackgroundTaskManager, BgCancelTool, BgRunTool, BgStatusTool};
-use crate::tools::filesystem::{EditFileTool, ListFilesTool, ReadFileTool, WriteFileTool};
+use crate::tools::filesystem::{
+    EditFileTool, GrepTool, ListFilesTool, ReadFileTool, WriteFileTool,
+};
 use crate::tools::permissions::PermissionManager;
-use crate::tools::shell::{self, ShellTool};
-use crate::tools::{Tool, ToolRegistry};
+use crate::tools::policy::Decision;
+use crate::tools::shell::ShellTool;
 
 pub struct App {
     pub messages: Vec<ChatEntry>,
@@ -50,10 +54,13 @@ pub struct App {
     pub mcp_servers: HashMap<String, Arc<Mutex<McpServer>>>,
     pub mcp_tool_defs: Vec<ToolDefinition>,
     pub mcp_tool_map: HashMap<String, (String, String)>,
+    /// MCP servers with `trust: true` (their tools run without asking).
+    pub mcp_trusted: std::collections::HashSet<String>,
+    /// MCP tools from servers with `alwaysLoadTools: true` (never deferred).
+    pub mcp_always_loaded: std::collections::HashSet<String>,
     pub event_tx: mpsc::UnboundedSender<AppEvent>,
     pub pending_tool_calls: Vec<ToolCall>,
     pub assembling_tool_calls: HashMap<u32, ToolCall>,
-    pub session_allow: std::collections::HashSet<String>,
     pub tool_output_buffer: String,
     /// Lines in `tool_output_buffer` (counted as chunks arrive).
     pub tool_output_lines: usize,
@@ -150,9 +157,13 @@ pub enum ChatEntry {
 #[derive(Debug, Clone)]
 pub struct PendingPermission {
     pub tool_name: String,
+    /// Shown in the prompt.
     pub command: String,
     pub tool_call_id: String,
     pub arguments: String,
+    /// What "save always" stores (see tools::policy::rule_key).
+    pub key: String,
+    pub caller: Caller,
 }
 
 #[derive(Debug, Clone)]
@@ -188,10 +199,11 @@ impl App {
         tool_registry.register(Box::new(WriteFileTool));
         tool_registry.register(Box::new(EditFileTool));
         tool_registry.register(Box::new(ListFilesTool));
+        tool_registry.register(Box::new(GrepTool));
         tool_registry.register(Box::new(BgRunTool));
         tool_registry.register(Box::new(BgStatusTool));
         tool_registry.register(Box::new(BgCancelTool));
-        let tool_count = tool_registry.tool_count() + 4 + crate::web::definitions().len(); // +3 todo + 1 subagent + web
+        let tool_count = tool_registry.tool_count() + 2 + crate::web::definitions().len(); // + todo + subagent + web
 
         let permissions = PermissionManager::load(&project_dir);
 
@@ -287,21 +299,8 @@ impl App {
             mcp_servers: HashMap::new(),
             mcp_tool_defs: Vec::new(),
             mcp_tool_map: HashMap::new(),
-            session_allow: [
-                "read_file",
-                "write_file",
-                "edit_file",
-                "list_files",
-                "todo",
-                "todo_complete",
-                "wipe_todo",
-                "subagent",
-                crate::web::WEB_SEARCH,
-                crate::web::WEB_FETCH,
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+            mcp_trusted: Default::default(),
+            mcp_always_loaded: Default::default(),
             event_tx,
             pending_tool_calls: Vec::new(),
             assembling_tool_calls: HashMap::new(),
@@ -811,7 +810,15 @@ impl App {
                 if !self.mcp_tool_defs.is_empty() {
                     lines.push(format!("MCP: {}", names(self.mcp_tool_defs.clone())));
                 }
-                lines.push("Todo: todo, todo_complete, wipe_todo · Subagents: subagent".into());
+                lines.push("Todo: todo · Subagents: subagent".into());
+                let deferred = self.catalog(Scope::Main).deferred_names();
+                if !deferred.is_empty() {
+                    lines.push(format!(
+                        "Deferred (listed by name; the model reads them with tool_info and calls \
+                         them via use_tool): {}",
+                        deferred.join(", ")
+                    ));
+                }
                 let tokens = serde_json::to_string(&self.all_tool_definitions())
                     .map_or(0, |j| crate::compact::est_text_tokens(&j));
                 lines.push(format!(
@@ -1029,56 +1036,23 @@ impl App {
     }
 
     pub fn todo_tool_definitions(&self) -> Vec<ToolDefinition> {
-        vec![
-            ToolDefinition {
-                tool_type: "function".into(),
-                function: FunctionDefinition {
-                    name: "todo".into(),
-                    description:
-                        "Create a todo list for tracking task progress. Replaces any existing list."
-                            .into(),
-                    parameters: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "items": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "List of todo item descriptions"
-                            }
-                        },
-                        "required": ["items"]
-                    }),
-                },
+        vec![ToolDefinition {
+            tool_type: "function".into(),
+            function: FunctionDefinition {
+                name: "todo".into(),
+                description: "Task list shown to the user: items replaces the list, done marks \
+                              an item complete (0-based index), clear empties it."
+                    .into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "items": {"type": "array", "items": {"type": "string"}},
+                        "done": {"type": "integer"},
+                        "clear": {"type": "boolean"}
+                    }
+                }),
             },
-            ToolDefinition {
-                tool_type: "function".into(),
-                function: FunctionDefinition {
-                    name: "todo_complete".into(),
-                    description: "Mark a todo item as completed by its zero-based index.".into(),
-                    parameters: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "index": {
-                                "type": "integer",
-                                "description": "Zero-based index of the todo item to mark complete"
-                            }
-                        },
-                        "required": ["index"]
-                    }),
-                },
-            },
-            ToolDefinition {
-                tool_type: "function".into(),
-                function: FunctionDefinition {
-                    name: "wipe_todo".into(),
-                    description: "Clear the entire todo list to start fresh.".into(),
-                    parameters: serde_json::json!({
-                        "type": "object",
-                        "properties": {}
-                    }),
-                },
-            },
-        ]
+        }]
     }
 
     pub fn handle_todo_tool(&mut self, arguments: &str) -> String {
@@ -1371,55 +1345,71 @@ impl App {
     }
 
     pub fn process_next_tool_call(&mut self) {
-        let tc = match self.pending_tool_calls.first() {
-            Some(tc) => tc.clone(),
-            None => {
-                self.request_next();
+        let Some(mut tc) = self.pending_tool_calls.first().cloned() else {
+            self.request_next();
+            return;
+        };
+        let tx = self.event_tx.clone();
+        match self.catalog(Scope::Main).unwrap_use_tool(&tc) {
+            Ok(Some(inner)) => {
+                tc = inner;
+                self.pending_tool_calls[0] = tc.clone();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.pending_tool_calls.remove(0);
+                self.messages.push(ChatEntry::ToolCall {
+                    name: crate::tools::catalog::USE_TOOL.into(),
+                    command: crate::tools::policy::display("use_tool", &tc.function.arguments),
+                    status: "invalid".into(),
+                });
+                let _ = tx.send(AppEvent::ToolResult {
+                    tool_call_id: tc.id,
+                    result: e,
+                    success: false,
+                });
                 return;
             }
-        };
-
-        let tool_name = &tc.function.name;
-        let command_display = if tool_name == "shell" {
-            shell::extract_command(&tc.function.arguments)
-                .unwrap_or_else(|| tc.function.arguments.clone())
+        }
+        let (gate_tool, gate_args) = App::gate_target(&tc.function.name, &tc.function.arguments);
+        let name = if gate_tool != tc.function.name {
+            format!("{} → {gate_tool}", tc.function.name)
         } else {
-            tc.function.arguments.clone()
+            tc.function.name.clone()
         };
-
-        // All built-in tool calls go through the permission system. Use the
-        // extracted shell command for permission lookups so that saved rules
-        // created against bare commands continue to match; for other tools use
-        // the full "{tool} {args}" display string.
-        let permission_key = if tool_name == "shell" {
-            shell::extract_command(&tc.function.arguments)
-                .unwrap_or_else(|| tc.function.arguments.clone())
-        } else {
-            format!("{} {}", tool_name, tc.function.arguments)
-        };
-
-        if self.yolo
-            || self.session_allow.contains(tool_name.as_str())
-            || self.permissions.is_allowed(&permission_key)
-        {
-            self.messages.push(ChatEntry::ToolCall {
-                name: tool_name.clone(),
-                command: command_display,
-                status: "allowed".into(),
-            });
-            self.execute_tool_call(tc);
-        } else {
-            self.messages.push(ChatEntry::ToolCall {
-                name: tool_name.clone(),
-                command: command_display.clone(),
-                status: "pending".into(),
-            });
-            self.pending_permission = Some(PendingPermission {
-                tool_name: tool_name.clone(),
-                command: command_display,
-                tool_call_id: tc.id.clone(),
-                arguments: tc.function.arguments.clone(),
-            });
+        let display = crate::tools::policy::display(&gate_tool, &gate_args);
+        match self.decide(&gate_tool, &gate_args) {
+            Decision::Allow => {
+                self.messages.push(ChatEntry::ToolCall {
+                    name,
+                    command: display,
+                    status: "allowed".into(),
+                });
+                self.execute_tool_call(tc);
+            }
+            Decision::Ask { key, display } => {
+                self.messages.push(ChatEntry::ToolCall {
+                    name,
+                    command: display.clone(),
+                    status: "pending".into(),
+                });
+                self.pending_permission = Some(PendingPermission {
+                    tool_name: tc.function.name.clone(),
+                    command: display,
+                    tool_call_id: tc.id.clone(),
+                    arguments: tc.function.arguments.clone(),
+                    key,
+                    caller: Caller::Main,
+                });
+            }
+            Decision::Deny(reason) => {
+                self.pending_tool_calls.remove(0);
+                let _ = tx.send(AppEvent::ToolResult {
+                    tool_call_id: tc.id,
+                    result: reason,
+                    success: false,
+                });
+            }
         }
     }
 
@@ -1432,81 +1422,19 @@ impl App {
         let call_id = tc.id.clone();
         let tx = self.event_tx.clone();
 
-        // Todo tools: inline state mutation, no async needed
+        if let Some((result, success)) = self.run_state_tool(&tool_name, &arguments, Scope::Main) {
+            let _ = tx.send(AppEvent::ToolResult {
+                tool_call_id: call_id,
+                result,
+                success,
+            });
+            return;
+        }
+
         match tool_name.as_str() {
-            "todo" => {
-                let result = self.handle_todo_tool(&arguments);
-                let _ = tx.send(AppEvent::ToolResult {
-                    tool_call_id: call_id,
-                    result,
-                    success: true,
-                });
-                return;
-            }
-            "todo_complete" => {
-                let (result, success) = match self.handle_todo_complete(&arguments) {
-                    Ok(msg) => (msg, true),
-                    Err(msg) => (msg, false),
-                };
-                let _ = tx.send(AppEvent::ToolResult {
-                    tool_call_id: call_id,
-                    result,
-                    success,
-                });
-                return;
-            }
-            "wipe_todo" => {
-                let result = self.handle_wipe_todo();
-                let _ = tx.send(AppEvent::ToolResult {
-                    tool_call_id: call_id,
-                    result,
-                    success: true,
-                });
-                return;
-            }
-            "bg_status" => {
-                let args: crate::tools::background::BgStatusArgs = serde_json::from_str(&arguments)
-                    .unwrap_or(crate::tools::background::BgStatusArgs { label: None });
-                let result = if let Some(label) = args.label {
-                    match self.bg_tasks.status_one(&label) {
-                        Ok(status) => status,
-                        Err(e) => e,
-                    }
-                } else {
-                    let summary = self.bg_tasks.summary();
-                    if summary.is_empty() {
-                        "No background tasks.".into()
-                    } else {
-                        format!("Background tasks:\n{summary}")
-                    }
-                };
-                self.bg_tasks.clear_acknowledged();
-                let _ = tx.send(AppEvent::ToolResult {
-                    tool_call_id: call_id,
-                    result,
-                    success: true,
-                });
-                return;
-            }
-            "bg_cancel" => {
-                let (result, success) = match serde_json::from_str::<
-                    crate::tools::background::BgCancelArgs,
-                >(&arguments)
-                {
-                    Ok(args) => match self.bg_tasks.cancel(&args.label) {
-                        Ok(()) => (format!("Task '{}' cancelled.", args.label), true),
-                        Err(e) => (e, false),
-                    },
-                    Err(e) => (format!("Invalid bg_cancel arguments: {e}"), false),
-                };
-                let _ = tx.send(AppEvent::ToolResult {
-                    tool_call_id: call_id,
-                    result,
-                    success,
-                });
-                return;
-            }
             "bg_run" => {
+                // Permission for the tool it starts was decided in
+                // process_next_tool_call.
                 let args = match crate::tools::background::BgRunTool::parse_args(&arguments) {
                     Ok(a) => a,
                     Err(e) => {
@@ -1518,36 +1446,10 @@ impl App {
                         return;
                     }
                 };
-
                 let inner_tool = args.tool.clone();
                 let inner_args_str = args.arguments.to_string();
                 let label = args.label.clone();
-
-                // Permission check for the inner tool
-                let inner_permission_key = if inner_tool == "shell" {
-                    crate::tools::shell::extract_command(&inner_args_str)
-                        .unwrap_or_else(|| inner_args_str.clone())
-                } else {
-                    format!("{} {}", inner_tool, inner_args_str)
-                };
-
-                if !self.yolo
-                    && !self.session_allow.contains(inner_tool.as_str())
-                    && !self.permissions.is_allowed(&inner_permission_key)
-                {
-                    let _ = tx.send(AppEvent::ToolResult {
-                        tool_call_id: call_id,
-                        result: format!(
-                            "Permission denied for {}: {}",
-                            inner_tool, inner_permission_key
-                        ),
-                        success: false,
-                    });
-                    return;
-                }
-
                 let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
-
                 let task = crate::tools::background::BackgroundTask {
                     label: label.clone(),
                     tool_name: inner_tool.clone(),
@@ -1561,7 +1463,6 @@ impl App {
                     abort_tx: Some(abort_tx),
                     acknowledged: false,
                 };
-
                 if let Err(e) = self.bg_tasks.insert(task) {
                     let _ = tx.send(AppEvent::ToolResult {
                         tool_call_id: call_id,
@@ -1570,8 +1471,6 @@ impl App {
                     });
                     return;
                 }
-
-                // Spawn background execution
                 self.spawn_background_tool(
                     label.clone(),
                     inner_tool.clone(),
@@ -1579,14 +1478,12 @@ impl App {
                     tx.clone(),
                     abort_rx,
                 );
-
-                let display = crate::tools::shell::extract_command(&inner_args_str)
-                    .unwrap_or_else(|| inner_args_str.clone());
                 let _ = tx.send(AppEvent::ToolResult {
                     tool_call_id: call_id,
                     result: format!(
-                        "Background task '{}' started ({}: {})",
-                        label, inner_tool, display
+                        "Background task '{label}' started ({inner_tool}: {}). Check it with \
+                         bg_status.",
+                        crate::tools::policy::display(&inner_tool, &inner_args_str)
                     ),
                     success: true,
                 });
@@ -1609,48 +1506,9 @@ impl App {
                                 )
                             })
                             .collect();
-
-                        let mut tool_defs = self.tool_registry.definitions();
-                        tool_defs.extend(crate::web::definitions());
-                        tool_defs.extend(self.mcp_tool_defs.clone());
-                        tool_defs.extend(self.todo_tool_definitions());
-                        tool_defs.push(crate::subagent::tool_definition());
-
-                        for state in &self.subagent_states {
-                            let index = state.index;
-                            let request = ChatRequest {
-                                model: self.active_model.clone(),
-                                messages: state.conversation.clone(),
-                                stream: true,
-                                tools: if tool_defs.is_empty() {
-                                    None
-                                } else {
-                                    Some(tool_defs.clone())
-                                },
-                                think: true,
-                                max_tokens: None,
-                                chat_template_kwargs: None,
-                                reasoning_effort: None,
-                                reasoning_budget_tokens: None,
-                            };
-                            let tx = self.event_tx.clone();
-                            let server = self.api_client.server().clone();
-                            tokio::spawn(async move {
-                                let client = ApiClient::new(server);
-                                let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
-                                let tx2 = tx.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) = client.chat_stream(request, stream_tx).await {
-                                        let _ = tx2
-                                            .send(AppEvent::Error(format!("[agent-{index}] {e}")));
-                                    }
-                                });
-                                while let Some(event) = stream_rx.recv().await {
-                                    let _ = tx.send(AppEvent::SubagentStream { index, event });
-                                }
-                            });
+                        for i in 0..self.subagent_states.len() {
+                            self.start_subagent_streaming(i);
                         }
-
                         for state in &self.subagent_states {
                             let prompt_preview = state
                                 .conversation
@@ -1676,192 +1534,36 @@ impl App {
             _ => {}
         }
 
-        // MCP tools
-        if tool_name.starts_with("mcp_") {
-            if let Some((server_name, real_tool_name)) = self.mcp_tool_map.get(&tool_name) {
-                if let Some(server) = self.mcp_servers.get(server_name) {
-                    let server = Arc::clone(server);
-                    let real_name = real_tool_name.clone();
-                    let args: serde_json::Value =
-                        serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
-                    tokio::spawn(async move {
-                        let mut server = server.lock().await;
-                        match server.call_tool(&real_name, args).await {
-                            Ok(output) => {
-                                let _ = tx.send(AppEvent::ToolResult {
-                                    tool_call_id: call_id,
-                                    result: output,
-                                    success: true,
-                                });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(AppEvent::ToolResult {
-                                    tool_call_id: call_id,
-                                    result: e.to_string(),
-                                    success: false,
-                                });
-                            }
-                        }
-                    });
-                } else {
-                    let _ = tx.send(AppEvent::ToolResult {
-                        tool_call_id: call_id,
-                        result: format!("MCP server not found for tool: {tool_name}"),
-                        success: false,
-                    });
-                }
-            } else {
-                let _ = tx.send(AppEvent::ToolResult {
-                    tool_call_id: call_id,
-                    result: format!("Unknown MCP tool: {tool_name}"),
-                    success: false,
-                });
-            }
-            return;
-        }
-
-        // Shell tool: stream output line-by-line
-        if tool_name == "shell" {
-            let args: Result<serde_json::Value, _> = serde_json::from_str(&arguments);
-            let command = args
-                .ok()
-                .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(String::from))
-                .unwrap_or(arguments.clone());
-
-            let child = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(&command)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .env("CI", "true")
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .env("npm_config_yes", "true")
-                .spawn();
-
-            match child {
-                Ok(mut child) => {
-                    let stdout = child.stdout.take();
-                    let stderr = child.stderr.take();
-                    let tx_out = tx.clone();
-                    let tx_err = tx.clone();
-                    let cid_out = call_id.clone();
-                    let cid_err = call_id.clone();
-
-                    // Stream stdout lines
-                    let stdout_handle = stdout.map(|stdout| {
-                        let tx = tx_out;
-                        let cid = cid_out;
-                        tokio::spawn(async move {
-                            use tokio::io::AsyncBufReadExt;
-                            let mut reader = tokio::io::BufReader::new(stdout);
-                            let mut line = String::new();
-                            while let Ok(n) = reader.read_line(&mut line).await {
-                                if n == 0 {
-                                    break;
-                                }
-                                let _ = tx.send(AppEvent::ToolOutputChunk {
-                                    tool_call_id: cid.clone(),
-                                    chunk: line.clone(),
-                                });
-                                line.clear();
-                            }
-                        })
-                    });
-
-                    // Stream stderr lines
-                    let stderr_handle = stderr.map(|stderr| {
-                        let tx = tx_err;
-                        let cid = cid_err;
-                        tokio::spawn(async move {
-                            use tokio::io::AsyncBufReadExt;
-                            let mut reader = tokio::io::BufReader::new(stderr);
-                            let mut line = String::new();
-                            while let Ok(n) = reader.read_line(&mut line).await {
-                                if n == 0 {
-                                    break;
-                                }
-                                let _ = tx.send(AppEvent::ToolOutputChunk {
-                                    tool_call_id: cid.clone(),
-                                    chunk: format!("stderr: {}", line),
-                                });
-                                line.clear();
-                            }
-                        })
-                    });
-
-                    // Wait for process exit with timeout, then drain readers
-                    // before sending ToolResult so all output chunks are queued
-                    // in the channel ahead of the result event.
-                    let tx_done = tx.clone();
-                    tokio::spawn(async move {
-                        let timeout =
-                            tokio::time::timeout(std::time::Duration::from_secs(120), child.wait());
-                        let (success, code, timed_out) = match timeout.await {
-                            Ok(Ok(s)) => (s.success(), s.code(), false),
-                            Ok(Err(_)) => (false, None, false),
-                            Err(_) => {
-                                // Timeout — kill the process
-                                let _ = child.kill().await;
-                                (false, None, true)
-                            }
-                        };
-                        if let Some(h) = stdout_handle {
-                            let _ = h.await;
-                        }
-                        if let Some(h) = stderr_handle {
-                            let _ = h.await;
-                        }
-                        let _ = tx_done.send(AppEvent::ToolResult {
-                            tool_call_id: call_id,
-                            result: if timed_out {
-                                "(command timed out after 120s)".into()
-                            } else if success {
-                                "(command completed)".into()
-                            } else {
-                                format!("(command exited with {:?})", code)
-                            },
-                            success,
-                        });
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::ToolResult {
-                        tool_call_id: call_id,
-                        result: e.to_string(),
-                        success: false,
-                    });
-                }
-            }
-            return;
-        }
-
-        // Other built-in tools: non-streaming
+        // Everything else: the shared runner. Shell output is also streamed
+        // to the chat as it arrives; the result carries the full output.
+        let env = self.exec_env();
         tokio::spawn(async move {
-            let result = match tool_name.as_str() {
-                "read_file" => ReadFileTool.execute(&arguments).await,
-                "write_file" => WriteFileTool.execute(&arguments).await,
-                "edit_file" => EditFileTool.execute(&arguments).await,
-                "list_files" => ListFilesTool.execute(&arguments).await,
-                name if crate::web::handles(name) => crate::web::execute(name, &arguments).await,
-                _ => Err(anyhow::anyhow!("unknown tool")),
+            let (live, forward) = if tool_name == "shell" {
+                let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
+                let tx2 = tx.clone();
+                let id2 = call_id.clone();
+                let h = tokio::spawn(async move {
+                    while let Some(chunk) = lrx.recv().await {
+                        let _ = tx2.send(AppEvent::ToolOutputChunk {
+                            tool_call_id: id2.clone(),
+                            chunk,
+                        });
+                    }
+                });
+                (Some(ltx), Some(h))
+            } else {
+                (None, None)
             };
-            match result {
-                Ok(output) => {
-                    let _ = tx.send(AppEvent::ToolResult {
-                        tool_call_id: call_id,
-                        result: output,
-                        success: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::ToolResult {
-                        tool_call_id: call_id,
-                        result: e.to_string(),
-                        success: false,
-                    });
-                }
+            let (result, success) =
+                crate::tools::exec::run(&tool_name, &arguments, &env, live).await;
+            if let Some(h) = forward {
+                let _ = h.await;
             }
+            let _ = tx.send(AppEvent::ToolResult {
+                tool_call_id: call_id,
+                result,
+                success,
+            });
         });
     }
 
@@ -1874,147 +1576,20 @@ impl App {
         tx: mpsc::UnboundedSender<AppEvent>,
         abort_rx: tokio::sync::oneshot::Receiver<()>,
     ) {
-        match tool_name.as_str() {
-            "shell" => {
-                let args: Result<serde_json::Value, _> = serde_json::from_str(&arguments);
-                let command = args
-                    .ok()
-                    .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(String::from))
-                    .unwrap_or(arguments.clone());
-
-                let child = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&command)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .env("CI", "true")
-                    .env("DEBIAN_FRONTEND", "noninteractive")
-                    .env("npm_config_yes", "true")
-                    .spawn();
-
-                match child {
-                    Ok(mut child) => {
-                        let stdout = child.stdout.take();
-                        let stderr = child.stderr.take();
-                        let tx_out = tx.clone();
-                        let tx_err = tx.clone();
-                        let label_out = label.clone();
-                        let label_err = label.clone();
-
-                        let stdout_handle = stdout.map(|stdout| {
-                            tokio::spawn(async move {
-                                use tokio::io::AsyncBufReadExt;
-                                let mut reader = tokio::io::BufReader::new(stdout);
-                                let mut line = String::new();
-                                while let Ok(n) = reader.read_line(&mut line).await {
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    let _ = tx_out.send(AppEvent::BackgroundTaskOutput {
-                                        label: label_out.clone(),
-                                        chunk: line.clone(),
-                                    });
-                                    line.clear();
-                                }
-                            })
-                        });
-
-                        let stderr_handle = stderr.map(|stderr| {
-                            tokio::spawn(async move {
-                                use tokio::io::AsyncBufReadExt;
-                                let mut reader = tokio::io::BufReader::new(stderr);
-                                let mut line = String::new();
-                                while let Ok(n) = reader.read_line(&mut line).await {
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    let _ = tx_err.send(AppEvent::BackgroundTaskOutput {
-                                        label: label_err.clone(),
-                                        chunk: format!("stderr: {}", line),
-                                    });
-                                    line.clear();
-                                }
-                            })
-                        });
-
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                result = async {
-                                    let wait_result = tokio::time::timeout(
-                                        std::time::Duration::from_secs(120),
-                                        child.wait(),
-                                    ).await;
-                                    let (success, code, timed_out) = match wait_result {
-                                        Ok(Ok(s)) => (s.success(), s.code(), false),
-                                        Ok(Err(_)) => (false, None, false),
-                                        Err(_) => {
-                                            let _ = child.kill().await;
-                                            (false, None, true)
-                                        }
-                                    };
-                                    if let Some(h) = stdout_handle { let _ = h.await; }
-                                    if let Some(h) = stderr_handle { let _ = h.await; }
-                                    (success, code, timed_out)
-                                } => {
-                                    let (success, code, timed_out) = result;
-                                    let msg = if timed_out {
-                                        "(command timed out after 120s)".into()
-                                    } else if success {
-                                        "(command completed)".into()
-                                    } else {
-                                        format!("(command exited with {:?})", code)
-                                    };
-                                    let _ = tx.send(AppEvent::BackgroundTaskDone {
-                                        label,
-                                        result: msg,
-                                        success,
-                                    });
-                                }
-                                _ = abort_rx => {
-                                    // Send SIGTERM for graceful shutdown
-                                    if let Some(pid) = child.id() {
-                                        unsafe { libc::kill(pid as i32, libc::SIGTERM); }
-                                    }
-                                    // Grace period before force kill
-                                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                                    let _ = child.kill().await;
-                                    let _ = tx.send(AppEvent::BackgroundTaskDone {
-                                        label,
-                                        result: "(cancelled)".into(),
-                                        success: false,
-                                    });
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::BackgroundTaskDone {
-                            label,
-                            result: e.to_string(),
-                            success: false,
-                        });
-                    }
-                }
-            }
-            "subagent" => match crate::subagent::parse_args(&arguments) {
+        if tool_name == "subagent" {
+            match crate::subagent::parse_args(&arguments) {
                 Ok(args) => {
-                    let mut all_tool_defs = self.tool_registry.definitions();
-                    all_tool_defs.extend(crate::web::definitions());
-                    all_tool_defs.extend(self.mcp_tool_defs.clone());
-
-                    let server = self.api_client.server().clone();
-                    let model = self.active_model.clone();
-                    let mcp_servers = self.mcp_servers.clone();
-                    let mcp_tool_map = self.mcp_tool_map.clone();
-
+                    let ctx = crate::tools::background_subagent::Context {
+                        server: self.api_client.server().clone(),
+                        model: self.active_model.clone(),
+                        catalog: Arc::new(self.catalog(Scope::Background)),
+                        env: self.exec_env(),
+                        decide: self.unattended_policy(),
+                        output_limits: self.tool_output_limits(),
+                    };
                     tokio::spawn(crate::tools::background_subagent::run_background_subagents(
                         args.agents,
-                        server,
-                        model,
-                        all_tool_defs,
-                        mcp_servers,
-                        mcp_tool_map,
+                        ctx,
                         tx,
                         label,
                         abort_rx,
@@ -2027,94 +1602,51 @@ impl App {
                         success: false,
                     });
                 }
-            },
-            name if name.starts_with("mcp_") => {
-                if let Some((server_name, real_tool_name)) = self.mcp_tool_map.get(name) {
-                    if let Some(server) = self.mcp_servers.get(server_name) {
-                        let server = Arc::clone(server);
-                        let real_name = real_tool_name.clone();
-                        let args: serde_json::Value =
-                            serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
-                        tokio::spawn(async move {
-                            let result = tokio::select! {
-                                res = async {
-                                    let mut srv = server.lock().await;
-                                    srv.call_tool(&real_name, args).await
-                                } => {
-                                    match res {
-                                        Ok(output) => (output, true),
-                                        Err(e) => (e.to_string(), false),
-                                    }
-                                }
-                                _ = abort_rx => {
-                                    ("(cancelled)".to_string(), false)
-                                }
-                            };
-                            let _ = tx.send(AppEvent::BackgroundTaskDone {
-                                label,
-                                result: result.0,
-                                success: result.1,
-                            });
-                        });
-                    } else {
-                        let _ = tx.send(AppEvent::BackgroundTaskDone {
-                            label,
-                            result: format!("MCP server not found for tool: {}", name),
-                            success: false,
-                        });
-                    }
-                } else {
-                    let _ = tx.send(AppEvent::BackgroundTaskDone {
-                        label,
-                        result: format!("Unknown MCP tool: {}", name),
-                        success: false,
+            }
+            return;
+        }
+        if !crate::tools::exec::is_stateless(&tool_name) {
+            let _ = tx.send(AppEvent::BackgroundTaskDone {
+                label,
+                result: format!("{tool_name} cannot run in the background"),
+                success: false,
+            });
+            return;
+        }
+        let env = self.exec_env();
+        tokio::spawn(async move {
+            let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
+            let tx2 = tx.clone();
+            let label2 = label.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(chunk) = lrx.recv().await {
+                    let _ = tx2.send(AppEvent::BackgroundTaskOutput {
+                        label: label2.clone(),
+                        chunk,
                     });
                 }
-            }
-            // Non-streaming tools (file ops, etc.)
-            _ => {
-                let tool_name_clone = tool_name.clone();
-                tokio::spawn(async move {
-                    let result = tokio::select! {
-                            res = async {
-                                match tool_name_clone.as_str() {
-                                    "read_file" => ReadFileTool.execute(&arguments).await,
-                                    "write_file" => WriteFileTool.execute(&arguments).await,
-                                    "edit_file" => EditFileTool.execute(&arguments).await,
-                                    "list_files" => ListFilesTool.execute(&arguments).await,
-                    name if crate::web::handles(name) => crate::web::execute(name, &arguments).await,
-                                    _ => Err(anyhow::anyhow!("Unknown tool '{}' for background execution", tool_name_clone)),
-                                }
-                            } => {
-                                match res {
-                                    Ok(output) => (output, true),
-                                    Err(e) => (e.to_string(), false),
-                                }
-                            }
-                            _ = abort_rx => {
-                                ("(cancelled)".to_string(), false)
-                            }
-                        };
-                    let _ = tx.send(AppEvent::BackgroundTaskDone {
-                        label,
-                        result: result.0,
-                        success: result.1,
-                    });
-                });
-            }
-        }
+            });
+            let live = (tool_name == "shell").then_some(ltx);
+            // Cancelling drops the run future; child processes are killed
+            // with it (kill_on_drop).
+            let (result, success) = tokio::select! {
+                r = crate::tools::exec::run(&tool_name, &arguments, &env, live) => r,
+                _ = abort_rx => ("(cancelled)".to_string(), false),
+            };
+            let _ = forward.await;
+            let _ = tx.send(AppEvent::BackgroundTaskDone {
+                label,
+                result,
+                success,
+            });
+        });
     }
 
     pub fn handle_tool_result(&mut self, tool_call_id: String, result: String, success: bool) {
-        // Flush any streaming output
-        let mut full_output = std::mem::take(&mut self.tool_output_buffer);
+        // The live shell view is done; the result carries the full output.
+        self.tool_output_buffer.clear();
         self.tool_output_lines = 0;
-        if !full_output.is_empty() && result != "(command completed)" {
-            full_output.push('\n');
-            full_output.push_str(&result);
-        } else if full_output.is_empty() {
-            full_output = result.clone();
-        }
+        let full_output = result.clone();
 
         let display = if success {
             full_output.clone()
@@ -2136,7 +1668,7 @@ impl App {
         let content = if success {
             full_output
         } else {
-            format!("Error: {}", result)
+            format!("Error: {full_output}")
         };
 
         let mut content = self.fit_tool_output(content, &tool_call_id);
@@ -2290,178 +1822,106 @@ impl App {
 
     #[cfg(not(tarpaulin_include))]
     fn process_subagent_tool_call(&mut self, index: usize) {
-        let state = &mut self.subagent_states[index];
-        let tc = match state.pending_tool_calls.first() {
-            Some(tc) => tc.clone(),
-            None => {
-                // No more tool calls — continue streaming
-                self.start_subagent_streaming(index);
+        let Some(mut tc) = self.subagent_states[index]
+            .pending_tool_calls
+            .first()
+            .cloned()
+        else {
+            // No more tool calls — continue streaming
+            self.start_subagent_streaming(index);
+            return;
+        };
+        match self.catalog(Scope::Subagent).unwrap_use_tool(&tc) {
+            Ok(Some(inner)) => {
+                tc = inner;
+                self.subagent_states[index].pending_tool_calls[0] = tc.clone();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.subagent_states[index].pending_tool_calls.remove(0);
+                let _ = self.event_tx.send(AppEvent::SubagentToolResult {
+                    index,
+                    tool_call_id: tc.id,
+                    result: e,
+                    success: false,
+                });
                 return;
             }
-        };
-
-        let tool_name = &tc.function.name;
-        let command_display = if tool_name == "shell" {
-            shell::extract_command(&tc.function.arguments)
-                .unwrap_or_else(|| tc.function.arguments.clone())
-        } else {
-            tc.function.arguments.clone()
-        };
-
-        let permission_key = if tool_name == "shell" {
-            shell::extract_command(&tc.function.arguments)
-                .unwrap_or_else(|| tc.function.arguments.clone())
-        } else {
-            format!("{} {}", tool_name, tc.function.arguments)
-        };
-
+        }
+        let tool_name = tc.function.name.clone();
+        let display = crate::tools::policy::display(&tool_name, &tc.function.arguments);
         self.messages.push(ChatEntry::SubagentOutput {
             index,
-            text: format!("⚙ {} {}", tool_name, command_display),
+            text: format!("⚙ {tool_name} {display}"),
         });
-
-        if self.yolo
-            || self.session_allow.contains(tool_name.as_str())
-            || self.permissions.is_allowed(&permission_key)
-        {
-            self.execute_subagent_tool_call(index, tc);
-        } else {
-            self.messages.push(ChatEntry::ToolCall {
-                name: format!("[agent-{}] {}", index, tool_name),
-                command: command_display.clone(),
-                status: "pending".into(),
-            });
-            self.pending_permission = Some(PendingPermission {
-                tool_name: tool_name.clone(),
-                command: command_display,
-                tool_call_id: tc.id.clone(),
-                arguments: tc.function.arguments.clone(),
-            });
+        match self.decide(&tool_name, &tc.function.arguments) {
+            Decision::Allow => self.execute_subagent_tool_call(index, tc),
+            Decision::Ask { key, display } => {
+                self.messages.push(ChatEntry::ToolCall {
+                    name: format!("[agent-{index}] {tool_name}"),
+                    command: display.clone(),
+                    status: "pending".into(),
+                });
+                self.pending_permission = Some(PendingPermission {
+                    tool_name,
+                    command: display,
+                    tool_call_id: tc.id.clone(),
+                    arguments: tc.function.arguments.clone(),
+                    key,
+                    caller: Caller::Subagent(index),
+                });
+            }
+            Decision::Deny(reason) => {
+                self.subagent_states[index].pending_tool_calls.remove(0);
+                let _ = self.event_tx.send(AppEvent::SubagentToolResult {
+                    index,
+                    tool_call_id: tc.id,
+                    result: reason,
+                    success: false,
+                });
+            }
         }
     }
 
     #[cfg(not(tarpaulin_include))]
     fn execute_subagent_tool_call(&mut self, index: usize, tc: ToolCall) {
-        let state = &mut self.subagent_states[index];
-        state.pending_tool_calls.remove(0);
+        self.subagent_states[index].pending_tool_calls.remove(0);
 
         let tool_name = tc.function.name.clone();
         let arguments = tc.function.arguments.clone();
         let call_id = tc.id.clone();
         let tx = self.event_tx.clone();
 
-        // Todo tools — inline state mutation
-        match tool_name.as_str() {
-            "todo" => {
-                let result = self.handle_todo_tool(&arguments);
-                let _ = tx.send(AppEvent::SubagentToolResult {
-                    index,
-                    tool_call_id: call_id,
-                    result,
-                    success: true,
-                });
-                return;
-            }
-            "todo_complete" => {
-                let (result, success) = match self.handle_todo_complete(&arguments) {
-                    Ok(msg) => (msg, true),
-                    Err(msg) => (msg, false),
-                };
-                let _ = tx.send(AppEvent::SubagentToolResult {
-                    index,
-                    tool_call_id: call_id,
-                    result,
-                    success,
-                });
-                return;
-            }
-            "wipe_todo" => {
-                let result = self.handle_wipe_todo();
-                let _ = tx.send(AppEvent::SubagentToolResult {
-                    index,
-                    tool_call_id: call_id,
-                    result,
-                    success: true,
-                });
-                return;
-            }
-            _ => {}
-        }
-
-        // Shell tool — use simple output capture to avoid interleaving
-        if tool_name == "shell" {
-            let args: Result<serde_json::Value, _> = serde_json::from_str(&arguments);
-            let command = args
-                .ok()
-                .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(String::from))
-                .unwrap_or(arguments.clone());
-
-            tokio::spawn(async move {
-                let output = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&command)
-                    .output()
-                    .await;
-                let result = match output {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        let mut r = String::new();
-                        if !stdout.is_empty() {
-                            r.push_str(&stdout);
-                        }
-                        if !stderr.is_empty() {
-                            if !r.is_empty() {
-                                r.push('\n');
-                            }
-                            r.push_str("stderr: ");
-                            r.push_str(&stderr);
-                        }
-                        if r.is_empty() {
-                            r.push_str("(no output)");
-                        }
-                        r
-                    }
-                    Err(e) => e.to_string(),
-                };
-                let _ = tx.send(AppEvent::SubagentToolResult {
-                    index,
-                    tool_call_id: call_id,
-                    result,
-                    success: true,
-                });
+        if let Some((result, success)) =
+            self.run_state_tool(&tool_name, &arguments, Scope::Subagent)
+        {
+            let _ = tx.send(AppEvent::SubagentToolResult {
+                index,
+                tool_call_id: call_id,
+                result,
+                success,
             });
             return;
         }
-
-        // Other built-in tools
+        if !crate::tools::exec::is_stateless(&tool_name) {
+            let _ = tx.send(AppEvent::SubagentToolResult {
+                index,
+                tool_call_id: call_id,
+                result: format!("{tool_name} is not available to subagents"),
+                success: false,
+            });
+            return;
+        }
+        let env = self.exec_env();
         tokio::spawn(async move {
-            let result = match tool_name.as_str() {
-                "read_file" => ReadFileTool.execute(&arguments).await,
-                "write_file" => WriteFileTool.execute(&arguments).await,
-                "edit_file" => EditFileTool.execute(&arguments).await,
-                "list_files" => ListFilesTool.execute(&arguments).await,
-                name if crate::web::handles(name) => crate::web::execute(name, &arguments).await,
-                _ => Err(anyhow::anyhow!("unknown tool")),
-            };
-            match result {
-                Ok(output) => {
-                    let _ = tx.send(AppEvent::SubagentToolResult {
-                        index,
-                        tool_call_id: call_id,
-                        result: output,
-                        success: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::SubagentToolResult {
-                        index,
-                        tool_call_id: call_id,
-                        result: e.to_string(),
-                        success: false,
-                    });
-                }
-            }
+            let (result, success) =
+                crate::tools::exec::run(&tool_name, &arguments, &env, None).await;
+            let _ = tx.send(AppEvent::SubagentToolResult {
+                index,
+                tool_call_id: call_id,
+                result,
+                success,
+            });
         });
     }
 
@@ -2506,12 +1966,8 @@ impl App {
 
     #[cfg(not(tarpaulin_include))]
     fn start_subagent_streaming(&mut self, index: usize) {
+        let tool_defs = self.catalog(Scope::Subagent).request_tools();
         let state = &self.subagent_states[index];
-        let mut tool_defs = self.tool_registry.definitions();
-        tool_defs.extend(crate::web::definitions());
-        tool_defs.extend(self.mcp_tool_defs.clone());
-        tool_defs.extend(self.todo_tool_definitions());
-        tool_defs.push(crate::subagent::tool_definition());
 
         let request = ChatRequest {
             model: self.active_model.clone(),
@@ -2560,38 +2016,59 @@ impl App {
             Some(p) => p,
             None => return,
         };
-
-        if allow {
-            if save {
-                let _ = self.permissions.add_exact(&perm.command);
+        if let Some(ChatEntry::ToolCall { status, .. }) = self.messages.last_mut() {
+            *status = if allow { "allowed" } else { "denied" }.into();
+        }
+        if allow && save {
+            // Save the key the policy matches against (the command for
+            // shell, "<tool> <args>" otherwise).
+            let _ = self.permissions.add_exact(&perm.key);
+        }
+        let tc = ToolCall {
+            id: perm.tool_call_id.clone(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: perm.tool_name,
+                arguments: perm.arguments,
+            },
+        };
+        match (perm.caller, allow) {
+            (Caller::Main, true) => self.execute_tool_call(tc),
+            (Caller::Main, false) => {
+                if !self.pending_tool_calls.is_empty() {
+                    self.pending_tool_calls.remove(0);
+                }
+                self.conversation.push(Message {
+                    role: "tool".into(),
+                    content: Some("Permission denied by user.".into()),
+                    tool_calls: None,
+                    tool_call_id: Some(perm.tool_call_id),
+                    reasoning_content: None,
+                });
+                self.process_next_tool_call();
             }
-            if let Some(ChatEntry::ToolCall { status, .. }) = self.messages.last_mut() {
-                *status = "allowed".into();
+            (Caller::Subagent(i), true) if i < self.subagent_states.len() => {
+                self.execute_subagent_tool_call(i, tc)
             }
-            let tc = ToolCall {
-                id: perm.tool_call_id,
-                call_type: "function".into(),
-                function: FunctionCall {
-                    name: perm.tool_name,
-                    arguments: perm.arguments,
-                },
-            };
-            self.execute_tool_call(tc);
-        } else {
-            if let Some(ChatEntry::ToolCall { status, .. }) = self.messages.last_mut() {
-                *status = "denied".into();
+            (Caller::Subagent(i), _) if i < self.subagent_states.len() => {
+                let state = &mut self.subagent_states[i];
+                if !state.pending_tool_calls.is_empty() {
+                    state.pending_tool_calls.remove(0);
+                }
+                state.conversation.push(Message {
+                    role: "tool".into(),
+                    content: Some("Permission denied by user.".into()),
+                    tool_calls: None,
+                    tool_call_id: Some(perm.tool_call_id),
+                    reasoning_content: None,
+                });
+                self.messages.push(ChatEntry::SubagentOutput {
+                    index: i,
+                    text: "Permission denied by user.".into(),
+                });
+                self.process_subagent_tool_call(i);
             }
-            if !self.pending_tool_calls.is_empty() {
-                self.pending_tool_calls.remove(0);
-            }
-            self.conversation.push(Message {
-                role: "tool".into(),
-                content: Some("Permission denied by user.".into()),
-                tool_calls: None,
-                tool_call_id: Some(perm.tool_call_id),
-                reasoning_content: None,
-            });
-            self.process_next_tool_call();
+            (Caller::Subagent(_), _) => {}
         }
     }
 }
@@ -2915,6 +2392,24 @@ mod app_tests {
         assert!(app.server_healthy.is_none());
     }
 
+    #[test]
+    #[ignore]
+    fn print_tool_sizes() {
+        let app = test_app();
+        let mut total = 0;
+        for d in app.all_tool_definitions() {
+            let j = serde_json::to_string(&d).unwrap();
+            let t = crate::compact::est_text_tokens(&j);
+            total += t;
+            println!(
+                "{:>5} {:<14} desc={}",
+                t,
+                d.function.name,
+                d.function.description.len()
+            );
+        }
+        println!("{:>5} total", total);
+    }
     #[test]
     fn slash_tools() {
         let mut app = test_app();
@@ -3382,28 +2877,19 @@ mod app_tests {
     }
 
     #[tokio::test]
-    async fn handle_tool_result_with_buffered_output() {
+    async fn handle_tool_result_uses_full_result_not_live_buffer() {
         let mut app = test_app();
-        app.tool_output_buffer = "line1\nline2\n".into();
-        app.handle_tool_result("call_3".into(), "(command completed)".into(), true);
-
-        // Buffered output should be used directly since result is the sentinel
-        assert!(matches!(&app.messages[0], ChatEntry::ToolOutput(s) if s.contains("line1")));
-    }
-
-    #[tokio::test]
-    async fn handle_tool_result_buffer_plus_extra() {
-        let mut app = test_app();
-        app.tool_output_buffer = "buffered".into();
-        app.handle_tool_result("call_4".into(), "extra output".into(), true);
-
-        // Both buffered and extra should be combined
+        // The live view buffer is only for display while a command runs.
+        app.tool_output_buffer = "partial".into();
+        app.handle_tool_result("call_3".into(), "line1\nline2\n(exit code 1)".into(), false);
+        assert!(app.tool_output_buffer.is_empty());
+        let content = app.conversation.last().unwrap().content.clone().unwrap();
         assert!(
-            matches!(&app.messages[0], ChatEntry::ToolOutput(s) if s.contains("buffered") && s.contains("extra output"))
+            content.contains("line1") && content.contains("(exit code 1)"),
+            "{content}"
         );
+        assert!(!content.contains("partial"));
     }
-
-    // --- handle_permission_response ---
 
     #[tokio::test]
     async fn permission_response_deny() {
@@ -3418,6 +2904,8 @@ mod app_tests {
             command: "rm -rf /".into(),
             tool_call_id: "call_deny".into(),
             arguments: r#"{"command":"rm -rf /"}"#.into(),
+            key: "rm -rf /".into(),
+            caller: Caller::Main,
         });
 
         app.handle_permission_response(false, false);
@@ -3477,6 +2965,8 @@ mod app_tests {
             command: "echo hi".into(),
             tool_call_id: "call_p".into(),
             arguments: r#"{"command":"echo hi"}"#.into(),
+            key: "echo hi".into(),
+            caller: Caller::Main,
         });
 
         app.handle_pattern_submit();
@@ -3505,6 +2995,8 @@ mod app_tests {
             command: "echo hi".into(),
             tool_call_id: "call_pp".into(),
             arguments: r#"{"command":"echo hi"}"#.into(),
+            key: "echo hi".into(),
+            caller: Caller::Main,
         });
 
         app.handle_pattern_submit();
@@ -3669,6 +3161,8 @@ mod app_tests {
             command: "git status".into(),
             tool_call_id: "call_save".into(),
             arguments: r#"{"command":"git status"}"#.into(),
+            key: "git status".into(),
+            caller: Caller::Main,
         });
 
         app.handle_permission_response(true, true);
@@ -3700,6 +3194,8 @@ mod app_tests {
             command: "rm -rf".into(),
             tool_call_id: "call_deny2".into(),
             arguments: r#"{"command":"rm -rf"}"#.into(),
+            key: "rm -rf".into(),
+            caller: Caller::Main,
         });
 
         app.handle_permission_response(false, false);
@@ -3749,8 +3245,8 @@ mod app_tests {
         assert!(app.streaming_buffer.is_empty());
         assert_eq!(app.active_model, "llama3:8b");
         assert_eq!(app.active_server_name, "Local Ollama");
-        // 8 built-in + 3 todo + 1 subagent + web tools (research only if claude/codex is installed)
-        assert_eq!(app.tool_count, 12 + crate::web::definitions().len());
+        // 9 built-in + todo + subagent + web tools (research only if claude/codex is installed)
+        assert_eq!(app.tool_count, 11 + crate::web::definitions().len());
         assert!(!app.should_quit);
         assert!(!app.yolo);
         assert!(app.pending_permission.is_none());
@@ -3759,13 +3255,23 @@ mod app_tests {
     }
 
     #[test]
-    fn app_new_session_allow_defaults() {
+    fn default_policy_allows_reads_and_project_writes_only() {
         let app = test_app();
-        assert!(app.session_allow.contains("read_file"));
-        assert!(app.session_allow.contains("write_file"));
-        assert!(app.session_allow.contains("edit_file"));
-        assert!(app.session_allow.contains("list_files"));
-        assert!(!app.session_allow.contains("shell"));
+        for t in ["read_file", "list_files", "grep", "todo", "web_fetch"] {
+            assert_eq!(app.decide(t, "{}"), Decision::Allow, "{t}");
+        }
+        assert_eq!(
+            app.decide("write_file", r#"{"path":"x.txt"}"#),
+            Decision::Allow
+        );
+        assert!(matches!(
+            app.decide("write_file", r#"{"path":"/etc/x"}"#),
+            Decision::Ask { .. }
+        ));
+        assert!(matches!(
+            app.decide("shell", r#"{"command":"ls"}"#),
+            Decision::Ask { .. }
+        ));
     }
 
     #[test]
@@ -3779,10 +3285,11 @@ mod app_tests {
         let app = test_app();
         let defs = app.todo_tool_definitions();
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
-        assert!(names.contains(&"todo"));
-        assert!(names.contains(&"todo_complete"));
-        assert!(names.contains(&"wipe_todo"));
-        assert_eq!(defs.len(), 3);
+        assert_eq!(names, ["todo"]);
+        let props = &defs[0].function.parameters["properties"];
+        assert!(
+            props["items"].is_object() && props["done"].is_object() && props["clear"].is_object()
+        );
     }
 
     #[test]
