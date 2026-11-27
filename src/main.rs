@@ -109,24 +109,34 @@ async fn main() -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    // Terminal input is read with crossterm's *blocking* poll/read, so it runs on a
+    // plain OS thread, not a tokio task. As a tokio task it never reached an
+    // `.await`, so the runtime could not cancel it: on /exit, Esc or Ctrl+C the
+    // main loop ended, the terminal was restored, and then the runtime's shutdown
+    // waited forever for that worker — the process hung instead of returning to
+    // the shell. A detached thread does not hold up shutdown; it also stops by
+    // itself once the receiving side of the channel is gone.
     let input_tx = event_tx.clone();
-    tokio::spawn(async move {
-        loop {
-            if ct_event::poll(std::time::Duration::from_millis(50)).unwrap_or(false)
-                && let Ok(event) = ct_event::read()
-            {
-                match event {
-                    Event::Key(key) => {
-                        let _ = input_tx.send(AppEvent::Key(key));
+    std::thread::Builder::new()
+        .name("llama-chat-input".into())
+        .spawn(move || {
+            loop {
+                if ct_event::poll(std::time::Duration::from_millis(50)).unwrap_or(false)
+                    && let Ok(event) = ct_event::read()
+                {
+                    let sent = match event {
+                        Event::Key(key) => input_tx.send(AppEvent::Key(key)),
+                        Event::Resize(_, _) => input_tx.send(AppEvent::Resize),
+                        _ => Ok(()),
+                    };
+                    if sent.is_err() {
+                        break;
                     }
-                    Event::Resize(_, _) => {
-                        let _ = input_tx.send(AppEvent::Resize);
-                    }
-                    _ => {}
+                } else if input_tx.is_closed() {
+                    break;
                 }
             }
-        }
-    });
+        })?;
 
     let health_tx = event_tx.clone();
     let health_server = app.api_client.server().clone();
