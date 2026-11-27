@@ -87,6 +87,19 @@ pub struct MemoryConfig {
     pub decay_half_life_days: u32,
     #[serde(default = "default_extraction_on_clear")]
     pub extraction_on_clear: bool,
+    /// Archive chunk size in whitespace-separated words.
+    #[serde(default = "default_chunk_words")]
+    pub chunk_words: usize,
+    /// Words shared between consecutive archive chunks.
+    #[serde(default = "default_chunk_overlap")]
+    pub chunk_overlap: usize,
+    /// Max characters per text sent to the embedding model (0 = no limit).
+    /// Set it for models with a small token limit: words undercount real
+    /// tokens (code ~0.6 tokens/char), e.g. 800 for bge-small (512 tokens).
+    /// Archive chunks are cut to fit (no text lost); a longer single input
+    /// (query, saved memory) is truncated for its vector only.
+    #[serde(default)]
+    pub embed_max_chars: usize,
 }
 
 fn default_embedding_server() -> String {
@@ -101,6 +114,12 @@ fn default_decay_half_life() -> u32 {
 fn default_extraction_on_clear() -> bool {
     true
 }
+fn default_chunk_words() -> usize {
+    500
+}
+fn default_chunk_overlap() -> usize {
+    50
+}
 
 impl Default for MemoryConfig {
     fn default() -> Self {
@@ -111,6 +130,9 @@ impl Default for MemoryConfig {
             top_n: default_top_n(),
             decay_half_life_days: default_decay_half_life(),
             extraction_on_clear: default_extraction_on_clear(),
+            chunk_words: default_chunk_words(),
+            chunk_overlap: default_chunk_overlap(),
+            embed_max_chars: 0,
         }
     }
 }

@@ -31,6 +31,7 @@ pub struct MemoryService {
     embed: EmbeddingClient,
     top_n: usize,
     decay_half_life_days: u32,
+    chunk_limits: crate::memory::chunk::ChunkLimits,
     #[allow(dead_code)]
     embedding_dim: i64,
 }
@@ -56,7 +57,8 @@ impl MemoryService {
                 ))
             })?;
 
-        let embed = EmbeddingClient::new(server, config.memory.embedding_model.clone());
+        let embed = EmbeddingClient::new(server, config.memory.embedding_model.clone())
+            .with_max_chars(config.memory.embed_max_chars);
 
         // Probe the embedding dim once at startup by embedding a trivial string.
         // Failure here disables memory for the session.
@@ -86,6 +88,11 @@ impl MemoryService {
             embed,
             top_n: config.memory.top_n,
             decay_half_life_days: config.memory.decay_half_life_days,
+            chunk_limits: crate::memory::chunk::ChunkLimits {
+                window_words: config.memory.chunk_words,
+                overlap_words: config.memory.chunk_overlap,
+                max_chars: config.memory.embed_max_chars,
+            },
             embedding_dim: dim,
         })
     }
@@ -203,6 +210,26 @@ impl MemoryService {
         .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
     }
 
+    /// Test support: (archived chunks, chunk vectors) in a scope's DB.
+    #[doc(hidden)]
+    pub async fn __test_chunk_and_vector_counts(&self, scope: Scope) -> (i64, i64) {
+        let store = match scope {
+            Scope::Global => Arc::clone(&self.global),
+            Scope::Project => Arc::clone(&self.project),
+        };
+        tokio::task::spawn_blocking(move || {
+            let conn = store.conn();
+            let g = conn.lock().expect("poisoned");
+            let n = |sql: &str| g.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            (
+                n("SELECT count(*) FROM chunks"),
+                n("SELECT count(*) FROM chunks_vec"),
+            )
+        })
+        .await
+        .expect("join")
+    }
+
     /// Starts a new session row in the project DB. Returns session_id.
     pub async fn begin_session(
         &self,
@@ -232,7 +259,7 @@ impl MemoryService {
         role: &str,
         content: String,
     ) -> Result<(), MemoryError> {
-        let chunks = crate::memory::chunk::split(&content);
+        let chunks = crate::memory::chunk::split_with(&content, self.chunk_limits);
         if chunks.is_empty() {
             return Ok(());
         }
@@ -270,8 +297,10 @@ impl MemoryService {
                     ],
                 )?;
                 let id = tx.last_insert_rowid();
+                // an empty vector = that chunk alone failed to embed: FTS only
                 if let Some(ref vs) = embs
                     && let Some(v) = vs.get(i)
+                    && !v.is_empty()
                 {
                     let json = serde_json::to_string(v).unwrap();
                     tx.execute(

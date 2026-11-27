@@ -37,6 +37,7 @@ async fn save_and_read_back() {
         top_n: 8,
         decay_half_life_days: 90,
         extraction_on_clear: true,
+        ..MemoryConfig::default()
     };
 
     let svc = tokio::time::timeout(
