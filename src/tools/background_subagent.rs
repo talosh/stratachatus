@@ -150,6 +150,8 @@ async fn run_single_agent(
                 Some(tool_defs.clone())
             },
             think: true,
+            max_tokens: None,
+            chat_template_kwargs: None,
         };
 
         tokio::spawn(async move {

@@ -1,6 +1,7 @@
 //! llama-chat library exports for testing
 
 pub mod api;
+pub mod compact;
 pub mod config;
 pub mod history;
 pub mod line_edit;

@@ -1,0 +1,703 @@
+//! App side of context management: auto/idle/manual compaction, cache
+//! warming, and the /context report. Pure logic lives in `crate::compact`.
+
+use std::time::Instant;
+
+use tokio::sync::mpsc;
+
+use crate::api::client::{ApiClient, StreamEvent};
+use crate::api::context::{grouped, short};
+use crate::api::types::{ChatRequest, ToolDefinition, Usage};
+use crate::app::{App, ChatEntry, Tint};
+use crate::compact;
+use crate::event::AppEvent;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactReason {
+    Manual,
+    Threshold,
+    Idle,
+}
+
+impl CompactReason {
+    fn label(self) -> &'static str {
+        match self {
+            CompactReason::Manual => "manual",
+            CompactReason::Threshold => "threshold",
+            CompactReason::Idle => "idle",
+        }
+    }
+}
+
+/// A compaction in flight.
+pub struct Compaction {
+    pub task: tokio::task::JoinHandle<()>,
+    pub reason: CompactReason,
+    /// Send the pending request (user message / tool results) once done.
+    pub resume: bool,
+    pub started: Instant,
+    pub before_tokens: u64,
+    /// Conversation length when started; a mismatch at the end (e.g. /clear)
+    /// discards the result.
+    pub conv_len: usize,
+    pub cut: usize,
+}
+
+/// Outcome of the summary request.
+#[derive(Debug)]
+pub struct CompactOutcome {
+    pub result: Result<String, String>,
+    pub usage: Option<Usage>,
+}
+
+impl App {
+    /// All tool definitions sent with main-conversation requests. The summary
+    /// and warm-up requests send the same list so the prompt prefix (tools
+    /// are rendered into it) stays byte-identical for the server's cache.
+    pub(crate) fn all_tool_definitions(&self) -> Vec<ToolDefinition> {
+        let mut defs = self.tool_registry.definitions();
+        defs.extend(self.mcp_tool_defs.clone());
+        defs.extend(self.todo_tool_definitions());
+        defs.push(crate::subagent::tool_definition());
+        defs
+    }
+
+    fn tool_defs_est_tokens(&self) -> u64 {
+        let defs = self.all_tool_definitions();
+        serde_json::to_string(&defs).map_or(0, |s| s.len() as u64 / 4)
+    }
+
+    /// Estimated prompt size of the next request: the last real count plus
+    /// estimates for messages added since; a full estimate without one.
+    pub fn estimate_prompt_tokens(&self) -> u64 {
+        match self.context_used {
+            Some((used, false)) if self.usage_conv_len <= self.conversation.len() => {
+                used + compact::est_tokens_all(&self.conversation[self.usage_conv_len..])
+            }
+            _ => compact::est_tokens_all(&self.conversation) + self.tool_defs_est_tokens(),
+        }
+    }
+
+    pub fn compact_threshold(&self) -> Option<u64> {
+        self.config
+            .context
+            .threshold_tokens(self.context_limit.map(|(n, _)| n))
+    }
+
+    fn should_auto_compact(&self) -> bool {
+        let est = self.estimate_prompt_tokens();
+        // If the last compaction could not get below the threshold (huge
+        // tail or system prompt), wait until the context has grown by half
+        // the kept tail again instead of compacting on every step.
+        let grown = self
+            .last_compact_after
+            .is_none_or(|a| est >= a + self.config.context.keep_recent_tokens / 2);
+        self.config.context.auto_compact
+            && !self.compacted_since_reply
+            && grown
+            && self.compact_threshold().is_some_and(|t| est >= t)
+            && self.worth_compacting()
+    }
+
+    /// Whether an automatic compaction would summarise enough to pay off.
+    fn worth_compacting(&self) -> bool {
+        compact::split_point(&self.conversation, self.config.context.keep_recent_tokens)
+            .is_some_and(|cut| {
+                compact::summarisable_tokens(&self.conversation, cut)
+                    >= self.config.context.compact_min_tokens
+            })
+    }
+
+    /// Send the next main-conversation request, compacting first when the
+    /// context has reached the threshold. Every automatic continuation (user
+    /// message, tool results, background results) goes through here.
+    pub fn request_next(&mut self) {
+        if self.compaction.is_some() {
+            return; // resumes when the compaction finishes
+        }
+        if self.should_auto_compact() {
+            self.start_compaction(CompactReason::Threshold, None, true);
+        } else {
+            self.start_streaming();
+        }
+    }
+
+    /// Start summarising older context. Returns false if there is nothing to
+    /// compact (then a `resume` request is sent right away).
+    pub fn start_compaction(
+        &mut self,
+        reason: CompactReason,
+        focus: Option<String>,
+        resume: bool,
+    ) -> bool {
+        if self.compaction.is_some() {
+            return false;
+        }
+        let cfg = self.config.context.clone();
+        let Some(cut) = compact::split_point(&self.conversation, cfg.keep_recent_tokens) else {
+            if reason == CompactReason::Manual {
+                self.messages.push(ChatEntry::System(
+                    "Nothing to compact: the conversation already fits in the kept recent part."
+                        .into(),
+                ));
+            }
+            if resume {
+                self.start_streaming();
+            }
+            return false;
+        };
+
+        let before = self.estimate_prompt_tokens();
+        let why = match (reason, self.compact_threshold()) {
+            (CompactReason::Threshold, Some(t)) => {
+                format!(
+                    " — {} tokens reached the {} threshold",
+                    short(before),
+                    short(t)
+                )
+            }
+            (CompactReason::Idle, _) => format!(" — idle, {} tokens", short(before)),
+            _ => format!(" — {} tokens", short(before)),
+        };
+        self.messages.push(ChatEntry::System(format!(
+            "Compacting context{why}. Summarising {} older messages, keeping {} recent ones \
+             (Ctrl+C cancels)…",
+            cut - compact::head_len(&self.conversation),
+            self.conversation.len() - cut
+        )));
+
+        let request = ChatRequest {
+            model: self.active_model.clone(),
+            messages: compact::summary_request(&self.conversation, focus.as_deref()),
+            stream: true,
+            tools: Some(self.all_tool_definitions()),
+            think: true,
+            max_tokens: Some(cfg.summary_max_tokens),
+            chat_template_kwargs: (!cfg.summary_thinking)
+                .then(|| serde_json::json!({ "enable_thinking": false })),
+        };
+        let client = ApiClient::new(self.api_client.server().clone());
+        let tx = self.event_tx.clone();
+        let task = tokio::spawn(async move {
+            let outcome = run_summary(client, request).await;
+            let _ = tx.send(AppEvent::CompactDone(outcome));
+        });
+        self.compaction = Some(Compaction {
+            task,
+            reason,
+            resume,
+            started: Instant::now(),
+            before_tokens: before,
+            conv_len: self.conversation.len(),
+            cut,
+        });
+        true
+    }
+
+    pub fn cancel_compaction(&mut self) {
+        if let Some(c) = self.compaction.take() {
+            c.task.abort();
+            // Do not retry automatically until the model has replied again.
+            self.compacted_since_reply = true;
+            self.messages.push(ChatEntry::System(
+                "Compaction cancelled; context unchanged. The pending request was not sent.".into(),
+            ));
+        }
+    }
+
+    pub fn finish_compaction(&mut self, outcome: CompactOutcome) {
+        let Some(job) = self.compaction.take() else {
+            return; // cancelled
+        };
+        // No retry loop: the next automatic attempt waits for a model reply.
+        self.compacted_since_reply = true;
+        let secs = job.started.elapsed().as_secs_f64();
+
+        let summary = match outcome.result {
+            Ok(text) => compact::clean_summary(&text),
+            Err(e) => {
+                self.messages.push(ChatEntry::System(format!(
+                    "Compaction failed: {e}. Context unchanged."
+                )));
+                if job.resume {
+                    self.start_streaming();
+                }
+                return;
+            }
+        };
+        if summary.is_empty() || self.conversation.len() != job.conv_len {
+            let why = if summary.is_empty() {
+                "the model returned no summary text"
+            } else {
+                "the conversation changed meanwhile"
+            };
+            self.messages.push(ChatEntry::System(format!(
+                "Compaction discarded: {why}. Context unchanged."
+            )));
+            if job.resume && self.conversation.len() == job.conv_len {
+                self.start_streaming();
+            }
+            return;
+        }
+
+        self.last_summary = Some(summary.clone());
+        let todo = self.todo_summary();
+        let kept = self.conversation.len() - job.cut;
+        self.conversation =
+            compact::compacted(&self.conversation, job.cut, &summary, todo.as_deref());
+        // Real numbers come back with the next reply; estimate until then.
+        self.context_used = None;
+        self.usage_conv_len = 0;
+        let after = self.estimate_prompt_tokens();
+        let summary_msg = &self.conversation[compact::head_len(&self.conversation)];
+        let summary_tokens = outcome.usage.map_or_else(
+            || compact::est_tokens(summary_msg),
+            |u| u64::from(u.completion_tokens),
+        );
+        self.last_compact_after = Some(after);
+        self.messages.push(ChatEntry::System(format!(
+            "Context compacted ({}): ≈{} → ≈{} tokens in {secs:.0}s; summary {} tokens, {kept} \
+             recent messages kept verbatim. /context shows the breakdown, /context summary the text.",
+            job.reason.label(),
+            short(job.before_tokens),
+            short(after),
+            short(summary_tokens),
+        )));
+
+        if job.resume {
+            self.start_streaming();
+        } else if job.reason == CompactReason::Idle && self.config.context.warm_after_idle_compact {
+            self.warm_cache();
+        }
+    }
+
+    /// Current todo list as text for the summary message (it lives outside
+    /// the conversation, so the model would otherwise lose sight of it).
+    fn todo_summary(&self) -> Option<String> {
+        if self.todo_items.is_empty() {
+            return None;
+        }
+        let mut s = String::from("Current todo list:\n");
+        for t in &self.todo_items {
+            s.push_str(if t.done { "- [x] " } else { "- [ ] " });
+            s.push_str(&t.text);
+            s.push('\n');
+        }
+        Some(s)
+    }
+
+    /// Prefill the compacted context once (1 output token) so the prompt
+    /// cache holds it and the user's next turn does not pay for it.
+    fn warm_cache(&mut self) {
+        let request = ChatRequest {
+            model: self.active_model.clone(),
+            messages: self.conversation.clone(),
+            stream: true,
+            tools: Some(self.all_tool_definitions()),
+            think: true,
+            max_tokens: Some(1),
+            chat_template_kwargs: None,
+        };
+        let client = ApiClient::new(self.api_client.server().clone());
+        let tx = self.event_tx.clone();
+        let started = Instant::now();
+        tokio::spawn(async move {
+            let (stx, mut srx) = mpsc::unbounded_channel();
+            let res = client.chat_stream(request, stx).await;
+            let mut prompt = None;
+            while let Ok(ev) = srx.try_recv() {
+                if let StreamEvent::Usage(u) = ev {
+                    prompt = Some(u.prompt_tokens);
+                }
+            }
+            let _ = tx.send(AppEvent::CacheWarmed {
+                secs: started.elapsed().as_secs_f64(),
+                prompt_tokens: prompt,
+                error: res.err().map(|e| e.to_string()),
+            });
+        });
+    }
+
+    /// Called periodically; compacts when the session has been idle long enough.
+    pub fn maybe_idle_compact(&mut self) {
+        let cfg = &self.config.context;
+        if cfg.idle_compact_secs == 0
+            || self.compaction.is_some()
+            || self.compacted_since_reply
+            || self.waiting_for_response
+            || !self.pending_tool_calls.is_empty()
+            || self.pending_permission.is_some()
+            || self.bg_tasks.has_running_tasks()
+            || self.last_activity.elapsed().as_secs() < cfg.idle_compact_secs
+            || self.estimate_prompt_tokens() < cfg.idle_compact_min_tokens
+            || !self.worth_compacting()
+        {
+            return;
+        }
+        self.start_compaction(CompactReason::Idle, None, false);
+    }
+
+    /// /context: Claude Code-style breakdown with a 10×20 grid (one cell =
+    /// 0.5% of the window). Categories are estimated (chars/4) and scaled so
+    /// they add up to the server's real prompt count when there is one.
+    pub fn context_report(&self) -> Vec<Vec<(String, Tint)>> {
+        let conv = &self.conversation;
+        let head = compact::head_len(conv);
+        let mut cats: Vec<(&str, Tint, u64)> = vec![
+            (
+                "System prompt",
+                Tint::Accent,
+                conv.first().map_or(0, compact::est_tokens),
+            ),
+            (
+                "Project rules",
+                Tint::Thinking,
+                compact::est_tokens_all(&conv[head.min(1)..head]),
+            ),
+            ("Tool definitions", Tint::Tool, self.tool_defs_est_tokens()),
+            ("Compacted summary", Tint::Ok, 0),
+            ("Recalled memory", Tint::User, 0),
+            ("Messages", Tint::Fg, 0),
+            ("Tool calls & results", Tint::Denied, 0),
+        ];
+        for m in &conv[head..] {
+            let t = compact::est_tokens(m);
+            let idx = if compact::is_summary(m) {
+                3
+            } else if compact::is_memory_block(m) || m.role == "system" {
+                4
+            } else if m.role == "tool" || m.tool_calls.is_some() {
+                6
+            } else {
+                5
+            };
+            cats[idx].2 += t;
+        }
+        let raw: u64 = cats.iter().map(|c| c.2).sum();
+        let (total, exact) = match self.context_used {
+            Some((_, false)) => (self.estimate_prompt_tokens(), true),
+            _ => (raw, false),
+        };
+        if raw > 0 && total != raw {
+            for c in &mut cats {
+                c.2 = c.2 * total / raw;
+            }
+        }
+        let limit = self.context_limit.map(|(n, _)| n);
+        let threshold = self.compact_threshold();
+
+        let mut lines: Vec<Vec<(String, Tint)>> = Vec::new();
+        let approx = if exact { "" } else { "≈" };
+        let title = match limit {
+            Some(l) => format!(
+                "Context usage — {} · {approx}{} / {} tokens ({:.1}%)",
+                self.active_model,
+                short(total),
+                short(l),
+                total as f64 * 100.0 / l as f64
+            ),
+            None => format!(
+                "Context usage — {} · {approx}{} tokens (window size unknown)",
+                self.active_model,
+                short(total)
+            ),
+        };
+        lines.push(vec![(title, Tint::Fg)]);
+
+        // Grid cells: categories in order, then free space, with the cells
+        // past the auto-compact threshold shown as the reserved buffer.
+        const CELLS: u64 = 200;
+        let mut grid: Vec<(char, Tint)> = Vec::with_capacity(CELLS as usize);
+        if let Some(l) = limit.filter(|&l| l > 0) {
+            for (_, tint, t) in &cats {
+                let n = ((*t as f64 / l as f64) * CELLS as f64).round() as usize;
+                let n = if *t > 0 { n.max(1) } else { 0 };
+                grid.extend(std::iter::repeat_n(('⛁', *tint), n));
+            }
+            grid.truncate(CELLS as usize);
+            let buffer_from = threshold.map_or(CELLS as usize, |t| {
+                ((t as f64 / l as f64) * CELLS as f64).round() as usize
+            });
+            while grid.len() < CELLS as usize {
+                if grid.len() >= buffer_from {
+                    grid.push(('⛝', Tint::Border));
+                } else {
+                    grid.push(('⛶', Tint::Muted));
+                }
+            }
+            for row in grid.chunks(20) {
+                let mut spans = vec![("  ".to_string(), Tint::Muted)];
+                for (ch, tint) in row {
+                    spans.push((format!("{ch} "), *tint));
+                }
+                lines.push(spans);
+            }
+        }
+
+        for (name, tint, t) in &cats {
+            if *t == 0 {
+                continue;
+            }
+            let pct = limit.map_or(String::new(), |l| {
+                format!(" ({:.1}%)", *t as f64 * 100.0 / l as f64)
+            });
+            lines.push(vec![
+                ("  ⛁ ".to_string(), *tint),
+                (format!("{name}: {approx}{}{pct}", short(*t)), Tint::Fg),
+            ]);
+        }
+        if let Some(l) = limit {
+            let free_to = threshold.unwrap_or(l);
+            lines.push(vec![
+                ("  ⛶ ".to_string(), Tint::Muted),
+                (
+                    format!("Free space: {}", short(free_to.saturating_sub(total))),
+                    Tint::Fg,
+                ),
+            ]);
+            if let Some(t) = threshold.filter(|&t| t < l) {
+                lines.push(vec![
+                    ("  ⛝ ".to_string(), Tint::Border),
+                    (
+                        format!(
+                            "Auto-compact buffer: {} (compacts at {})",
+                            short(l - t),
+                            grouped(t)
+                        ),
+                        Tint::Fg,
+                    ),
+                ]);
+            }
+        }
+        let cfg = &self.config.context;
+        let mode = match (cfg.auto_compact, threshold) {
+            (true, Some(t)) => format!("auto-compact at {} tokens", grouped(t)),
+            (true, None) => "auto-compact on, but no threshold (window size unknown)".into(),
+            (false, _) => "auto-compact off".into(),
+        };
+        let idle = if cfg.idle_compact_secs > 0 {
+            format!(
+                "; idle compaction after {}s above {} tokens",
+                cfg.idle_compact_secs,
+                grouped(cfg.idle_compact_min_tokens)
+            )
+        } else {
+            String::new()
+        };
+        lines.push(vec![(
+            format!(
+                "  {}{mode}{idle}; keeps ≈{} recent tokens. {} messages.{}",
+                if exact { "" } else { "Estimated (chars/4). " },
+                short(cfg.keep_recent_tokens),
+                conv.len(),
+                if self.compaction.is_some() {
+                    " Compaction running."
+                } else {
+                    ""
+                }
+            ),
+            Tint::Muted,
+        )]);
+        lines
+    }
+}
+
+/// Run the summary request and collect its text.
+async fn run_summary(client: ApiClient, request: ChatRequest) -> CompactOutcome {
+    let (stx, mut srx) = mpsc::unbounded_channel();
+    let handle = tokio::spawn(async move { client.chat_stream(request, stx).await });
+    let mut text = String::new();
+    let mut usage = None;
+    while let Some(ev) = srx.recv().await {
+        match ev {
+            StreamEvent::Token(t) => text.push_str(&t),
+            StreamEvent::Usage(u) => usage = Some(u),
+            StreamEvent::ToolCallDelta(_) | StreamEvent::Done => {}
+        }
+    }
+    let result = match handle.await {
+        Ok(Ok(())) => Ok(text),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    CompactOutcome { result, usage }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::types::Message;
+    use crate::config::mcp_config::McpConfig;
+    use crate::config::settings::AppConfig;
+
+    fn app_with(cfg: impl FnOnce(&mut AppConfig)) -> App {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut config = AppConfig::default();
+        cfg(&mut config);
+        App::new(config, McpConfig::default(), tx, None).unwrap()
+    }
+
+    fn push(app: &mut App, role: &str, chars: usize) {
+        app.conversation.push(Message {
+            role: role.into(),
+            content: Some("x".repeat(chars)),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+
+    /// Long conversation: 10 turns of ~1000 tokens each.
+    fn long_app() -> App {
+        let mut app = app_with(|c| {
+            c.context.compact_at_tokens = 5000;
+            c.context.keep_recent_tokens = 2500;
+            c.context.compact_min_tokens = 4000;
+        });
+        app.context_limit = Some((262_144, "/models"));
+        for _ in 0..5 {
+            push(&mut app, "user", 4000);
+            push(&mut app, "assistant", 4000);
+        }
+        app
+    }
+
+    #[test]
+    fn threshold_from_config() {
+        let mut c = crate::config::settings::ContextConfig::default();
+        assert_eq!(c.threshold_tokens(None), None);
+        assert_eq!(c.threshold_tokens(Some(100_000)), Some(80_000));
+        c.compact_at_tokens = 64_000;
+        assert_eq!(c.threshold_tokens(Some(262_144)), Some(64_000));
+        assert_eq!(c.threshold_tokens(Some(32_768)), Some(32_768));
+    }
+
+    #[test]
+    fn auto_compact_trigger_and_guards() {
+        let mut app = long_app();
+        assert!(app.estimate_prompt_tokens() > 5000);
+        assert!(app.should_auto_compact());
+        app.compacted_since_reply = true;
+        assert!(!app.should_auto_compact(), "never twice without a reply");
+        app.compacted_since_reply = false;
+        app.last_compact_after = Some(app.estimate_prompt_tokens());
+        assert!(
+            !app.should_auto_compact(),
+            "last compaction ineffective: wait for growth"
+        );
+        app.config.context.auto_compact = false;
+        app.last_compact_after = None;
+        assert!(!app.should_auto_compact());
+    }
+
+    #[test]
+    fn small_gain_is_not_auto_compacted() {
+        let mut app = long_app();
+        app.config.context.compact_min_tokens = 50_000;
+        assert!(!app.should_auto_compact());
+        app.config.context.idle_compact_secs = 1;
+        app.last_activity = Instant::now() - std::time::Duration::from_secs(5);
+        app.maybe_idle_compact(); // needs no runtime: returns before spawning
+        assert!(app.compaction.is_none());
+    }
+
+    #[test]
+    fn estimate_uses_real_count_plus_new_messages() {
+        let mut app = long_app();
+        app.context_used = Some((20_000, false));
+        app.usage_conv_len = app.conversation.len();
+        push(&mut app, "tool", 4000); // +1004
+        assert_eq!(app.estimate_prompt_tokens(), 21_004);
+    }
+
+    #[tokio::test]
+    async fn finish_applies_summary_and_keeps_tail() {
+        let mut app = long_app();
+        app.todo_items.push(crate::app::TodoItem {
+            text: "write tests".into(),
+            done: false,
+        });
+        let head = compact::head_len(&app.conversation);
+        let last = app.conversation.last().unwrap().content.clone();
+        assert!(app.start_compaction(CompactReason::Manual, None, false));
+        app.finish_compaction(CompactOutcome {
+            result: Ok("<think>plan</think>THE SUMMARY".into()),
+            usage: None,
+        });
+        assert!(app.compaction.is_none());
+        let s = app.conversation[head].content.as_deref().unwrap();
+        assert!(s.contains("THE SUMMARY") && !s.contains("plan"));
+        assert!(s.contains("- [ ] write tests"));
+        assert_eq!(app.conversation.last().unwrap().content, last);
+        assert!(app.conversation.len() < head + 10);
+        assert!(app.compacted_since_reply);
+        assert!(app.estimate_prompt_tokens() < 5000);
+    }
+
+    #[tokio::test]
+    async fn failed_or_empty_summary_leaves_context() {
+        let mut app = long_app();
+        let before = app.conversation.len();
+        for result in [
+            Err("boom".to_string()),
+            Ok("<think>only thoughts</think>".to_string()),
+        ] {
+            app.compacted_since_reply = false;
+            assert!(app.start_compaction(CompactReason::Manual, None, false));
+            app.finish_compaction(CompactOutcome {
+                result,
+                usage: None,
+            });
+            assert_eq!(app.conversation.len(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_context() {
+        let mut app = long_app();
+        let before = app.conversation.len();
+        assert!(app.start_compaction(CompactReason::Threshold, None, true));
+        app.cancel_compaction();
+        assert!(app.compaction.is_none());
+        // A late result is ignored.
+        app.finish_compaction(CompactOutcome {
+            result: Ok("late".into()),
+            usage: None,
+        });
+        assert_eq!(app.conversation.len(), before);
+    }
+
+    #[tokio::test]
+    async fn submit_is_held_while_compacting() {
+        let mut app = long_app();
+        assert!(app.start_compaction(CompactReason::Manual, None, false));
+        let before = app.conversation.len();
+        app.input_buffer = "next question".into();
+        app.submit_message();
+        assert_eq!(app.conversation.len(), before);
+        assert_eq!(app.input_buffer, "next question");
+    }
+
+    #[test]
+    fn context_report_lists_categories() {
+        let mut app = long_app();
+        app.context_used = Some((12_000, false));
+        app.usage_conv_len = app.conversation.len();
+        let text: String = app
+            .context_report()
+            .iter()
+            .map(|row| row.iter().map(|(t, _)| t.as_str()).collect::<String>() + "\n")
+            .collect();
+        assert!(text.contains("12.0k / 262k"), "{text}");
+        assert!(
+            text.contains("System prompt") && text.contains("Messages"),
+            "{text}"
+        );
+        assert!(text.contains("Auto-compact buffer"), "{text}");
+        assert!(text.contains("auto-compact at 5,000 tokens"), "{text}");
+        assert_eq!(
+            text.matches('⛁').count() + text.matches('⛶').count() + text.matches('⛝').count()
+                >= 200,
+            true
+        );
+    }
+}

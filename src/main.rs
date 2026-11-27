@@ -1,5 +1,7 @@
 mod api;
 mod app;
+mod app_context;
+mod compact;
 mod config;
 mod event;
 mod history;
@@ -170,6 +172,17 @@ async fn main() -> Result<()> {
         }
     });
 
+    let idle_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            interval.tick().await;
+            if idle_tx.send(AppEvent::IdleTick).is_err() {
+                break;
+            }
+        }
+    });
+
     let poll_tx = event_tx.clone();
     let poll_interval = app.config.background.poll_interval;
     tokio::spawn(async move {
@@ -191,6 +204,7 @@ async fn main() -> Result<()> {
         if let Some(event) = event_rx.recv().await {
             match event {
                 AppEvent::Key(key) => {
+                    app.last_activity = std::time::Instant::now();
                     if app.pattern_input.is_some() {
                         match key.code {
                             KeyCode::Enter => {
@@ -230,7 +244,9 @@ async fn main() -> Result<()> {
                     } else {
                         match key.code {
                             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                if app.waiting_for_response {
+                                if app.compaction.is_some() {
+                                    app.cancel_compaction();
+                                } else if app.waiting_for_response {
                                     app.abort_streaming();
                                 } else {
                                     app.should_quit = true;
@@ -270,6 +286,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 AppEvent::Stream(stream_event) => {
+                    app.last_activity = std::time::Instant::now();
                     app.handle_stream_event(stream_event);
                 }
                 AppEvent::ToolResult {
@@ -319,7 +336,29 @@ async fn main() -> Result<()> {
                         "MCP '{server_name}' failed: {error}"
                     )));
                 }
+                AppEvent::CompactDone(outcome) => {
+                    app.last_activity = std::time::Instant::now();
+                    app.finish_compaction(outcome);
+                }
+                AppEvent::CacheWarmed {
+                    secs,
+                    prompt_tokens,
+                    error,
+                } => {
+                    let text = match (error, prompt_tokens) {
+                        (Some(e), _) => format!("Cache warm-up failed: {e}"),
+                        (None, Some(n)) => {
+                            format!("Prompt cache warmed: {n} tokens prefilled in {secs:.0}s.")
+                        }
+                        (None, None) => format!("Prompt cache warmed in {secs:.0}s."),
+                    };
+                    app.messages.push(app::ChatEntry::System(text));
+                }
+                AppEvent::IdleTick => {
+                    app.maybe_idle_compact();
+                }
                 AppEvent::Paste(text) => {
+                    app.last_activity = std::time::Instant::now();
                     app.paste(&text);
                 }
                 AppEvent::Resize => {
@@ -407,7 +446,7 @@ async fn main() -> Result<()> {
                             });
                             app.messages.push(app::ChatEntry::System(content));
                         }
-                        app.start_streaming();
+                        app.request_next();
                     }
                     // If busy, results stay in the queue for drain at end of tool chain
                 }
@@ -416,6 +455,7 @@ async fn main() -> Result<()> {
                 }
                 AppEvent::BackgroundTaskPoll => {
                     if app.bg_tasks.has_running_tasks()
+                        && app.compaction.is_none()
                         && !app.waiting_for_response
                         && app.pending_tool_calls.is_empty()
                     {
@@ -428,7 +468,7 @@ async fn main() -> Result<()> {
                             tool_call_id: None,
                         });
                         app.messages.push(app::ChatEntry::System(content));
-                        app.start_streaming();
+                        app.request_next();
                     }
                 }
             }

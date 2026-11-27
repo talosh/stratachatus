@@ -10,6 +10,11 @@ pub struct ChatRequest {
     /// Ollama-specific: enable thinking/reasoning mode for supported models
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub think: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// llama.cpp/strata: extra chat-template variables, e.g. enable_thinking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_template_kwargs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -145,6 +150,8 @@ mod tests {
             stream: true,
             tools: None,
             think: false,
+            max_tokens: None,
+            chat_template_kwargs: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("tools").is_none());
@@ -190,6 +197,8 @@ mod tests {
             stream: true,
             tools: None,
             think: true,
+            max_tokens: None,
+            chat_template_kwargs: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["think"], true);
@@ -203,6 +212,8 @@ mod tests {
             stream: true,
             tools: None,
             think: false,
+            max_tokens: None,
+            chat_template_kwargs: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("think").is_none());

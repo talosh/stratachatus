@@ -46,6 +46,16 @@ pub enum AppEvent {
         limit: Option<(u64, &'static str)>,
     },
     HealthCheck(bool),
+    /// Summary request for a compaction finished.
+    CompactDone(crate::app_context::CompactOutcome),
+    /// Post-compaction cache warm-up finished.
+    CacheWarmed {
+        secs: f64,
+        prompt_tokens: Option<u32>,
+        error: Option<String>,
+    },
+    /// Periodic tick for idle compaction.
+    IdleTick,
     /// Bracketed paste from the terminal.
     Paste(String),
     Resize,

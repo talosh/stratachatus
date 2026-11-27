@@ -68,6 +68,19 @@ pub struct App {
     /// Tokens the conversation occupies after the last reply (its prompt +
     /// completion), and whether that is a chars/4 estimate.
     pub context_used: Option<(u64, bool)>,
+    /// `conversation.len()` when `context_used` was last measured; messages
+    /// after it are estimated.
+    pub usage_conv_len: usize,
+    pub compaction: Option<crate::app_context::Compaction>,
+    /// Set by a compaction, cleared by the next model reply: no automatic
+    /// compaction twice in a row.
+    pub compacted_since_reply: bool,
+    /// Estimated size right after the last compaction.
+    pub last_compact_after: Option<u64>,
+    /// Text of the last compaction summary (`/context summary`).
+    pub last_summary: Option<String>,
+    /// Last key press or model/tool activity, for idle compaction.
+    pub last_activity: std::time::Instant,
     pub streaming_token_count: u32,
     pub subagent_states: Vec<crate::subagent::SubagentState>,
     pub subagents_pending: usize,
@@ -81,8 +94,24 @@ pub struct App {
     pub memory_disabled_reason: Option<String>,
 }
 
+/// Theme color roles for `ChatEntry::Styled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tint {
+    Fg,
+    Muted,
+    Accent,
+    Ok,
+    Denied,
+    Tool,
+    User,
+    Thinking,
+    Border,
+}
+
 #[derive(Debug, Clone)]
 pub enum ChatEntry {
+    /// Pre-styled lines of (text, color) spans, e.g. the /context grid.
+    Styled(Vec<Vec<(String, Tint)>>),
     User(String),
     Assistant(String),
     Thinking {
@@ -285,6 +314,12 @@ impl App {
             last_token_usage: None,
             context_limit: None,
             context_used: None,
+            usage_conv_len: 0,
+            compaction: None,
+            compacted_since_reply: false,
+            last_compact_after: None,
+            last_summary: None,
+            last_activity: std::time::Instant::now(),
             subagent_states: Vec::new(),
             subagents_pending: 0,
             streaming_token_count: 0,
@@ -461,6 +496,15 @@ impl App {
             self.handle_slash_command(&input);
             return;
         }
+        if self.compaction.is_some() {
+            self.set_input(input);
+            self.messages.push(ChatEntry::System(
+                "Context compaction in progress — your message is kept in the input line. \
+                 Wait for it to finish or press Ctrl+C to cancel it."
+                    .into(),
+            ));
+            return;
+        }
 
         if self.memory_session_id.is_none()
             && let Some(ref svc) = self.memory
@@ -543,7 +587,7 @@ impl App {
         }
 
         self.last_token_usage = None;
-        self.start_streaming();
+        self.request_next();
     }
 
     fn handle_slash_command(&mut self, input: &str) {
@@ -615,10 +659,40 @@ impl App {
                 self.conversation.retain(|m| m.role == "system");
                 self.context_used = None;
                 self.last_token_usage = None;
+                self.usage_conv_len = 0;
+                self.last_compact_after = None;
+                if let Some(c) = self.compaction.take() {
+                    c.task.abort();
+                }
                 self.messages
                     .push(ChatEntry::System("Conversation cleared.".into()));
             }
-            "/usage" | "/context" => {
+            "/context" if arg == Some("summary") => {
+                let text = match self.last_summary {
+                    Some(ref s) => format!("Last compaction summary:\n\n{s}"),
+                    None => "No compaction has happened in this session.".into(),
+                };
+                self.messages.push(ChatEntry::System(text));
+            }
+            "/context" => {
+                let report = self.context_report();
+                self.messages.push(ChatEntry::Styled(report));
+            }
+            "/compact" => {
+                if self.waiting_for_response || !self.pending_tool_calls.is_empty() {
+                    self.messages.push(ChatEntry::System(
+                        "Busy: wait for the current reply/tool calls to finish, then /compact."
+                            .into(),
+                    ));
+                } else {
+                    self.start_compaction(
+                        crate::app_context::CompactReason::Manual,
+                        arg.map(str::to_string),
+                        false,
+                    );
+                }
+            }
+            "/usage" => {
                 let text = self.usage_report();
                 self.messages.push(ChatEntry::System(text));
             }
@@ -721,7 +795,7 @@ impl App {
                         tool_calls: None,
                         tool_call_id: None,
                     });
-                    self.start_streaming();
+                    self.request_next();
                 }
             }
             "/thinking" => {
@@ -736,7 +810,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /usage         — context window usage\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /usage         — token usage numbers\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking".into()
                 ));
             }
             other => {
@@ -995,10 +1069,7 @@ impl App {
     pub(crate) fn start_streaming(&mut self) {
         self.waiting_for_response = true;
         self.streaming_token_count = 0;
-        let mut tool_defs = self.tool_registry.definitions();
-        tool_defs.extend(self.mcp_tool_defs.clone());
-        tool_defs.extend(self.todo_tool_definitions());
-        tool_defs.push(crate::subagent::tool_definition());
+        let tool_defs = self.all_tool_definitions();
 
         let request = ChatRequest {
             model: self.active_model.clone(),
@@ -1010,6 +1081,8 @@ impl App {
                 Some(tool_defs)
             },
             think: true,
+            max_tokens: None,
+            chat_template_kwargs: None,
         };
 
         let tx = self.event_tx.clone();
@@ -1177,6 +1250,10 @@ impl App {
             }
         }
 
+        // The usage of this reply covers the conversation up to here.
+        self.usage_conv_len = self.conversation.len();
+        self.compacted_since_reply = false;
+
         if !self.assembling_tool_calls.is_empty() {
             let mut calls: Vec<(u32, ToolCall)> = self.assembling_tool_calls.drain().collect();
             calls.sort_by_key(|(idx, _)| *idx);
@@ -1198,7 +1275,7 @@ impl App {
         let tc = match self.pending_tool_calls.first() {
             Some(tc) => tc.clone(),
             None => {
-                self.start_streaming();
+                self.request_next();
                 return;
             }
         };
@@ -1451,6 +1528,8 @@ impl App {
                                     Some(tool_defs.clone())
                                 },
                                 think: true,
+                                max_tokens: None,
+                                chat_template_kwargs: None,
                             };
                             let tx = self.event_tx.clone();
                             let server = self.api_client.server().clone();
@@ -2325,6 +2404,8 @@ impl App {
                 Some(tool_defs)
             },
             think: true,
+            max_tokens: None,
+            chat_template_kwargs: None,
         };
 
         let tx = self.event_tx.clone();

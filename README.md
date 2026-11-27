@@ -45,7 +45,7 @@ gemma4:latest: Done — wrote a hello world program to /tmp/hello.rs.
 
 llama-chat includes an optional long-term memory system that maintains two databases:
 
-- **Global** (`~/.local/share/llama-chat/global.db`) — user preferences, feedback, cross-project facts
+- **Global** (`~/.config/llama-chat/memory.db`, or `memory.global_db`) — user preferences, feedback, cross-project facts
 - **Project** (`.llama-chat/memory.db`) — project-specific context, conversation archives
 
 ### Configuration
@@ -163,6 +163,9 @@ llama-chat --yolo   # skip all permission prompts
 | `/forget <id>` | Delete a memory by ID |
 | `/memory [limit]` | List recent memories |
 | `/clear` | Clear conversation (runs extraction if enabled) |
+| `/context` | Context window breakdown (grid by category, auto-compact threshold) |
+| `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
+| `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens |
 | `/help` | Show commands |
 | `/exit` | Quit (runs extraction if enabled) |
 
@@ -173,13 +176,49 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | Key | Action |
 |-----|--------|
 | `Enter` | Send message |
-| `Ctrl+C` | Stop generating (when streaming) / Quit (when idle) |
+| `Alt+Enter` / `Shift+Enter` | Insert a newline |
+| `↑` / `↓` | Previous/next line of a multi-line input, else input history (`<config>/llama-chat/history.jsonl`) |
+| `←` `→`, `Ctrl/Alt+←→`, `Home` `End` | Move by character, word, line start/end (also `Ctrl+B/F/A/E`, `Alt+B/F`) |
+| `Backspace` `Delete`, `Ctrl+W`, `Alt+D`, `Ctrl+U` `Ctrl+K` | Delete char, word back/forward, to line start/end |
+| Paste | Inserted as one block at the cursor (bracketed paste); newlines kept |
+| `Ctrl+C` | Cancel a running compaction / Stop generating (when streaming) / Quit (when idle) |
 | `t` | Toggle thinking display |
 | `Esc` | Quit |
 | `A` | Allow tool call |
 | `D` | Deny tool call |
 | `S` | Save always (persist to permissions.json) |
 | `P` | Save a glob pattern |
+
+### Context compaction
+
+When the conversation grows past a threshold, older messages are replaced by a
+model-written summary; the system prompt and the most recent messages stay
+verbatim. This also happens in the middle of an autonomous tool loop: the next
+request is held, the context is compacted, then the loop continues.
+
+The summary request is the current conversation unchanged plus one instruction,
+so servers with a prompt-prefix cache (llama.cpp, strata) only prefill the
+instruction. After an idle compaction the new context is sent once with a
+1-token reply so the cache already holds it when you come back.
+
+```toml
+[context]
+auto_compact = true          # compact before a request that would exceed the threshold
+compact_threshold = 0.8      # fraction of the model's context window...
+compact_at_tokens = 0        # ...or an absolute token count (overrides when > 0)
+keep_recent_tokens = 8000    # recent messages kept verbatim (cut at a turn boundary)
+idle_compact_secs = 0        # compact after this long without activity (0 = off)...
+idle_compact_min_tokens = 32000  # ...if the context is at least this large
+warm_after_idle_compact = true
+compact_min_tokens = 4000    # automatic compaction only if it summarises at least this much
+summary_max_tokens = 8192    # includes reasoning tokens
+summary_thinking = true      # false sends enable_thinking=false: faster decode, but on
+                             # Qwen-style templates it changes the prompt and defeats the cache
+```
+
+The context window size is read from the server (`/v1/models`, then `/props`).
+On slow-prefill hardware prefer `compact_at_tokens` over a fraction of a very
+large window.
 
 ### Per-Project Config
 

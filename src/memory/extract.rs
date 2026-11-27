@@ -216,6 +216,8 @@ pub async fn run(
         stream: true, // we buffer tokens below
         tools: None,
         think: false,
+        max_tokens: None,
+        chat_template_kwargs: None,
     };
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

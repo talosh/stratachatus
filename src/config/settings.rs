@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub memory: MemoryConfig,
     #[serde(default)]
     pub background: BackgroundConfig,
+    #[serde(default)]
+    pub context: ContextConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -148,6 +150,72 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Context compaction: replace older conversation with a model-written
+/// summary, keeping the system prompt and a verbatim tail of recent messages.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Compact automatically before a request that would exceed the threshold
+    /// (also in the middle of an autonomous tool loop).
+    pub auto_compact: bool,
+    /// Threshold as a fraction of the model's context window.
+    pub compact_threshold: f64,
+    /// Absolute threshold in tokens; overrides `compact_threshold` when > 0.
+    /// Useful when the window is much larger than what is fast to prefill.
+    pub compact_at_tokens: u64,
+    /// Approximate tokens of the most recent messages kept verbatim.
+    pub keep_recent_tokens: u64,
+    /// Compact after this many seconds without activity (0 = never)...
+    pub idle_compact_secs: u64,
+    /// ...but only if the context holds at least this many tokens.
+    pub idle_compact_min_tokens: u64,
+    /// After an idle compaction, send the new context once (1 output token)
+    /// so the server's prompt cache holds it before the next real turn.
+    pub warm_after_idle_compact: bool,
+    /// Automatic (threshold/idle) compaction only runs if the part to be
+    /// summarised is at least this large; smaller gains are not worth a
+    /// summary request. /compact ignores it.
+    pub compact_min_tokens: u64,
+    /// Output cap for the summary request (includes reasoning tokens).
+    pub summary_max_tokens: u32,
+    /// false sends chat_template_kwargs.enable_thinking=false for the summary.
+    /// Leave it on with prompt-caching servers: on Qwen-style templates the
+    /// flag changes the rendered prompt, so the whole context is prefilled
+    /// again (measured on strata: 0 tokens reused vs 3113/3127 with it on).
+    pub summary_thinking: bool,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            auto_compact: true,
+            compact_threshold: 0.8,
+            compact_at_tokens: 0,
+            keep_recent_tokens: 8000,
+            idle_compact_secs: 0,
+            idle_compact_min_tokens: 32000,
+            warm_after_idle_compact: true,
+            compact_min_tokens: 4000,
+            summary_max_tokens: 8192,
+            summary_thinking: true,
+        }
+    }
+}
+
+impl ContextConfig {
+    /// Token count that triggers auto-compaction, if one can be determined.
+    pub fn threshold_tokens(&self, context_limit: Option<u64>) -> Option<u64> {
+        if self.compact_at_tokens > 0 {
+            return Some(match context_limit {
+                Some(l) => self.compact_at_tokens.min(l),
+                None => self.compact_at_tokens,
+            });
+        }
+        let f = self.compact_threshold.clamp(0.05, 1.0);
+        context_limit.map(|l| (l as f64 * f) as u64)
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct BackgroundConfig {
     #[serde(default = "default_poll_interval")]
@@ -194,6 +262,7 @@ impl Default for AppConfig {
             theme: ThemeConfig::default(),
             memory: MemoryConfig::default(),
             background: BackgroundConfig::default(),
+            context: ContextConfig::default(),
         }
     }
 }
