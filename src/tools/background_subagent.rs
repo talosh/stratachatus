@@ -125,6 +125,7 @@ async fn run_single_agent(
             content: Some(sys.clone()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
     }
     conversation.push(Message {
@@ -132,6 +133,7 @@ async fn run_single_agent(
         content: Some(agent.prompt.clone()),
         tool_calls: None,
         tool_call_id: None,
+        reasoning_content: None,
     });
 
     let mut result_parts: Vec<String> = Vec::new();
@@ -152,6 +154,8 @@ async fn run_single_agent(
             think: true,
             max_tokens: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
         };
 
         tokio::spawn(async move {
@@ -164,6 +168,7 @@ async fn run_single_agent(
 
         while let Some(event) = stream_rx.recv().await {
             match event {
+                StreamEvent::Reasoning(_) => {}
                 StreamEvent::Token(text) => {
                     streaming_buffer.push_str(&text);
                     let _ = tx.send(AppEvent::BackgroundTaskOutput {
@@ -207,6 +212,7 @@ async fn run_single_agent(
                 content: Some(streaming_buffer.clone()),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             });
             result_parts.push(streaming_buffer);
         }
@@ -227,6 +233,7 @@ async fn run_single_agent(
             content: None,
             tool_calls: Some(tool_calls.clone()),
             tool_call_id: None,
+            reasoning_content: None,
         });
 
         // --- (d) Execute each tool call ---
@@ -252,6 +259,7 @@ async fn run_single_agent(
                 content: Some(output),
                 tool_calls: None,
                 tool_call_id: Some(tc.id.clone()),
+                reasoning_content: None,
             });
         }
 

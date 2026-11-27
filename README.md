@@ -165,6 +165,8 @@ llama-chat --yolo   # skip all permission prompts
 | `/clear` | Clear conversation (runs extraction if enabled) |
 | `/context` | Context window breakdown (grid by category, auto-compact threshold) |
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
+| `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
+| `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
 | `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens |
 | `/help` | Show commands |
 | `/exit` | Quit (runs extraction if enabled) |
@@ -181,6 +183,8 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `←` `→`, `Ctrl/Alt+←→`, `Home` `End` | Move by character, word, line start/end (also `Ctrl+B/F/A/E`, `Alt+B/F`) |
 | `Backspace` `Delete`, `Ctrl+W`, `Alt+D`, `Ctrl+U` `Ctrl+K` | Delete char, word back/forward, to line start/end |
 | Paste | Inserted as one block at the cursor (bracketed paste); newlines kept |
+| `Alt+T` | Cycle the thinking level |
+| `ultrathink` (in a message) | Max thinking for that turn, including its tool calls |
 | `Ctrl+C` | Cancel a running compaction / Stop generating (when streaming) / Quit (when idle) |
 | `t` | Toggle thinking display |
 | `Esc` | Quit |
@@ -219,6 +223,25 @@ summary_thinking = true      # false sends enable_thinking=false: faster decode,
 The context window size is read from the server (`/v1/models`, then `/props`).
 On slow-prefill hardware prefer `compact_at_tokens` over a fraction of a very
 large window.
+
+### Thinking
+
+Reasoning streamed in `reasoning_content` (strata, llama.cpp, vLLM) or
+`reasoning` (Ollama, OpenRouter) is shown as a thinking block (`t` toggles it)
+and sent back in `reasoning_content`, so templates that keep reasoning across
+tool-loop steps see it. Inline `<think>` tags keep working as before.
+
+Start-up defaults: `[defaults] reasoning_effort = "medium"` and
+`reasoning_budget_tokens = 4096`. On Qwen-style templates the level is written
+into the prompt, so changing it makes the next request re-read the context once
+(the prompt cache cannot be reused); the budget does not affect the prompt.
+
+### Large tool outputs
+
+A tool output larger than `[context] max_tool_output_tokens` (default 12000,
+and at most a quarter of the compaction threshold) keeps its head and tail in the
+conversation; the full output is saved to `~/.cache/llama-chat/tool-output/`
+(newest 200 kept) and the model is told how to read the rest with `sed`/`grep`.
 
 ### Per-Project Config
 

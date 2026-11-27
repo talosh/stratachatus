@@ -32,6 +32,12 @@ pub struct DefaultsConfig {
     pub model: String,
     #[serde(default = "default_show_thinking")]
     pub show_thinking: bool,
+    /// Thinking level at start: default, off, low, medium, high, max.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Thinking token budget at start (strata/llama.cpp).
+    #[serde(default)]
+    pub reasoning_budget_tokens: Option<u32>,
 }
 
 fn default_server() -> String {
@@ -50,6 +56,8 @@ impl Default for DefaultsConfig {
             server: default_server(),
             model: default_model(),
             show_thinking: default_show_thinking(),
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
         }
     }
 }
@@ -172,6 +180,11 @@ pub struct ContextConfig {
     /// After an idle compaction, send the new context once (1 output token)
     /// so the server's prompt cache holds it before the next real turn.
     pub warm_after_idle_compact: bool,
+    /// Largest tool output (estimated tokens) put into the conversation; a
+    /// longer one keeps its head and tail and is saved to a file the model
+    /// can page through. Also capped to a quarter of the compaction
+    /// threshold. 0 = no cap.
+    pub max_tool_output_tokens: u64,
     /// Automatic (threshold/idle) compaction only runs if the part to be
     /// summarised is at least this large; smaller gains are not worth a
     /// summary request. /compact ignores it.
@@ -196,6 +209,7 @@ impl Default for ContextConfig {
             idle_compact_min_tokens: 32000,
             warm_after_idle_compact: true,
             compact_min_tokens: 4000,
+            max_tool_output_tokens: 12000,
             summary_max_tokens: 8192,
             summary_thinking: true,
         }

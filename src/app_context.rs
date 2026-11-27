@@ -51,6 +51,152 @@ pub struct CompactOutcome {
 }
 
 impl App {
+    /// Level for the next request: `ultrathink` turns win over the setting.
+    pub fn effective_thinking(&self) -> crate::thinking::Level {
+        if self.turn_ultrathink {
+            crate::thinking::Level::Max
+        } else {
+            self.thinking_level
+        }
+    }
+
+    /// End an open reasoning block in the streaming buffer.
+    pub(crate) fn close_reasoning(&mut self) {
+        if self.reasoning_open {
+            self.streaming_buffer.push_str("</think>");
+            self.reasoning_open = false;
+        }
+    }
+
+    fn thinking_status(&self) -> String {
+        let budget = self.thinking_budget.map_or("no budget".to_string(), |b| {
+            format!("budget {} tokens", grouped(b.into()))
+        });
+        let default_note = if self.thinking_level == crate::thinking::Level::Default {
+            " (server/model decides)"
+        } else {
+            ""
+        };
+        format!(
+            "Thinking: {}{default_note} · {budget}",
+            self.thinking_level.name()
+        )
+    }
+
+    pub fn set_thinking_level(&mut self, level: crate::thinking::Level) {
+        if level == self.thinking_level {
+            self.messages
+                .push(ChatEntry::System(self.thinking_status()));
+            return;
+        }
+        self.thinking_level = level;
+        let mut text = self.thinking_status();
+        let tokens = self.estimate_prompt_tokens();
+        if self.context_used.is_some() && tokens > 4000 {
+            text.push_str(&format!(
+                ". The level is part of the rendered prompt: the next request re-reads \
+                 ≈{} tokens once instead of using the cache.",
+                short(tokens)
+            ));
+        }
+        self.messages.push(ChatEntry::System(text));
+    }
+
+    pub fn cycle_thinking_level(&mut self) {
+        let next = self.thinking_level.next();
+        self.set_thinking_level(next);
+    }
+
+    pub fn handle_think_command(&mut self, arg: Option<&str>) {
+        use crate::thinking::Command;
+        match crate::thinking::parse_command(arg) {
+            Command::Show => {
+                let ultra = if self.turn_ultrathink {
+                    "\n  This turn: max (ultrathink)."
+                } else {
+                    ""
+                };
+                self.messages.push(ChatEntry::System(format!(
+                    "{}{ultra}\n  /think <default|off|low|medium|high|max> — set the level \
+                     (sent as reasoning_effort)\n  /think budget <tokens|off> — hard cap on \
+                     thinking tokens\n  Alt+T cycles the level · put \"ultrathink\" in a \
+                     message for one max-effort turn\n  Start-up default: [defaults] \
+                     reasoning_effort / reasoning_budget_tokens in config.toml",
+                    self.thinking_status()
+                )));
+            }
+            Command::Set(level) => self.set_thinking_level(level),
+            Command::Budget(b) => {
+                self.thinking_budget = b;
+                self.messages
+                    .push(ChatEntry::System(self.thinking_status()));
+            }
+            Command::Invalid(e) => self
+                .messages
+                .push(ChatEntry::System(format!("/think: {e}"))),
+        }
+    }
+
+    /// Cap one tool output for the conversation. Over the limit, the head
+    /// and tail are kept and the full text is saved under `tool_output_dir`
+    /// with instructions for reading the rest.
+    pub fn fit_tool_output(&self, text: String, label: &str) -> String {
+        let cfg = &self.config.context;
+        let mut max_tokens = cfg.max_tool_output_tokens;
+        if max_tokens == 0 {
+            return text;
+        }
+        if let Some(t) = self.compact_threshold() {
+            max_tokens = max_tokens.min((t / 4).max(1000));
+        }
+        let budget = compact::char_budget(&text, max_tokens);
+        let (out, info) = compact::cap_output(&text, budget);
+        let Some((lines, chars, total)) = info else {
+            return text;
+        };
+        let saved = self.tool_output_dir.as_ref().and_then(|dir| {
+            let safe: String = label
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(40)
+                .collect();
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let path = dir.join(format!("{stamp}-{safe}.txt"));
+            std::fs::create_dir_all(dir).ok()?;
+            std::fs::write(&path, &text).ok()?;
+            prune_dir(dir, 200);
+            Some(path)
+        });
+        let how = match saved {
+            Some(p) => {
+                let p = p.display();
+                format!(
+                    "Full output ({total} lines) saved to {p}. To see more, run e.g. \
+                     `sed -n '100,200p' {p}`, `grep -n PATTERN {p}` or `tail -n 50 {p}`; \
+                     prefer filtering over printing it whole."
+                )
+            }
+            None => "The full output was not saved; re-run the command with a filter \
+                     (grep, head, tail, sed -n) to see other parts."
+                .to_string(),
+        };
+        out.replace(
+            "{MARKER}",
+            &format!(
+                "\n[... llama-chat: {lines} lines ({chars} chars) omitted here to save context. \
+                 {how}]\n"
+            ),
+        )
+    }
+
     /// All tool definitions sent with main-conversation requests. The summary
     /// and warm-up requests send the same list so the prompt prefix (tools
     /// are rendered into it) stays byte-identical for the server's cache.
@@ -175,6 +321,9 @@ impl App {
             max_tokens: Some(cfg.summary_max_tokens),
             chat_template_kwargs: (!cfg.summary_thinking)
                 .then(|| serde_json::json!({ "enable_thinking": false })),
+            // Same level as the conversation: it is rendered into the prompt.
+            reasoning_effort: self.effective_thinking().wire().map(str::to_string),
+            reasoning_budget_tokens: self.thinking_budget,
         };
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
@@ -297,6 +446,8 @@ impl App {
             think: true,
             max_tokens: Some(1),
             chat_template_kwargs: None,
+            reasoning_effort: self.effective_thinking().wire().map(str::to_string),
+            reasoning_budget_tokens: self.thinking_budget,
         };
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
@@ -502,6 +653,24 @@ impl App {
     }
 }
 
+/// Keep only the newest `keep` files in `dir`.
+fn prune_dir(dir: &std::path::Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort();
+    for (_, p) in &files[..files.len() - keep] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// Run the summary request and collect its text.
 async fn run_summary(client: ApiClient, request: ChatRequest) -> CompactOutcome {
     let (stx, mut srx) = mpsc::unbounded_channel();
@@ -512,7 +681,7 @@ async fn run_summary(client: ApiClient, request: ChatRequest) -> CompactOutcome 
         match ev {
             StreamEvent::Token(t) => text.push_str(&t),
             StreamEvent::Usage(u) => usage = Some(u),
-            StreamEvent::ToolCallDelta(_) | StreamEvent::Done => {}
+            StreamEvent::Reasoning(_) | StreamEvent::ToolCallDelta(_) | StreamEvent::Done => {}
         }
     }
     let result = match handle.await {
@@ -543,6 +712,7 @@ mod tests {
             content: Some("x".repeat(chars)),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
     }
 
@@ -559,6 +729,39 @@ mod tests {
             push(&mut app, "assistant", 4000);
         }
         app
+    }
+
+    #[test]
+    fn huge_tool_output_is_capped_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(|c| c.context.max_tool_output_tokens = 1000);
+        app.tool_output_dir = Some(dir.path().join("out"));
+        let big: String = (1..=20_000).map(|i| format!("row {i}\n")).collect();
+        let out = app.fit_tool_output(big.clone(), "call_1");
+        assert!(out.len() < 3500, "{} chars", out.len());
+        assert!(out.starts_with("row 1\n") && out.ends_with("row 20000\n"));
+        assert!(out.contains("lines") && out.contains("sed -n"));
+        let files: Vec<_> = std::fs::read_dir(dir.path().join("out")).unwrap().collect();
+        assert_eq!(files.len(), 1);
+        let saved = std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
+        assert_eq!(saved, big);
+        // Small outputs untouched; without a dir nothing is written.
+        assert_eq!(app.fit_tool_output("ok".into(), "c"), "ok");
+        app.tool_output_dir = None;
+        assert!(app.fit_tool_output(big, "c").contains("not saved"));
+    }
+
+    #[test]
+    fn tool_output_cap_follows_threshold() {
+        let mut app = app_with(|c| {
+            c.context.max_tool_output_tokens = 12_000;
+            c.context.compact_at_tokens = 8_000; // quarter = 2000 tokens
+        });
+        app.context_limit = Some((262_144, "/models"));
+        let out = app.fit_tool_output("y\n".repeat(20_000), "c");
+        // ~2000 tokens of 3.5-byte text plus the marker.
+        assert!(out.len() < 7000 + 600, "{}", out.len());
+        assert!(compact::est_text_tokens(&out) < 2200);
     }
 
     #[test]
@@ -605,8 +808,8 @@ mod tests {
         let mut app = long_app();
         app.context_used = Some((20_000, false));
         app.usage_conv_len = app.conversation.len();
-        push(&mut app, "tool", 4000); // +1004
-        assert_eq!(app.estimate_prompt_tokens(), 21_004);
+        push(&mut app, "tool", 4000); // 4000/3.5 + 4 overhead = 1147
+        assert_eq!(app.estimate_prompt_tokens(), 21_147);
     }
 
     #[tokio::test]

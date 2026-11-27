@@ -54,6 +54,25 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         ));
     }
 
+    // Thinking level (Claude Code style indicator); hidden at the default.
+    let level = app.effective_thinking();
+    if level != crate::thinking::Level::Default || app.thinking_budget.is_some() {
+        let mut label = format!("  \u{2234} think {}", level.name());
+        if app.turn_ultrathink {
+            label.push_str(" (ultrathink)");
+        }
+        if let Some(b) = app.thinking_budget {
+            label.push_str(&format!(
+                " \u{2264}{}",
+                crate::api::context::short(b.into())
+            ));
+        }
+        line1_spans.push(Span::styled(
+            label,
+            Style::default().fg(theme.thinking_header),
+        ));
+    }
+
     let line1 = Line::from(line1_spans);
 
     // Line 2: context window usage + last turn

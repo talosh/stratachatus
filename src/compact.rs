@@ -12,16 +12,33 @@
 
 use crate::api::types::Message;
 
-/// Rough token estimate (chars/4 + per-message overhead), used where the
-/// server has not reported real numbers yet.
+/// Rough token count of a text: digits count one token each (Qwen-style
+/// tokenizers split numbers into single digits; measured: 36.6k chars of
+/// `seq` output = ~36k tokens), everything else ~3.5 bytes per token.
+pub fn est_text_tokens(s: &str) -> u64 {
+    let digits = s.bytes().filter(u8::is_ascii_digit).count();
+    let other = s.len() - digits;
+    digits as u64 + (other as f64 / 3.5).ceil() as u64
+}
+
+/// Rough token estimate of a message (text + tool calls + per-message
+/// overhead), used where the server has not reported real numbers yet.
 pub fn est_tokens(m: &Message) -> u64 {
-    let mut chars = m.content.as_deref().map_or(0, str::len);
+    let mut t = m.content.as_deref().map_or(0, est_text_tokens);
+    t += m.reasoning_content.as_deref().map_or(0, est_text_tokens);
     if let Some(ref calls) = m.tool_calls {
         for c in calls {
-            chars += c.function.name.len() + c.function.arguments.len() + 16;
+            t += est_text_tokens(&c.function.name) + est_text_tokens(&c.function.arguments) + 4;
         }
     }
-    (chars / 4) as u64 + 4
+    t + 4
+}
+
+/// Byte budget for `max_tokens` of text that looks like `sample`.
+pub fn char_budget(sample: &str, max_tokens: u64) -> usize {
+    let tokens = est_text_tokens(sample).max(1);
+    let bytes_per_token = sample.len() as f64 / tokens as f64;
+    (max_tokens as f64 * bytes_per_token) as usize
 }
 
 pub fn est_tokens_all(msgs: &[Message]) -> u64 {
@@ -90,6 +107,66 @@ pub fn summarisable_tokens(conv: &[Message], cut: usize) -> u64 {
         .sum()
 }
 
+/// Shorten `text` to about `max_chars`: the first ~60% and last ~40% of
+/// the budget, cut at line ends, with a marker in between. Returns the text
+/// and, when cut, (omitted lines, omitted chars, total lines).
+pub fn cap_output(text: &str, max_chars: usize) -> (String, Option<(usize, usize, usize)>) {
+    if max_chars == 0 || text.len() <= max_chars {
+        return (text.to_string(), None);
+    }
+    let total_lines = text.lines().count();
+    let head_budget = max_chars * 6 / 10;
+    let tail_budget = max_chars - head_budget;
+    // Head: whole lines while they fit (at least one line, cut if huge).
+    let mut head_end = 0;
+    for (i, _) in text.match_indices('\n') {
+        if i + 1 > head_budget {
+            break;
+        }
+        head_end = i + 1;
+    }
+    if head_end == 0 {
+        head_end = floor_boundary(text, head_budget);
+    }
+    // Tail: whole lines from the end while they fit.
+    let mut tail_start = text.len();
+    for (i, _) in text
+        .match_indices('\n')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if text.len() - (i + 1) > tail_budget || i + 1 <= head_end {
+            break;
+        }
+        tail_start = i + 1;
+    }
+    if tail_start == text.len() {
+        tail_start = ceil_boundary(text, text.len() - tail_budget).max(head_end);
+    }
+    let omitted = &text[head_end..tail_start];
+    let info = (omitted.lines().count(), omitted.len(), total_lines);
+    (
+        format!("{}{{MARKER}}{}", &text[..head_end], &text[tail_start..]),
+        Some(info),
+    )
+}
+
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_boundary(s: &str, mut i: usize) -> usize {
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 pub const SUMMARY_OPEN: &str = "<compacted-context>";
 pub const SUMMARY_CLOSE: &str = "</compacted-context>";
 
@@ -141,6 +218,7 @@ fn user(content: String) -> Message {
         content: Some(content),
         tool_calls: None,
         tool_call_id: None,
+        reasoning_content: None,
     }
 }
 
@@ -185,6 +263,7 @@ mod tests {
             content: Some(text.into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -201,6 +280,7 @@ mod tests {
                 },
             }]),
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -210,6 +290,7 @@ mod tests {
             content: Some(text.into()),
             tool_calls: None,
             tool_call_id: Some("c1".into()),
+            reasoning_content: None,
         }
     }
 
@@ -322,6 +403,47 @@ mod tests {
                 .unwrap()
                 .ends_with("focus on the parser")
         );
+    }
+
+    #[test]
+    fn token_estimate_counts_digits() {
+        assert_eq!(est_text_tokens("1234567890"), 10);
+        assert_eq!(est_text_tokens("abcdefg"), 2);
+        let seq: String = (1..=1000).map(|i| format!("{i}\n")).collect();
+        let budget = char_budget(&seq, 1000);
+        assert!(budget < 1300, "digits: ~1 byte per token, got {budget}");
+        let prose = "the quick brown fox jumps over the lazy dog ".repeat(50);
+        assert!(char_budget(&prose, 1000) > 3000);
+    }
+
+    #[test]
+    fn cap_output_keeps_head_and_tail_lines() {
+        let text: String = (1..=10_000).map(|i| format!("line {i}\n")).collect();
+        let (out, info) = cap_output(&text, 2000);
+        let (omitted_lines, omitted_chars, total) = info.unwrap();
+        assert_eq!(total, 10_000);
+        assert!(out.starts_with("line 1\nline 2\n"));
+        assert!(out.ends_with("line 10000\n"));
+        assert!(out.contains("{MARKER}"));
+        assert!(out.len() < 2100);
+        let kept = out.replace("{MARKER}", "");
+        assert_eq!(kept.len() + omitted_chars, text.len());
+        assert_eq!(kept.lines().count() + omitted_lines, total);
+    }
+
+    #[test]
+    fn cap_output_small_or_disabled_is_unchanged() {
+        assert_eq!(cap_output("short", 100), ("short".to_string(), None));
+        let big = "x".repeat(500);
+        assert_eq!(cap_output(&big, 0).1, None);
+    }
+
+    #[test]
+    fn cap_output_single_huge_line_is_cut_safely() {
+        let text = "é".repeat(5000); // 2-byte chars, no newlines
+        let (out, info) = cap_output(&text, 1000);
+        assert!(info.is_some());
+        assert!(out.len() <= 1000 + "{MARKER}".len());
     }
 
     #[test]

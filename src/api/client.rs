@@ -112,6 +112,11 @@ impl ApiClient {
                 if let Some(resp) = parse_sse_line(&line) {
                     for choice in &resp.choices {
                         if let Some(ref delta) = choice.delta {
+                            if let Some(ref r) = delta.reasoning_content
+                                && !r.is_empty()
+                            {
+                                let _ = tx.send(StreamEvent::Reasoning(r.clone()));
+                            }
                             if let Some(ref content) = delta.content {
                                 let _ = tx.send(StreamEvent::Token(content.clone()));
                             }
@@ -144,6 +149,8 @@ impl ApiClient {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Token(String),
+    /// Reasoning streamed in its own field (`reasoning_content`).
+    Reasoning(String),
     ToolCallDelta(DeltaToolCall),
     Usage(crate::api::types::Usage),
     Done,

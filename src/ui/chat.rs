@@ -300,8 +300,20 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     }
 
     // Streaming tool output (displayed before the command finishes)
+    // Only the tail is rendered: the buffer can hold a huge output.
     if !app.tool_output_buffer.is_empty() {
-        for line in app.tool_output_buffer.lines() {
+        const TAIL: usize = 30;
+        if app.tool_output_lines > TAIL {
+            lines.push(Line::from(Span::styled(
+                format!("  … {} lines so far", app.tool_output_lines),
+                Style::default()
+                    .fg(theme.muted)
+                    .add_modifier(Modifier::ITALIC),
+            )));
+        }
+        let mut tail: Vec<&str> = app.tool_output_buffer.lines().rev().take(TAIL).collect();
+        tail.reverse();
+        for line in tail {
             lines.push(Line::from(Span::styled(
                 line,
                 Style::default().fg(theme.muted),

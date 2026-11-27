@@ -6,3 +6,4 @@ pub mod config;
 pub mod history;
 pub mod line_edit;
 pub mod memory;
+pub mod thinking;

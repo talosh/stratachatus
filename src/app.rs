@@ -55,6 +55,8 @@ pub struct App {
     pub assembling_tool_calls: HashMap<u32, ToolCall>,
     pub session_allow: std::collections::HashSet<String>,
     pub tool_output_buffer: String,
+    /// Lines in `tool_output_buffer` (counted as chunks arrive).
+    pub tool_output_lines: usize,
     pub thinking_buffer: String,
     pub in_thinking: bool,
     pub waiting_for_response: bool,
@@ -79,6 +81,18 @@ pub struct App {
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
     pub last_summary: Option<String>,
+    /// Where full copies of truncated tool outputs are saved; main() sets it
+    /// (None in tests: nothing is written).
+    pub tool_output_dir: Option<std::path::PathBuf>,
+    /// Thinking level sent as reasoning_effort, and the optional budget.
+    pub thinking_level: crate::thinking::Level,
+    pub thinking_budget: Option<u32>,
+    /// `ultrathink` in the current user turn: max level until the next one.
+    pub turn_ultrathink: bool,
+    /// Streaming reasoning (from the reasoning field) is open in the buffer.
+    pub reasoning_open: bool,
+    /// Reasoning text of the reply being streamed.
+    pub reasoning_buffer: String,
     /// Last key press or model/tool activity, for idle compaction.
     pub last_activity: std::time::Instant,
     pub streaming_token_count: u32,
@@ -226,6 +240,7 @@ impl App {
             content: Some(system_prompt),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
 
         // Load repository rules from standard files, in priority order.
@@ -246,6 +261,7 @@ impl App {
                     content: Some(content),
                     tool_calls: None,
                     tool_call_id: None,
+                    reasoning_content: None,
                 });
             }
         }
@@ -259,9 +275,17 @@ impl App {
                 content: Some(combined),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             });
         }
 
+        let thinking_level = config
+            .defaults
+            .reasoning_effort
+            .as_deref()
+            .and_then(crate::thinking::Level::parse)
+            .unwrap_or(crate::thinking::Level::Default);
+        let thinking_budget = config.defaults.reasoning_budget_tokens;
         Ok(Self {
             messages: Vec::new(),
             conversation,
@@ -304,6 +328,7 @@ impl App {
             pending_tool_calls: Vec::new(),
             assembling_tool_calls: HashMap::new(),
             tool_output_buffer: String::new(),
+            tool_output_lines: 0,
             thinking_buffer: String::new(),
             in_thinking: false,
             waiting_for_response: false,
@@ -319,6 +344,12 @@ impl App {
             compacted_since_reply: false,
             last_compact_after: None,
             last_summary: None,
+            thinking_level,
+            thinking_budget,
+            turn_ultrathink: false,
+            tool_output_dir: None,
+            reasoning_open: false,
+            reasoning_buffer: String::new(),
             last_activity: std::time::Instant::now(),
             subagent_states: Vec::new(),
             subagents_pending: 0,
@@ -539,6 +570,14 @@ impl App {
             }
         }
 
+        self.turn_ultrathink = crate::thinking::wants_ultrathink(&input);
+        if self.turn_ultrathink && self.thinking_level != crate::thinking::Level::Max {
+            self.messages.push(ChatEntry::System(
+                "ultrathink: max thinking for this turn (a level change re-reads the context once)."
+                    .into(),
+            ));
+        }
+
         // Inject retrieved memories before the user turn
         if let Some(ref svc) = self.memory {
             let svc_cloned = svc.clone();
@@ -563,6 +602,7 @@ impl App {
                     content: Some(block),
                     tool_calls: None,
                     tool_call_id: None,
+                    reasoning_content: None,
                 });
             }
         }
@@ -573,6 +613,7 @@ impl App {
             content: Some(input.clone()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
 
         // Archive user turn immediately
@@ -692,6 +733,9 @@ impl App {
                     );
                 }
             }
+            "/think" | "/effort" => {
+                self.handle_think_command(arg);
+            }
             "/usage" => {
                 let text = self.usage_report();
                 self.messages.push(ChatEntry::System(text));
@@ -794,6 +838,7 @@ impl App {
                         content: Some("Examine this project's structure, languages, and conventions. Then create an AGENTS.md file in the project root that describes:\n\n1. What this project is and its purpose\n2. Key architecture decisions and patterns\n3. Coding conventions (naming, style, error handling)\n4. How to build, test, and run the project\n5. Important files and directories\n6. Any rules an AI agent should follow when working on this codebase\n\nUse the list_files and read_file tools to understand the project, then write_file to create AGENTS.md. Be specific to this project — no generic boilerplate.".into()),
                         tool_calls: None,
                         tool_call_id: None,
+                        reasoning_content: None,
                     });
                     self.request_next();
                 }
@@ -810,7 +855,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /usage         — token usage numbers\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
                 ));
             }
             other => {
@@ -821,6 +866,7 @@ impl App {
                         content: Some(skill.content.clone()),
                         tool_calls: None,
                         tool_call_id: None,
+                        reasoning_content: None,
                     });
                     self.messages.push(ChatEntry::System(format!(
                         "Skill '{}' activated.",
@@ -1083,6 +1129,8 @@ impl App {
             think: true,
             max_tokens: None,
             chat_template_kwargs: None,
+            reasoning_effort: self.effective_thinking().wire().map(str::to_string),
+            reasoning_budget_tokens: self.thinking_budget,
         };
 
         let tx = self.event_tx.clone();
@@ -1107,13 +1155,27 @@ impl App {
 
     pub fn handle_stream_event(&mut self, event: StreamEvent) {
         match event {
+            StreamEvent::Reasoning(text) => {
+                // Shown through the existing <think> handling; kept apart
+                // for the conversation (see finalize_response).
+                self.waiting_for_response = false;
+                self.streaming_token_count += 1;
+                if !self.reasoning_open {
+                    self.streaming_buffer.push_str("<think>");
+                    self.reasoning_open = true;
+                }
+                self.streaming_buffer.push_str(&text);
+                self.reasoning_buffer.push_str(&text);
+            }
             StreamEvent::Token(text) => {
                 self.waiting_for_response = false;
                 self.streaming_token_count += 1;
+                self.close_reasoning();
                 self.streaming_buffer.push_str(&text);
             }
             StreamEvent::ToolCallDelta(delta) => {
                 self.waiting_for_response = false;
+                self.close_reasoning();
                 let entry = self
                     .assembling_tool_calls
                     .entry(delta.index)
@@ -1180,6 +1242,12 @@ impl App {
             self.context_used = Some((u64::from(u.prompt_tokens + u.completion_tokens), false));
         }
 
+        if self.reasoning_open {
+            self.streaming_buffer.push_str("</think>");
+            self.reasoning_open = false;
+        }
+        let mut reply_content: Option<String> = None;
+        let mut reply_reasoning: Option<String> = None;
         if !self.streaming_buffer.is_empty() {
             let text = std::mem::take(&mut self.streaming_buffer);
 
@@ -1227,18 +1295,22 @@ impl App {
                     .push(ChatEntry::Assistant(assistant_content.trim().to_string()));
             }
 
-            // Preserve the full text including think tags in conversation history
-            // so the model retains its reasoning context
-            self.conversation.push(Message {
-                role: "assistant".into(),
-                content: Some(text.clone()),
-                tool_calls: None,
-                tool_call_id: None,
-            });
+            // Reasoning that arrived in its own field (strata, llama.cpp) goes
+            // back in `reasoning_content`; inline <think> text stays in the
+            // content as the server produced it.
+            let reasoning = std::mem::take(&mut self.reasoning_buffer);
+            let (content, archived) = if reasoning.is_empty() {
+                (text.clone(), text)
+            } else {
+                let visible = assistant_content.trim().to_string();
+                (visible.clone(), visible)
+            };
+            reply_content = Some(content);
+            reply_reasoning = (!reasoning.is_empty()).then_some(reasoning);
 
             // Archive assistant turn
             if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
-                let final_text = text;
+                let final_text = archived;
                 if !final_text.trim().is_empty() {
                     let svc = svc.clone();
                     tokio::spawn(async move {
@@ -1250,22 +1322,37 @@ impl App {
             }
         }
 
+        // One assistant message per reply: text, reasoning and tool calls.
+        let tool_calls: Vec<ToolCall> = if self.assembling_tool_calls.is_empty() {
+            Vec::new()
+        } else {
+            let mut calls: Vec<(u32, ToolCall)> = self.assembling_tool_calls.drain().collect();
+            calls.sort_by_key(|(idx, _)| *idx);
+            calls.into_iter().map(|(_, tc)| tc).collect()
+        };
+        if !tool_calls.is_empty() {
+            self.conversation.push(Message {
+                role: "assistant".into(),
+                content: reply_content.filter(|c| !c.trim().is_empty()),
+                tool_calls: Some(tool_calls.clone()),
+                tool_call_id: None,
+                reasoning_content: reply_reasoning,
+            });
+        } else if reply_content.is_some() || reply_reasoning.is_some() {
+            self.conversation.push(Message {
+                role: "assistant".into(),
+                content: reply_content,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: reply_reasoning,
+            });
+        }
+
         // The usage of this reply covers the conversation up to here.
         self.usage_conv_len = self.conversation.len();
         self.compacted_since_reply = false;
 
-        if !self.assembling_tool_calls.is_empty() {
-            let mut calls: Vec<(u32, ToolCall)> = self.assembling_tool_calls.drain().collect();
-            calls.sort_by_key(|(idx, _)| *idx);
-            let tool_calls: Vec<ToolCall> = calls.into_iter().map(|(_, tc)| tc).collect();
-
-            self.conversation.push(Message {
-                role: "assistant".into(),
-                content: None,
-                tool_calls: Some(tool_calls.clone()),
-                tool_call_id: None,
-            });
-
+        if !tool_calls.is_empty() {
             self.pending_tool_calls = tool_calls;
             self.process_next_tool_call();
         }
@@ -1530,6 +1617,8 @@ impl App {
                                 think: true,
                                 max_tokens: None,
                                 chat_template_kwargs: None,
+                                reasoning_effort: None,
+                                reasoning_budget_tokens: None,
                             };
                             let tx = self.event_tx.clone();
                             let server = self.api_client.server().clone();
@@ -2003,6 +2092,7 @@ impl App {
     pub fn handle_tool_result(&mut self, tool_call_id: String, result: String, success: bool) {
         // Flush any streaming output
         let mut full_output = std::mem::take(&mut self.tool_output_buffer);
+        self.tool_output_lines = 0;
         if !full_output.is_empty() && result != "(command completed)" {
             full_output.push('\n');
             full_output.push_str(&result);
@@ -2015,7 +2105,9 @@ impl App {
         } else {
             format!("Error: {}", full_output)
         };
-        self.messages.push(ChatEntry::ToolOutput(display));
+        // The chat shows 30 lines of it; keep only those so redraws stay cheap.
+        self.messages
+            .push(ChatEntry::ToolOutput(display_head(&display, 30)));
 
         // Track consecutive errors to break infinite retry loops
         if success {
@@ -2024,12 +2116,14 @@ impl App {
             self.consecutive_errors += 1;
         }
 
-        // Send the full output to the model
-        let mut content = if success {
+        // Send the output to the model (capped: see fit_tool_output)
+        let content = if success {
             full_output
         } else {
             format!("Error: {}", result)
         };
+
+        let mut content = self.fit_tool_output(content, &tool_call_id);
 
         // After repeated failures, nudge the model to change strategy
         if self.consecutive_errors >= 3 {
@@ -2046,6 +2140,7 @@ impl App {
             content: Some(content),
             tool_calls: None,
             tool_call_id: Some(tool_call_id),
+            reasoning_content: None,
         });
         // If no more pending foreground tools, drain completed background results
         if self.pending_tool_calls.is_empty() {
@@ -2062,13 +2157,14 @@ impl App {
                     result.tool_name,
                     status,
                     result.elapsed.as_secs_f64(),
-                    result.result
+                    self.fit_tool_output(result.result, &result.label)
                 );
                 self.conversation.push(Message {
                     role: "system".into(),
                     content: Some(content.clone()),
                     tool_calls: None,
                     tool_call_id: None,
+                    reasoning_content: None,
                 });
                 self.messages.push(ChatEntry::System(content));
             }
@@ -2081,6 +2177,7 @@ impl App {
             return;
         }
         match event {
+            StreamEvent::Reasoning(_) => {}
             StreamEvent::Token(text) => {
                 self.subagent_states[index].streaming_buffer.push_str(&text);
                 self.messages
@@ -2128,6 +2225,7 @@ impl App {
                 content: Some(text),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             });
         }
 
@@ -2140,6 +2238,7 @@ impl App {
                 content: None,
                 tool_calls: Some(tool_calls.clone()),
                 tool_call_id: None,
+                reasoning_content: None,
             });
             state.pending_tool_calls = tool_calls;
             self.process_subagent_tool_call(index);
@@ -2375,12 +2474,14 @@ impl App {
         } else {
             format!("Error: {result}")
         };
+        let content = self.fit_tool_output(content, &tool_call_id);
         let state = &mut self.subagent_states[index];
         state.conversation.push(Message {
             role: "tool".into(),
             content: Some(content),
             tool_calls: None,
             tool_call_id: Some(tool_call_id),
+            reasoning_content: None,
         });
 
         self.process_subagent_tool_call(index);
@@ -2406,6 +2507,8 @@ impl App {
             think: true,
             max_tokens: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
         };
 
         let tx = self.event_tx.clone();
@@ -2468,6 +2571,7 @@ impl App {
                 content: Some("Permission denied by user.".into()),
                 tool_calls: None,
                 tool_call_id: Some(perm.tool_call_id),
+                reasoning_content: None,
             });
             self.process_next_tool_call();
         }
@@ -2480,6 +2584,18 @@ impl App {
 /// are included only if the project contains files matching those globs.
 /// Rules with `alwaysApply: false` and no globs are skipped (they're
 /// manual-trigger only in Cursor).
+/// First `max` lines of `text`, plus a "... (N more lines)" line.
+fn display_head(text: &str, max: usize) -> String {
+    let mut it = text.lines();
+    let head: Vec<&str> = it.by_ref().take(max).collect();
+    let rest = it.count();
+    let mut out = head.join("\n");
+    if rest > 0 {
+        out.push_str(&format!("\n... ({rest} more lines)"));
+    }
+    out
+}
+
 fn load_mdc_rules(project_dir: &std::path::Path) -> Vec<String> {
     let rules_dir = project_dir.join(".cursor/rules");
     if !rules_dir.exists() {
@@ -2716,12 +2832,14 @@ mod app_tests {
             content: Some("system prompt".into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
         app.conversation.push(Message {
             role: "user".into(),
             content: Some("hello".into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
 
         app.handle_slash_command("/clear");
@@ -2998,6 +3116,115 @@ mod app_tests {
         assert_eq!(assembled.id, "call_123");
         assert_eq!(assembled.function.name, "shell");
         assert_eq!(assembled.function.arguments, r#"{"command":"ls"}"#);
+    }
+
+    // --- reasoning_content streams and thinking levels ---
+
+    #[test]
+    fn reasoning_field_is_shown_and_sent_back_separately() {
+        let mut app = test_app();
+        app.handle_stream_event(StreamEvent::Reasoning("Let me ".into()));
+        app.handle_stream_event(StreamEvent::Reasoning("check.".into()));
+        app.handle_stream_event(StreamEvent::Token("The answer is 4.".into()));
+        app.handle_stream_event(StreamEvent::Done);
+        assert!(app.messages.iter().any(
+            |m| matches!(m, ChatEntry::Thinking { content, .. } if content == "Let me check.")
+        ));
+        assert!(
+            app.messages
+                .iter()
+                .any(|m| matches!(m, ChatEntry::Assistant(t) if t == "The answer is 4."))
+        );
+        let last = app.conversation.last().unwrap();
+        assert_eq!(last.content.as_deref(), Some("The answer is 4."));
+        assert_eq!(last.reasoning_content.as_deref(), Some("Let me check."));
+        assert!(app.reasoning_buffer.is_empty() && !app.reasoning_open);
+    }
+
+    #[tokio::test]
+    async fn reasoning_then_tool_call_is_one_message() {
+        let mut app = test_app();
+        app.handle_stream_event(StreamEvent::Reasoning("need ls".into()));
+        app.handle_stream_event(StreamEvent::ToolCallDelta(DeltaToolCall {
+            index: 0,
+            id: Some("c1".into()),
+            call_type: Some("function".into()),
+            function: Some(DeltaFunctionCall {
+                name: Some("shell".into()),
+                arguments: Some(r#"{"command":"ls"}"#.into()),
+            }),
+        }));
+        let before = app.conversation.len();
+        app.handle_stream_event(StreamEvent::Done);
+        assert_eq!(
+            app.conversation.len(),
+            before + 1,
+            "single assistant message"
+        );
+        let m = app.conversation.last().unwrap();
+        assert_eq!(m.content, None);
+        assert_eq!(m.reasoning_content.as_deref(), Some("need ls"));
+        assert_eq!(m.tool_calls.as_ref().unwrap()[0].function.name, "shell");
+        assert_eq!(app.usage_conv_len, app.conversation.len());
+    }
+
+    #[test]
+    fn inline_think_tags_unchanged() {
+        let mut app = test_app();
+        app.handle_stream_event(StreamEvent::Token("<think>hm</think>Hi".into()));
+        app.handle_stream_event(StreamEvent::Done);
+        let m = app.conversation.last().unwrap();
+        assert_eq!(m.content.as_deref(), Some("<think>hm</think>Hi"));
+        assert_eq!(m.reasoning_content, None);
+    }
+
+    #[test]
+    fn think_command_sets_level_and_budget() {
+        use crate::thinking::Level;
+        let mut app = test_app();
+        assert_eq!(app.thinking_level, Level::Default);
+        app.handle_slash_command("/think high");
+        assert_eq!(app.thinking_level, Level::High);
+        app.handle_slash_command("/think budget 2048");
+        assert_eq!(app.thinking_budget, Some(2048));
+        app.handle_slash_command("/think");
+        assert!(
+            matches!(app.messages.last(), Some(ChatEntry::System(s)) if s.starts_with("Thinking: high") && s.contains("2,048"))
+        );
+        app.handle_slash_command("/think budget off");
+        assert_eq!(app.thinking_budget, None);
+        app.cycle_thinking_level();
+        assert_eq!(app.thinking_level, Level::Max);
+        app.handle_slash_command("/think nonsense");
+        assert_eq!(app.thinking_level, Level::Max);
+        assert!(
+            matches!(app.messages.last(), Some(ChatEntry::System(s)) if s.contains("unknown level"))
+        );
+    }
+
+    #[test]
+    fn thinking_default_from_config() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut config = AppConfig::default();
+        config.defaults.reasoning_effort = Some("low".into());
+        config.defaults.reasoning_budget_tokens = Some(1024);
+        let app = App::new(config, McpConfig::default(), tx, None).unwrap();
+        assert_eq!(app.thinking_level, crate::thinking::Level::Low);
+        assert_eq!(app.thinking_budget, Some(1024));
+    }
+
+    #[tokio::test]
+    async fn ultrathink_applies_to_one_turn() {
+        use crate::thinking::Level;
+        let mut app = test_app();
+        app.thinking_level = Level::Low;
+        app.input_buffer = "ultrathink: why is this slow?".into();
+        app.submit_message();
+        assert_eq!(app.effective_thinking(), Level::Max);
+        app.waiting_for_response = false;
+        app.input_buffer = "thanks".into();
+        app.submit_message();
+        assert_eq!(app.effective_thinking(), Level::Low);
     }
 
     // --- finalize_response ---

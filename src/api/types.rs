@@ -15,6 +15,12 @@ pub struct ChatRequest {
     /// llama.cpp/strata: extra chat-template variables, e.g. enable_thinking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<serde_json::Value>,
+    /// OpenAI-style thinking level: none, low, medium, high, xhigh/max.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Hard cap on thinking tokens (strata/llama.cpp).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget_tokens: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -26,6 +32,11 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Assistant reasoning returned in its own field (strata, llama.cpp,
+    /// vLLM). Sent back so templates that keep reasoning across tool-loop
+    /// steps see what the model actually produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -104,6 +115,9 @@ pub struct Choice {
 pub struct DeltaMessage {
     pub role: Option<String>,
     pub content: Option<String>,
+    /// Streamed reasoning (`reasoning` on Ollama/OpenRouter).
+    #[serde(default, alias = "reasoning")]
+    pub reasoning_content: Option<String>,
     pub tool_calls: Option<Vec<DeltaToolCall>>,
 }
 
@@ -146,12 +160,15 @@ mod tests {
                 content: Some("hello".into()),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             }],
             stream: true,
             tools: None,
             think: false,
             max_tokens: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("tools").is_none());
@@ -199,6 +216,8 @@ mod tests {
             think: true,
             max_tokens: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["think"], true);
@@ -214,6 +233,8 @@ mod tests {
             think: false,
             max_tokens: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("think").is_none());
@@ -226,6 +247,7 @@ mod tests {
             content: Some("hello".into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert!(json.get("tool_calls").is_none());
@@ -241,6 +263,7 @@ mod tests {
             content: Some("result".into()),
             tool_calls: None,
             tool_call_id: Some("call_123".into()),
+            reasoning_content: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["tool_call_id"], "call_123");

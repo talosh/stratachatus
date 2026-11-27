@@ -205,12 +205,14 @@ pub async fn run(
                 content: Some(EXTRACTION_PROMPT.into()),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "user".into(),
                 content: Some(transcript),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ],
         stream: true, // we buffer tokens below
@@ -218,6 +220,8 @@ pub async fn run(
         think: false,
         max_tokens: None,
         chat_template_kwargs: None,
+        reasoning_effort: None,
+        reasoning_budget_tokens: None,
     };
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

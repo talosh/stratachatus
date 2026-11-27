@@ -22,6 +22,7 @@ impl SubagentState {
                 content: Some(sys.to_string()),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             });
         }
         conversation.push(Message {
@@ -29,6 +30,7 @@ impl SubagentState {
             content: Some(prompt.to_string()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
         Self {
             index,

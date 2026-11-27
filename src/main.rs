@@ -10,6 +10,7 @@ mod mcp;
 mod memory;
 mod skills;
 mod subagent;
+mod thinking;
 mod tools;
 mod ui;
 
@@ -62,6 +63,7 @@ async fn main() -> Result<()> {
 
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
     app.refresh_context_limit();
+    app.tool_output_dir = dirs::cache_dir().map(|d| d.join("llama-chat/tool-output"));
     app.history = history::InputHistory::with_file(
         config_dir.join("history.jsonl"),
         history::DEFAULT_MAX_ENTRIES,
@@ -201,7 +203,13 @@ async fn main() -> Result<()> {
 
         app.anim_frame = app.anim_frame.wrapping_add(1);
 
-        if let Some(event) = event_rx.recv().await {
+        // Handle the event that woke us plus whatever else is already queued
+        // (up to a batch) before redrawing: a command printing 200k lines
+        // sends one event per line, and one full redraw per line made
+        // the UI fall minutes behind.
+        let mut pending = event_rx.recv().await;
+        let mut batch = 0;
+        while let Some(event) = pending.take() {
             match event {
                 AppEvent::Key(key) => {
                     app.last_activity = std::time::Instant::now();
@@ -252,6 +260,11 @@ async fn main() -> Result<()> {
                                     app.should_quit = true;
                                 }
                             }
+                            KeyCode::Char('t' | 'T')
+                                if key.modifiers.contains(KeyModifiers::ALT) =>
+                            {
+                                app.cycle_thinking_level();
+                            }
                             KeyCode::Char('t' | 'T') if app.waiting_for_response => {
                                 app.toggle_thinking();
                             }
@@ -300,6 +313,7 @@ async fn main() -> Result<()> {
                     tool_call_id: _,
                     chunk,
                 } => {
+                    app.tool_output_lines += chunk.matches('\n').count().max(1);
                     app.tool_output_buffer.push_str(&chunk);
                 }
                 AppEvent::McpConnected {
@@ -436,13 +450,14 @@ async fn main() -> Result<()> {
                                 r.tool_name,
                                 status,
                                 r.elapsed.as_secs_f64(),
-                                r.result
+                                app.fit_tool_output(r.result.clone(), &r.label)
                             );
                             app.conversation.push(crate::api::types::Message {
                                 role: "system".into(),
                                 content: Some(content.clone()),
                                 tool_calls: None,
                                 tool_call_id: None,
+                                reasoning_content: None,
                             });
                             app.messages.push(app::ChatEntry::System(content));
                         }
@@ -466,11 +481,16 @@ async fn main() -> Result<()> {
                             content: Some(content.clone()),
                             tool_calls: None,
                             tool_call_id: None,
+                            reasoning_content: None,
                         });
                         app.messages.push(app::ChatEntry::System(content));
                         app.request_next();
                     }
                 }
+            }
+            batch += 1;
+            if batch < 512 && !app.should_quit {
+                pending = event_rx.try_recv().ok();
             }
         }
 
