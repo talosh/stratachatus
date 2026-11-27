@@ -68,7 +68,10 @@ impl MemoryService {
             _ => return Err(MemoryError::Disabled("embedding probe failed".into())),
         };
 
-        let paths: Paths = default_paths(project_dir);
+        let mut paths: Paths = default_paths(project_dir);
+        if let Some(ref g) = config.memory.global_db {
+            paths.global_db = g.clone();
+        }
         let global = Arc::new(Store::open(
             Scope::Global,
             paths.global_db,

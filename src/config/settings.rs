@@ -100,6 +100,9 @@ pub struct MemoryConfig {
     /// (query, saved memory) is truncated for its vector only.
     #[serde(default)]
     pub embed_max_chars: usize,
+    /// Global (cross-project) memory DB. Default: <config dir>/llama-chat/memory.db.
+    #[serde(default)]
+    pub global_db: Option<std::path::PathBuf>,
     /// Seconds /exit and /quit wait for end-of-session extraction to finish.
     #[serde(default = "default_extraction_timeout")]
     pub extraction_timeout_secs: u64,
@@ -139,6 +142,7 @@ impl Default for MemoryConfig {
             chunk_words: default_chunk_words(),
             chunk_overlap: default_chunk_overlap(),
             embed_max_chars: 0,
+            global_db: None,
             extraction_timeout_secs: default_extraction_timeout(),
         }
     }

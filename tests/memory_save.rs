@@ -37,6 +37,8 @@ async fn save_and_read_back() {
         top_n: 8,
         decay_half_life_days: 90,
         extraction_on_clear: true,
+        // never touch the real ~/.config/llama-chat/memory.db
+        global_db: Some(tmp.path().join("global.db")),
         ..MemoryConfig::default()
     };
 
