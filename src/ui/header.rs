@@ -56,33 +56,8 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
     let line1 = Line::from(line1_spans);
 
-    // Line 2: token usage
-    let line2 = if let Some(ref usage) = app.last_token_usage {
-        Line::from(vec![
-            Span::styled("Tokens: ", Style::default().fg(theme.muted)),
-            Span::styled(
-                format!("{} prompt", usage.prompt_tokens),
-                Style::default().fg(theme.fg),
-            ),
-            Span::styled(" / ", Style::default().fg(theme.muted)),
-            Span::styled(
-                format!("{} completion", usage.completion_tokens),
-                Style::default().fg(theme.fg),
-            ),
-            Span::styled(" / ", Style::default().fg(theme.muted)),
-            Span::styled(
-                format!("{} total", usage.total_tokens),
-                Style::default().fg(theme.fg),
-            ),
-        ])
-    } else {
-        Line::from(Span::styled(
-            "Tokens: \u{2014}",
-            Style::default()
-                .fg(theme.muted)
-                .add_modifier(Modifier::ITALIC),
-        ))
-    };
+    // Line 2: context window usage + last turn
+    let line2 = context_line(app, theme);
 
     let block = Block::default()
         .title(format!("llama-chat v{version}"))
@@ -99,4 +74,58 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .style(Style::default().bg(theme.bg));
 
     f.render_widget(header, area);
+}
+
+/// "Context: 12.3k / 262k (4.7%) · last 11.9k in (11.2k cached) / 412 out".
+/// The percentage turns accent at 70% and red at 90%.
+fn context_line<'a>(app: &App, theme: &Theme) -> Line<'a> {
+    use crate::api::context::short;
+    let muted = Style::default().fg(theme.muted);
+    let Some((used, est)) = app.context_used else {
+        let label = match app.context_limit {
+            Some((n, _)) => format!("Context: — / {}", short(n)),
+            None => "Context: \u{2014}".to_string(),
+        };
+        return Line::from(Span::styled(label, muted.add_modifier(Modifier::ITALIC)));
+    };
+    let approx = if est { "≈" } else { "" };
+    let mut spans = vec![
+        Span::styled("Context: ", muted),
+        Span::styled(
+            format!("{approx}{}", short(used)),
+            Style::default().fg(theme.fg),
+        ),
+    ];
+    if let Some((limit, _)) = app.context_limit {
+        let pct = used as f64 * 100.0 / limit as f64;
+        let color = if pct >= 90.0 {
+            theme.tool_denied
+        } else if pct >= 70.0 {
+            theme.accent
+        } else {
+            theme.fg
+        };
+        spans.push(Span::styled(format!(" / {} ", short(limit)), muted));
+        spans.push(Span::styled(
+            format!("({pct:.1}%)"),
+            Style::default().fg(color),
+        ));
+    }
+    if let Some(ref u) = app.last_token_usage {
+        let cached = u
+            .cached_tokens()
+            .filter(|&c| c > 0)
+            .map(|c| format!(" ({} cached)", short(c.into())))
+            .unwrap_or_default();
+        spans.push(Span::styled(
+            format!(
+                " · last {}{} in{cached} / {} out",
+                approx,
+                short(u.prompt_tokens.into()),
+                short(u.completion_tokens.into())
+            ),
+            muted,
+        ));
+    }
+    Line::from(spans)
 }

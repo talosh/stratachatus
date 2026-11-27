@@ -39,6 +39,12 @@ pub enum AppEvent {
         success: bool,
     },
     ModelsLoaded(Vec<String>),
+    /// Context window lookup finished for (server, model).
+    ContextLimit {
+        server: String,
+        model: String,
+        limit: Option<(u64, &'static str)>,
+    },
     HealthCheck(bool),
     /// Bracketed paste from the terminal.
     Paste(String),

@@ -63,6 +63,11 @@ pub struct App {
     pub todo_items: Vec<TodoItem>,
     pub server_healthy: Option<bool>,
     pub last_token_usage: Option<Usage>,
+    /// Context window of the active model and the endpoint that reported it.
+    pub context_limit: Option<(u64, &'static str)>,
+    /// Tokens the conversation occupies after the last reply (its prompt +
+    /// completion), and whether that is a chars/4 estimate.
+    pub context_used: Option<(u64, bool)>,
     pub streaming_token_count: u32,
     pub subagent_states: Vec<crate::subagent::SubagentState>,
     pub subagents_pending: usize,
@@ -278,6 +283,8 @@ impl App {
             todo_items: Vec::new(),
             server_healthy: None,
             last_token_usage: None,
+            context_limit: None,
+            context_used: None,
             subagent_states: Vec::new(),
             subagents_pending: 0,
             streaming_token_count: 0,
@@ -352,6 +359,78 @@ impl App {
         } else if self.pending_permission.is_none() {
             crate::line_edit::insert_str(&mut self.input_buffer, &mut self.input_cursor, &text);
         }
+    }
+
+    /// Look up the active model's context window in the background; the
+    /// answer arrives as AppEvent::ContextLimit.
+    pub fn refresh_context_limit(&mut self) {
+        self.context_limit = None;
+        let client = ApiClient::new(self.api_client.server().clone());
+        let tx = self.event_tx.clone();
+        let server = self.active_server_name.clone();
+        let model = self.active_model.clone();
+        // Unit tests drive App without a runtime; there is nothing to ask then.
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            let limit = client.context_limit(&model).await;
+            let _ = tx.send(AppEvent::ContextLimit {
+                server,
+                model,
+                limit,
+            });
+        });
+    }
+
+    /// Text for /usage.
+    pub fn usage_report(&self) -> String {
+        use crate::api::context::grouped;
+        let mut out = format!(
+            "Context usage — server {}, model {}\n",
+            self.active_server_name, self.active_model
+        );
+        match self.context_limit {
+            Some((n, src)) => out.push_str(&format!(
+                "  Context window: {} tokens (from {src})\n",
+                grouped(n)
+            )),
+            None => out.push_str("  Context window: unknown (not reported by /models or /props)\n"),
+        }
+        let Some((used, est)) = self.context_used else {
+            out.push_str("  In use:         nothing yet — no reply in this conversation");
+            return out;
+        };
+        let approx = if est { "≈" } else { "" };
+        out.push_str(&format!(
+            "  In use:         {approx}{} tokens",
+            grouped(used)
+        ));
+        if let Some((limit, _)) = self.context_limit {
+            out.push_str(&format!(
+                " ({:.1}%)\n  Free:           {approx}{} tokens\n",
+                used as f64 * 100.0 / limit as f64,
+                grouped(limit.saturating_sub(used))
+            ));
+        } else {
+            out.push('\n');
+        }
+        if let Some(ref u) = self.last_token_usage {
+            out.push_str(&format!(
+                "  Last turn:      {approx}{} prompt + {} reply",
+                grouped(u.prompt_tokens.into()),
+                grouped(u.completion_tokens.into())
+            ));
+            if let Some(c) = u.cached_tokens() {
+                out.push_str(&format!(" ({} prompt tokens cached)", grouped(c.into())));
+            }
+            out.push('\n');
+        }
+        if est {
+            out.push_str("  (server sent no usage stats; estimated at 4 chars per token)\n");
+        }
+        out.push_str(&format!("  Messages:       {}", self.conversation.len()));
+        out
     }
 
     /// Replace the input line, cursor at the end.
@@ -534,12 +613,19 @@ impl App {
                 self.bg_tasks.clear_all();
                 self.messages.clear();
                 self.conversation.retain(|m| m.role == "system");
+                self.context_used = None;
+                self.last_token_usage = None;
                 self.messages
                     .push(ChatEntry::System("Conversation cleared.".into()));
+            }
+            "/usage" | "/context" => {
+                let text = self.usage_report();
+                self.messages.push(ChatEntry::System(text));
             }
             "/model" => {
                 if let Some(model) = arg {
                     self.active_model = model.to_string();
+                    self.refresh_context_limit();
                     self.messages
                         .push(ChatEntry::System(format!("Switched to model: {model}")));
                 } else {
@@ -565,10 +651,11 @@ impl App {
             }
             "/server" => {
                 if let Some(name) = arg {
-                    if let Some(server) = self.config.servers.get(name) {
+                    if let Some(server) = self.config.servers.get(name).cloned() {
                         self.api_client.set_server(server.clone());
                         self.active_server_name = server.name.clone();
                         self.server_healthy = None;
+                        self.refresh_context_limit();
                         self.messages.push(ChatEntry::System(format!(
                             "Switched to server: {}",
                             server.name
@@ -649,7 +736,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /usage         — context window usage\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking".into()
                 ));
             }
             other => {
@@ -978,6 +1065,12 @@ impl App {
                 }
             }
             StreamEvent::Usage(usage) => {
+                // Real numbers win over the chars/4 estimate, whichever order
+                // Usage and Done arrive in (strata sends usage after Done).
+                self.context_used = Some((
+                    u64::from(usage.prompt_tokens + usage.completion_tokens),
+                    false,
+                ));
                 self.last_token_usage = Some(usage);
             }
             StreamEvent::Done => {
@@ -1007,7 +1100,11 @@ impl App {
                 prompt_tokens: prompt_estimate,
                 completion_tokens: completion,
                 total_tokens: prompt_estimate + completion,
+                prompt_tokens_details: None,
             });
+            self.context_used = Some(((prompt_estimate + completion) as u64, true));
+        } else if let Some(ref u) = self.last_token_usage {
+            self.context_used = Some((u64::from(u.prompt_tokens + u.completion_tokens), false));
         }
 
         if !self.streaming_buffer.is_empty() {
@@ -2706,14 +2803,40 @@ mod app_tests {
     }
 
     #[test]
+    fn usage_report_shows_window_and_percentage() {
+        let mut app = test_app();
+        assert!(app.usage_report().contains("nothing yet"));
+        app.context_limit = Some((262_144, "/models"));
+        app.last_token_usage = Some(crate::api::types::Usage {
+            prompt_tokens: 12_000,
+            completion_tokens: 500,
+            total_tokens: 12_500,
+            prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
+                cached_tokens: Some(11_000),
+            }),
+        });
+        app.context_used = Some((12_500, false));
+        let r = app.usage_report();
+        assert!(r.contains("262,144 tokens (from /models)"), "{r}");
+        assert!(r.contains("12,500 tokens (4.8%)"), "{r}");
+        assert!(r.contains("Free:           249,644"), "{r}");
+        assert!(r.contains("11,000 prompt tokens cached"), "{r}");
+        app.handle_slash_command("/clear");
+        assert!(app.usage_report().contains("nothing yet"));
+    }
+
+    #[test]
     fn handle_stream_usage_sets_last_token_usage() {
         let mut app = test_app();
         let usage = crate::api::types::Usage {
             prompt_tokens: 100,
             completion_tokens: 50,
             total_tokens: 150,
+            ..Default::default()
         };
+        app.context_used = Some((7, true)); // estimate from an earlier Done
         app.handle_stream_event(StreamEvent::Usage(usage));
+        assert_eq!(app.context_used, Some((150, false)));
         let u = app.last_token_usage.as_ref().unwrap();
         assert_eq!(u.prompt_tokens, 100);
         assert_eq!(u.completion_tokens, 50);

@@ -47,6 +47,38 @@ impl ApiClient {
     }
 
     #[cfg(not(tarpaulin_include))]
+    async fn get_json(&self, url: &str) -> Result<serde_json::Value> {
+        let mut req = self
+            .http
+            .get(url)
+            .timeout(std::time::Duration::from_secs(10));
+        if let Some(ref key) = self.server.api_key {
+            req = req.bearer_auth(key);
+        }
+        Ok(req.send().await?.error_for_status()?.json().await?)
+    }
+
+    /// Context window for `model`, with the endpoint it came from:
+    /// `/models` first, then llama.cpp's `/props`. None if neither says.
+    #[cfg(not(tarpaulin_include))]
+    pub async fn context_limit(&self, model: &str) -> Option<(u64, &'static str)> {
+        use crate::api::context;
+        let url = self.server.url.trim_end_matches('/');
+        if let Ok(v) = self.get_json(&format!("{url}/models")).await
+            && let Some(n) = context::limit_from_models(&v, model)
+        {
+            return Some((n, "/models"));
+        }
+        let root = context::server_root(url);
+        if let Ok(v) = self.get_json(&format!("{root}/props")).await
+            && let Some(n) = context::limit_from_props(&v)
+        {
+            return Some((n, "/props"));
+        }
+        None
+    }
+
+    #[cfg(not(tarpaulin_include))]
     pub async fn chat_stream(
         &self,
         request: ChatRequest,

@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
 
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
+    app.refresh_context_limit();
     app.history = history::InputHistory::with_file(
         config_dir.join("history.jsonl"),
         history::DEFAULT_MAX_ENTRIES,
@@ -323,6 +324,16 @@ async fn main() -> Result<()> {
                 }
                 AppEvent::Resize => {
                     // Redraw with new dimensions happens at top of loop
+                }
+                AppEvent::ContextLimit {
+                    server,
+                    model,
+                    limit,
+                } => {
+                    // Ignore a lookup that finished after a /model or /server switch.
+                    if server == app.active_server_name && model == app.active_model {
+                        app.context_limit = limit;
+                    }
                 }
                 AppEvent::ModelsLoaded(models) => {
                     if models.is_empty() {
