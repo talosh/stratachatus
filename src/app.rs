@@ -56,6 +56,12 @@ pub struct App {
     pub mcp_tool_map: HashMap<String, (String, String)>,
     /// MCP servers with `trust: true` (their tools run without asking).
     pub mcp_trusted: std::collections::HashSet<String>,
+    /// SCHEDULE.md entries and timing (None in tests / when not set up).
+    pub scheduler: Option<crate::schedule::Scheduler>,
+    /// Due `queue` messages waiting for an idle moment.
+    pub schedule_queue: Vec<crate::schedule::Entry>,
+    /// Due `interrupt` messages for the next request.
+    pub schedule_inject: Vec<crate::schedule::Entry>,
     /// MCP tools from servers with `alwaysLoadTools: true` (never deferred).
     pub mcp_always_loaded: std::collections::HashSet<String>,
     pub event_tx: mpsc::UnboundedSender<AppEvent>,
@@ -300,6 +306,9 @@ impl App {
             mcp_tool_defs: Vec::new(),
             mcp_tool_map: HashMap::new(),
             mcp_trusted: Default::default(),
+            scheduler: None,
+            schedule_queue: Vec::new(),
+            schedule_inject: Vec::new(),
             mcp_always_loaded: Default::default(),
             event_tx,
             pending_tool_calls: Vec::new(),
@@ -514,7 +523,14 @@ impl App {
             ));
             return;
         }
+        self.send_user_text(input.clone(), ChatEntry::User(input));
+    }
 
+    /// Send `input` as a user turn (typed or scheduled): memory session and
+    /// recall, ultrathink, archiving, then the request. `shown` is what the
+    /// chat displays.
+    pub fn send_user_text(&mut self, input: String, shown: ChatEntry) {
+        self.last_activity = std::time::Instant::now();
         if self.memory_session_id.is_none()
             && let Some(ref svc) = self.memory
         {
@@ -585,7 +601,7 @@ impl App {
             }
         }
 
-        self.messages.push(ChatEntry::User(input.clone()));
+        self.messages.push(shown);
         self.conversation.push(Message {
             role: "user".into(),
             content: Some(input.clone()),
@@ -685,6 +701,10 @@ impl App {
                 }
                 self.messages
                     .push(ChatEntry::System("Conversation cleared.".into()));
+            }
+            "/schedule" => {
+                let text = self.handle_schedule_command(arg);
+                self.messages.push(ChatEntry::System(text));
             }
             "/system" => {
                 let text = self.handle_system_command(arg);
@@ -874,7 +894,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /schedule [run NAME|pause|resume|reload] — scheduled messages (SCHEDULE.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
                 ));
             }
             other => {

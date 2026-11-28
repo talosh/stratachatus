@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod app_context;
+mod app_schedule;
 mod app_tools;
 mod compact;
 mod config;
@@ -9,6 +10,7 @@ mod history;
 mod line_edit;
 mod mcp;
 mod memory;
+mod schedule;
 mod skills;
 mod subagent;
 mod system_prompt;
@@ -150,6 +152,38 @@ async fn main() -> Result<()> {
                 let _ = tx.send(ev);
             }
         });
+    }
+    {
+        // Scheduled messages: global then project SCHEDULE.md.
+        let files = vec![
+            config_dir.join(crate::schedule::FILE_NAME),
+            project_dir.join(crate::schedule::FILE_NAME),
+        ];
+        let state = dirs::state_dir()
+            .or_else(dirs::cache_dir)
+            .map(|d| d.join("llama-chat/schedule-state.json"));
+        let sched = crate::schedule::Scheduler::load(files, state, chrono::Local::now());
+        if !sched.entries.is_empty() || !sched.errors.is_empty() {
+            let next = sched
+                .entries
+                .iter()
+                .filter_map(|e| sched.next_run(e).map(|t| (t, e.name.clone())))
+                .min();
+            let mut note = format!(
+                "Schedule: {} entr{}",
+                sched.entries.len(),
+                if sched.entries.len() == 1 { "y" } else { "ies" }
+            );
+            if let Some((t, name)) = next {
+                note.push_str(&format!(", next '{name}' at {}", t.format("%a %H:%M")));
+            }
+            note.push_str(" (/schedule)");
+            for e in &sched.errors {
+                note.push_str(&format!("\n! {e}"));
+            }
+            app.messages.push(app::ChatEntry::System(note));
+        }
+        app.scheduler = Some(sched);
     }
     if let Some(note) = crate::app_tools::project_mcp_notice(&project_dir, &mcp_config) {
         app.messages.push(app::ChatEntry::System(note));
@@ -339,7 +373,11 @@ async fn main() -> Result<()> {
                 }
                 AppEvent::Stream(stream_event) => {
                     app.last_activity = std::time::Instant::now();
+                    let done = matches!(stream_event, crate::api::client::StreamEvent::Done);
                     app.handle_stream_event(stream_event);
+                    if done {
+                        app.schedule_tick();
+                    }
                 }
                 AppEvent::ToolResult {
                     tool_call_id,
@@ -378,6 +416,7 @@ async fn main() -> Result<()> {
                 }
                 AppEvent::IdleTick => {
                     app.maybe_idle_compact();
+                    app.schedule_tick();
                 }
                 AppEvent::Paste(text) => {
                     app.last_activity = std::time::Instant::now();

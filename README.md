@@ -225,6 +225,7 @@ llama-chat --yolo   # skip all permission prompts
 | `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
+| `/schedule [run NAME\|pause\|resume\|reload]` | Scheduled messages from `SCHEDULE.md` |
 | `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens |
 | `/help` | Show commands |
 | `/exit` | Quit (runs extraction if enabled) |
@@ -358,6 +359,43 @@ max_calls_per_session = 10
 ```
 
 `/tools` lists the active tools, backends, and the size of the tool definitions.
+
+### Scheduled messages
+
+`SCHEDULE.md` (in `~/.config/llama-chat/` and/or the project root; both are
+read) holds messages that are sent to the model on a schedule. Each `##`
+heading is one entry, the `- key: value` lines under it are its settings, and
+the rest is the message:
+
+```markdown
+## Morning check
+- when: 0 9 * * 1-5
+- mode: queue
+- missed: once
+
+Check CI and summarise any failures.
+
+## Still on track?
+- when: every 30m
+- mode: interrupt
+
+Re-read the todo list and say in one line whether you are on track.
+```
+
+| Key | Values |
+|---|---|
+| `when` | cron `minute hour day month weekday` in local time (`*`, `1-5`, `1,15`, `*/10`, `mon`..`sun`, `jan`..`dec`, `@hourly` `@daily` `@weekly` `@monthly`), or `every 30m` / `every 2h` / `every 1d`, `at 14:30` (daily), `at 2026-12-01 09:00` (once) |
+| `mode` | `queue` (default): sent when the model is idle and the input line is empty. `interrupt`: sent right away when idle; while the model is working, it goes into the very next request, after the current tool results, instead of waiting for the task to finish |
+| `missed` | `skip` (default) or `once`: a run missed while llama-chat was not running is sent once at startup |
+| `enabled` | `true` (default) / `false` |
+
+The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
+shows `⏰ NAME`. A message that is still waiting is not queued twice. Files are
+re-read when they change (checked every 10 s, which is also the timing
+resolution). Last runs are kept in `~/.local/state/llama-chat/schedule-state.json`.
+
+`/schedule` lists entries with next and last run; `/schedule run NAME` sends
+one now; `/schedule pause` / `resume`; `/schedule reload`.
 
 ### System prompt
 

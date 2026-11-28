@@ -1,0 +1,810 @@
+//! Scheduled messages from SCHEDULE.md.
+//!
+//! ```markdown
+//! ## Morning check
+//! - when: 0 9 * * 1-5
+//! - mode: queue
+//! - missed: once
+//!
+//! Check CI and summarise any failures.
+//! ```
+//!
+//! Each `## heading` is one entry; the `- key: value` lines right under it
+//! are settings; everything after them (to the next `##`) is the message.
+//!
+//! when    cron `min hour dom month dow` (local time; `*`, `a-b`, `a,b`,
+//!         `*/n`, `a-b/n`, mon..sun, jan..dec; @hourly @daily @weekly
+//!         @monthly), `every 30m` / `every 2h` / `every 1d`, `at 14:30`
+//!         (daily), `at 2026-12-01 09:00` (once)
+//! mode    queue (default): sent when the model is idle and the input line
+//!         is empty. interrupt: sent at the next request boundary even while
+//!         the model is working (after the current tool results), or at once
+//!         when idle.
+//! missed  skip (default) | once: a run missed while llama-chat was not
+//!         running is sent once at startup.
+//! enabled true (default) | false
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+
+pub const FILE_NAME: &str = "SCHEDULE.md";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Queue,
+    Interrupt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missed {
+    Skip,
+    Once,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum When {
+    Cron(Cron),
+    Every(Duration),
+    Daily(NaiveTime),
+    Once(NaiveDateTime),
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    pub when: When,
+    /// As written, for /schedule.
+    pub when_text: String,
+    pub mode: Mode,
+    pub missed: Missed,
+    pub enabled: bool,
+    pub body: String,
+    pub source: PathBuf,
+}
+
+impl Entry {
+    /// Identity for state (last run): file + heading.
+    pub fn key(&self) -> String {
+        format!("{}#{}", self.source.display(), self.name)
+    }
+}
+
+// --- cron ------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cron {
+    minutes: Vec<bool>, // 0..60
+    hours: Vec<bool>,   // 0..24
+    dom: Vec<bool>,     // 1..=31 (index 0 unused)
+    months: Vec<bool>,  // 1..=12
+    dow: Vec<bool>,     // 0..7, 0 = Sunday
+    dom_any: bool,
+    dow_any: bool,
+}
+
+const DOW: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const MON: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+fn field(
+    spec: &str,
+    lo: u32,
+    hi: u32,
+    names: &[&str],
+    name_base: u32,
+) -> Result<Vec<bool>, String> {
+    let mut set = vec![false; hi as usize + 1];
+    let value = |s: &str| -> Result<u32, String> {
+        if let Some(i) = names.iter().position(|n| s.eq_ignore_ascii_case(n)) {
+            return Ok(i as u32 + name_base);
+        }
+        s.parse::<u32>()
+            .map_err(|_| format!("'{s}' is not a number"))
+    };
+    for part in spec.split(',') {
+        let (range, step) = match part.split_once('/') {
+            Some((r, s)) => (
+                r,
+                s.parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or(format!("bad step in '{part}'"))?,
+            ),
+            None => (part, 1),
+        };
+        let (a, b) = if range == "*" {
+            (lo, hi)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (value(a)?, value(b)?)
+        } else {
+            let v = value(range)?;
+            (v, if part.contains('/') { hi } else { v })
+        };
+        if a < lo || b > hi || a > b {
+            return Err(format!("'{part}' is outside {lo}-{hi}"));
+        }
+        let mut v = a;
+        while v <= b {
+            set[v as usize] = true;
+            v += step;
+        }
+    }
+    Ok(set)
+}
+
+impl Cron {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let spec = match spec.trim() {
+            "@hourly" => "0 * * * *",
+            "@daily" | "@midnight" => "0 0 * * *",
+            "@weekly" => "0 0 * * 0",
+            "@monthly" => "0 0 1 * *",
+            "@yearly" | "@annually" => "0 0 1 1 *",
+            s => s,
+        };
+        let f: Vec<&str> = spec.split_whitespace().collect();
+        if f.len() != 5 {
+            return Err(format!(
+                "cron needs 5 fields (minute hour day-of-month month day-of-week), got {}",
+                f.len()
+            ));
+        }
+        let mut dow = field(f[4], 0, 7, &DOW, 0)?;
+        if dow[7] {
+            dow[0] = true;
+        }
+        dow.truncate(7);
+        Ok(Self {
+            minutes: field(f[0], 0, 59, &[], 0)?,
+            hours: field(f[1], 0, 23, &[], 0)?,
+            dom: field(f[2], 1, 31, &[], 0)?,
+            months: field(f[3], 1, 12, &MON, 1)?,
+            dow,
+            dom_any: f[2] == "*",
+            dow_any: f[4] == "*",
+        })
+    }
+
+    fn day_matches(&self, d: NaiveDate) -> bool {
+        if !self.months[d.month() as usize] {
+            return false;
+        }
+        let dom = self.dom[d.day() as usize];
+        let dow = self.dow[d.weekday().num_days_from_sunday() as usize];
+        // Standard cron: if both are restricted, either may match.
+        match (self.dom_any, self.dow_any) {
+            (true, true) => true,
+            (true, false) => dow,
+            (false, true) => dom,
+            (false, false) => dom || dow,
+        }
+    }
+
+    /// First matching minute strictly after `after`.
+    pub fn next_after(&self, after: NaiveDateTime) -> Option<NaiveDateTime> {
+        let start = (after + chrono::Duration::minutes(1))
+            .with_second(0)?
+            .with_nanosecond(0)?;
+        let mut day = start.date();
+        for _ in 0..(366 * 5) {
+            if self.day_matches(day) {
+                let (h0, m0) = if day == start.date() {
+                    (start.hour(), start.minute())
+                } else {
+                    (0, 0)
+                };
+                for h in h0..24 {
+                    if !self.hours[h as usize] {
+                        continue;
+                    }
+                    let m_start = if h == h0 { m0 } else { 0 };
+                    for m in m_start..60 {
+                        if self.minutes[m as usize] {
+                            return day.and_hms_opt(h, m, 0);
+                        }
+                    }
+                }
+            }
+            day = day.succ_opt()?;
+        }
+        None
+    }
+}
+
+// --- when ------------------------------------------------------------------
+
+pub fn parse_when(s: &str) -> Result<When, String> {
+    let t = s.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("every ") {
+        let rest = rest.trim();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let n: u64 = digits
+            .parse()
+            .map_err(|_| format!("'{t}': expected e.g. every 30m"))?;
+        let unit = rest[digits.len()..].trim();
+        let secs = match unit {
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86_400,
+            _ => return Err(format!("'{t}': unit must be m, h or d")),
+        };
+        if n == 0 {
+            return Err(format!("'{t}': interval must be > 0"));
+        }
+        return Ok(When::Every(Duration::from_secs(n * secs)));
+    }
+    if let Some(rest) = lower.strip_prefix("at ") {
+        let rest = rest.trim();
+        if let Ok(time) = NaiveTime::parse_from_str(rest, "%H:%M") {
+            return Ok(When::Daily(time));
+        }
+        for fmt in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"] {
+            if let Ok(dt) = NaiveDateTime::parse_from_str(rest, fmt) {
+                return Ok(When::Once(dt));
+            }
+        }
+        return Err(format!("'{t}': expected at HH:MM or at YYYY-MM-DD HH:MM"));
+    }
+    match lower.as_str() {
+        "hourly" | "daily" | "weekly" | "monthly" => {
+            return Cron::parse(&format!("@{lower}")).map(When::Cron);
+        }
+        _ => {}
+    }
+    Cron::parse(t).map(When::Cron)
+}
+
+fn local(dt: NaiveDateTime) -> Option<DateTime<Local>> {
+    // DST gaps: take the earliest valid instant.
+    Local.from_local_datetime(&dt).earliest()
+}
+
+impl When {
+    /// Next run strictly after `after`. `anchor` is the last run (or the
+    /// time the schedule was loaded) for `every`.
+    pub fn next_after(
+        &self,
+        after: DateTime<Local>,
+        anchor: DateTime<Local>,
+    ) -> Option<DateTime<Local>> {
+        match self {
+            When::Cron(c) => c.next_after(after.naive_local()).and_then(local),
+            When::Daily(t) => {
+                let today = after.date_naive().and_time(*t);
+                let cand = if local(today)? > after {
+                    today
+                } else {
+                    today + chrono::Duration::days(1)
+                };
+                local(cand)
+            }
+            When::Once(dt) => local(*dt).filter(|t| *t > after),
+            When::Every(d) => {
+                let step = chrono::Duration::from_std(*d).ok()?;
+                let mut t = anchor + step;
+                if t <= after {
+                    let behind = (after - anchor).num_seconds() / step.num_seconds().max(1);
+                    t = anchor + step * (behind as i32 + 1);
+                    while t <= after {
+                        t += step;
+                    }
+                }
+                Some(t)
+            }
+        }
+    }
+}
+
+// --- file ------------------------------------------------------------------
+
+/// Parse a SCHEDULE.md. Returns entries and human-readable errors.
+pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+    let mut in_code = false;
+    let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+        }
+        if !in_code && let Some(h) = line.strip_prefix("## ") {
+            blocks.push((h.trim().to_string(), Vec::new()));
+        } else if let Some((_, body)) = blocks.last_mut() {
+            body.push(line.to_string());
+        }
+    }
+    let mut seen = HashSet::new();
+    for (name, lines) in blocks {
+        let mut settings: HashMap<String, String> = HashMap::new();
+        let mut i = 0;
+        while i < lines.len() && lines[i].trim().is_empty() {
+            i += 1;
+        }
+        while i < lines.len() {
+            let l = lines[i].trim();
+            let Some(kv) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) else {
+                break;
+            };
+            let Some((k, v)) = kv.split_once(':') else {
+                break;
+            };
+            let k = k.trim().to_ascii_lowercase();
+            if !["when", "mode", "missed", "enabled"].contains(&k.as_str()) {
+                break;
+            }
+            settings.insert(k, v.trim().trim_matches('`').to_string());
+            i += 1;
+        }
+        let body = lines[i..].join("\n").trim().to_string();
+        let ctx = |msg: String| format!("{} '{}': {msg}", source.display(), name);
+        if !seen.insert(name.clone()) {
+            errors.push(ctx("duplicate heading; only the first is used".into()));
+            continue;
+        }
+        let Some(when_text) = settings.get("when").cloned() else {
+            errors.push(ctx("missing '- when: ...'".into()));
+            continue;
+        };
+        let when = match parse_when(&when_text) {
+            Ok(w) => w,
+            Err(e) => {
+                errors.push(ctx(e));
+                continue;
+            }
+        };
+        let mode = match settings
+            .get("mode")
+            .map(|m| m.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("queue") => Mode::Queue,
+            Some("interrupt") | Some("immediate") => Mode::Interrupt,
+            Some(o) => {
+                errors.push(ctx(format!("mode '{o}' (use queue or interrupt)")));
+                continue;
+            }
+        };
+        let missed = match settings
+            .get("missed")
+            .map(|m| m.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("skip") => Missed::Skip,
+            Some("once") | Some("catch-up") | Some("catchup") => Missed::Once,
+            Some(o) => {
+                errors.push(ctx(format!("missed '{o}' (use skip or once)")));
+                continue;
+            }
+        };
+        let enabled = !matches!(
+            settings
+                .get("enabled")
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref(),
+            Some("false") | Some("no") | Some("off")
+        );
+        if body.is_empty() {
+            errors.push(ctx("no message text".into()));
+            continue;
+        }
+        entries.push(Entry {
+            name,
+            when,
+            when_text,
+            mode,
+            missed,
+            enabled,
+            body,
+            source: source.to_path_buf(),
+        });
+    }
+    (entries, errors)
+}
+
+// --- scheduler -------------------------------------------------------------
+
+pub struct Scheduler {
+    pub entries: Vec<Entry>,
+    pub errors: Vec<String>,
+    pub paused: bool,
+    files: Vec<(PathBuf, Option<SystemTime>)>,
+    state_path: Option<PathBuf>,
+    /// key -> last run (unix seconds)
+    last: HashMap<String, i64>,
+    /// key -> next run
+    next: HashMap<String, DateTime<Local>>,
+    loaded_at: DateTime<Local>,
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    p.metadata().ok()?.modified().ok()
+}
+
+fn from_unix(s: i64) -> Option<DateTime<Local>> {
+    Local.timestamp_opt(s, 0).single()
+}
+
+impl Scheduler {
+    pub fn load(files: Vec<PathBuf>, state_path: Option<PathBuf>, now: DateTime<Local>) -> Self {
+        let last = state_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut s = Self {
+            entries: Vec::new(),
+            errors: Vec::new(),
+            paused: false,
+            files: files.into_iter().map(|p| (p, None)).collect(),
+            state_path,
+            last,
+            next: HashMap::new(),
+            loaded_at: now,
+        };
+        s.reload(now, true);
+        s
+    }
+
+    /// Re-read the files. `startup`: apply `missed: once` catch-up.
+    fn reload(&mut self, now: DateTime<Local>, startup: bool) {
+        self.entries.clear();
+        self.errors.clear();
+        for (path, stamp) in &mut self.files {
+            *stamp = mtime(path);
+            if let Ok(text) = std::fs::read_to_string(&*path) {
+                let (e, err) = parse(&text, path);
+                self.entries.extend(e);
+                self.errors.extend(err);
+            }
+        }
+        let mut next = HashMap::new();
+        for e in &self.entries {
+            let key = e.key();
+            let last = self.last.get(&key).and_then(|&t| from_unix(t));
+            let anchor = last.unwrap_or(self.loaded_at);
+            let catch_up = startup
+                && e.missed == Missed::Once
+                && last.is_some_and(|l| e.when.next_after(l, anchor).is_some_and(|t| t <= now));
+            let t = if catch_up {
+                Some(now)
+            } else if !startup && let Some(&t) = self.next.get(&key) {
+                // Unchanged entries keep their slot across reloads.
+                Some(t)
+            } else {
+                e.when.next_after(now, anchor)
+            };
+            if let Some(t) = t {
+                next.insert(key, t);
+            }
+        }
+        self.next = next;
+    }
+
+    /// Reload when a file changed (or appeared/disappeared).
+    pub fn reload_if_changed(&mut self, now: DateTime<Local>) -> bool {
+        let changed = self.files.iter().any(|(p, stamp)| mtime(p) != *stamp);
+        if changed {
+            let before: HashMap<String, String> = self
+                .entries
+                .iter()
+                .map(|e| (e.key(), e.when_text.clone()))
+                .collect();
+            self.reload(now, false);
+            // An entry whose `when` changed gets a fresh next time.
+            for e in &self.entries {
+                if before.get(&e.key()) != Some(&e.when_text) {
+                    let anchor = self
+                        .last
+                        .get(&e.key())
+                        .and_then(|&t| from_unix(t))
+                        .unwrap_or(now);
+                    match e.when.next_after(now, anchor) {
+                        Some(t) => self.next.insert(e.key(), t),
+                        None => self.next.remove(&e.key()),
+                    };
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn next_run(&self, e: &Entry) -> Option<DateTime<Local>> {
+        self.next.get(&e.key()).copied()
+    }
+
+    pub fn last_run(&self, e: &Entry) -> Option<DateTime<Local>> {
+        self.last.get(&e.key()).and_then(|&t| from_unix(t))
+    }
+
+    /// Entries due at `now` (each at most once, however many runs were
+    /// missed since the last check); records them as run.
+    pub fn take_due(&mut self, now: DateTime<Local>) -> Vec<Entry> {
+        if self.paused {
+            return Vec::new();
+        }
+        let due: Vec<Entry> = self
+            .entries
+            .iter()
+            .filter(|e| e.enabled && self.next.get(&e.key()).is_some_and(|t| *t <= now))
+            .cloned()
+            .collect();
+        for e in &due {
+            self.mark_run(e, now);
+        }
+        due
+    }
+
+    /// Record a run (scheduled or by `/schedule run`) and plan the next.
+    pub fn mark_run(&mut self, e: &Entry, now: DateTime<Local>) {
+        let key = e.key();
+        self.last.insert(key.clone(), now.timestamp());
+        match e.when.next_after(now, now) {
+            Some(t) => self.next.insert(key, t),
+            None => self.next.remove(&key),
+        };
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(p) = &self.state_path else { return };
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(j) = serde_json::to_string_pretty(&self.last) {
+            let _ = std::fs::write(p, j);
+        }
+    }
+
+    pub fn files_display(&self) -> String {
+        self.files
+            .iter()
+            .map(|(p, _)| {
+                format!(
+                    "{}{}",
+                    p.display(),
+                    if p.exists() { "" } else { " (not present)" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dt(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    fn l(s: &str) -> DateTime<Local> {
+        local(dt(s)).unwrap()
+    }
+
+    #[test]
+    fn cron_next() {
+        let c = Cron::parse("0 9 * * 1-5").unwrap();
+        // 2026-11-27 is a Friday.
+        assert_eq!(
+            c.next_after(dt("2026-11-27 08:59")),
+            Some(dt("2026-11-27 09:00"))
+        );
+        assert_eq!(
+            c.next_after(dt("2026-11-27 09:00")),
+            Some(dt("2026-11-30 09:00")),
+            "skips the weekend"
+        );
+        let c = Cron::parse("*/15 * * * *").unwrap();
+        assert_eq!(
+            c.next_after(dt("2026-11-27 10:07")),
+            Some(dt("2026-11-27 10:15"))
+        );
+        assert_eq!(
+            c.next_after(dt("2026-11-27 23:50")),
+            Some(dt("2026-11-28 00:00"))
+        );
+        let c = Cron::parse("30 8 1,15 * *").unwrap();
+        assert_eq!(
+            c.next_after(dt("2026-11-27 00:00")),
+            Some(dt("2026-12-01 08:30"))
+        );
+        let c = Cron::parse("0 0 29 2 *").unwrap();
+        assert_eq!(
+            c.next_after(dt("2026-03-01 00:00")),
+            Some(dt("2028-02-29 00:00"))
+        );
+        let c = Cron::parse("0 12 * * sun").unwrap();
+        assert_eq!(
+            c.next_after(dt("2026-11-27 00:00")),
+            Some(dt("2026-11-29 12:00"))
+        );
+        assert_eq!(Cron::parse("0 12 * * 7").unwrap(), c, "7 is Sunday too");
+        // dom and dow both restricted: either matches.
+        let c = Cron::parse("0 0 1 * mon").unwrap();
+        assert_eq!(
+            c.next_after(dt("2026-11-27 00:00")),
+            Some(dt("2026-11-30 00:00"))
+        );
+        assert_eq!(
+            Cron::parse("@hourly")
+                .unwrap()
+                .next_after(dt("2026-11-27 10:30")),
+            Some(dt("2026-11-27 11:00"))
+        );
+    }
+
+    #[test]
+    fn cron_errors() {
+        assert!(Cron::parse("* * *").is_err());
+        assert!(Cron::parse("60 * * * *").is_err());
+        assert!(Cron::parse("*/0 * * * *").is_err());
+        assert!(Cron::parse("5-1 * * * *").is_err());
+        assert!(Cron::parse("x * * * *").is_err());
+    }
+
+    #[test]
+    fn shorthands() {
+        assert_eq!(
+            parse_when("every 30m").unwrap(),
+            When::Every(Duration::from_secs(1800))
+        );
+        assert_eq!(
+            parse_when("every 2 hours").unwrap(),
+            When::Every(Duration::from_secs(7200))
+        );
+        assert_eq!(
+            parse_when("at 14:30").unwrap(),
+            When::Daily(NaiveTime::from_hms_opt(14, 30, 0).unwrap())
+        );
+        assert_eq!(
+            parse_when("at 2026-12-01 09:00").unwrap(),
+            When::Once(dt("2026-12-01 09:00"))
+        );
+        assert!(matches!(parse_when("daily").unwrap(), When::Cron(_)));
+        assert!(parse_when("every 0m").is_err());
+        assert!(parse_when("every 5s").is_err());
+        assert!(parse_when("at noon").is_err());
+    }
+
+    #[test]
+    fn when_next() {
+        let now = l("2026-11-27 15:00");
+        let daily = parse_when("at 14:30").unwrap();
+        assert_eq!(daily.next_after(now, now), Some(l("2026-11-28 14:30")));
+        assert_eq!(
+            daily.next_after(l("2026-11-27 14:00"), now),
+            Some(l("2026-11-27 14:30"))
+        );
+        let once = parse_when("at 2026-11-27 16:00").unwrap();
+        assert_eq!(once.next_after(now, now), Some(l("2026-11-27 16:00")));
+        assert_eq!(once.next_after(l("2026-11-27 17:00"), now), None);
+        let every = parse_when("every 30m").unwrap();
+        assert_eq!(every.next_after(now, now), Some(l("2026-11-27 15:30")));
+        // Anchored to the last run, skipping slots already passed.
+        assert_eq!(
+            every.next_after(now, l("2026-11-27 13:10")),
+            Some(l("2026-11-27 15:10"))
+        );
+    }
+
+    const FILE: &str = "# My schedule\n\nIntro text is ignored.\n\n\
+## Morning check\n- when: 0 9 * * 1-5\n- mode: queue\n- missed: once\n\nCheck CI and summarise failures.\n\nSecond paragraph.\n\n\
+## Ping\n- when: every 30m\n- mode: interrupt\n\nAre you still on track?\n\n```\n## not a heading inside code\n```\n\n\
+## Off\n- when: hourly\n- enabled: false\n\nnot sent\n\n\
+## Broken\n- when: 99 * * * *\n\nx\n\n\
+## Silent\n- when: every 5m\n\n\
+## Morning check\n- when: hourly\n\ndup\n";
+
+    #[test]
+    fn parses_file() {
+        let (e, err) = parse(FILE, Path::new("/p/SCHEDULE.md"));
+        let names: Vec<&str> = e.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Morning check", "Ping", "Off"]);
+        assert_eq!(
+            e[0].body,
+            "Check CI and summarise failures.\n\nSecond paragraph."
+        );
+        assert_eq!((e[0].mode, e[0].missed), (Mode::Queue, Missed::Once));
+        assert_eq!(e[1].mode, Mode::Interrupt);
+        assert!(!e[2].enabled);
+        assert_eq!(err.len(), 3, "{err:?}");
+        assert!(err[0].contains("'Broken'") && err[0].contains("outside"));
+        assert!(
+            err[1].contains("'Silent'") && err[1].contains("no message text"),
+            "{err:?}"
+        );
+        assert!(
+            e[1].body.contains("## not a heading inside code"),
+            "headings in code blocks stay in the body"
+        );
+        assert!(err[2].contains("duplicate"));
+    }
+
+    #[test]
+    fn scheduler_due_state_and_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        let state = dir.path().join("state.json");
+        std::fs::write(&file, "## Ping\n- when: every 30m\n\nping\n\n## Daily\n- when: at 09:00\n- missed: once\n\nreport\n").unwrap();
+        let t0 = l("2026-11-27 08:00");
+        let mut s = Scheduler::load(vec![file.clone()], Some(state.clone()), t0);
+        assert!(s.errors.is_empty());
+        assert!(s.take_due(t0).is_empty());
+        let due: Vec<String> = s
+            .take_due(l("2026-11-27 08:31"))
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(due, ["Ping"]);
+        assert!(
+            s.take_due(l("2026-11-27 08:32")).is_empty(),
+            "not again until 09:01"
+        );
+        let due: Vec<String> = s
+            .take_due(l("2026-11-27 09:05"))
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(due, ["Ping", "Daily"]);
+        // Restart two days later: Daily (missed: once) fires once, Ping (skip) does not.
+        let later = l("2026-11-29 12:00");
+        let mut s2 = Scheduler::load(vec![file.clone()], Some(state.clone()), later);
+        let due: Vec<String> = s2.take_due(later).into_iter().map(|e| e.name).collect();
+        assert_eq!(due, ["Daily"]);
+        assert_eq!(
+            s2.next_run(s2.find("daily").unwrap()),
+            Some(l("2026-11-30 09:00"))
+        );
+        // Paused: nothing.
+        s2.paused = true;
+        assert!(s2.take_due(l("2026-11-30 10:00")).is_empty());
+    }
+
+    #[test]
+    fn reload_keeps_slots_and_picks_up_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        std::fs::write(&file, "## A\n- when: every 30m\n\na\n").unwrap();
+        let t0 = l("2026-11-27 08:00");
+        let mut s = Scheduler::load(vec![file.clone()], None, t0);
+        assert_eq!(
+            s.next_run(&s.entries[0].clone()),
+            Some(l("2026-11-27 08:30"))
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &file,
+            "## A\n- when: every 30m\n\na2\n\n## B\n- when: at 10:00\n\nb\n",
+        )
+        .unwrap();
+        // Make sure the mtime differs even on coarse filesystems.
+        let newer = SystemTime::now() + Duration::from_secs(2);
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(newer).unwrap();
+        assert!(s.reload_if_changed(l("2026-11-27 08:10")));
+        assert_eq!(s.entries.len(), 2);
+        assert_eq!(s.find("a").unwrap().body, "a2");
+        assert_eq!(
+            s.next_run(&s.find("a").unwrap().clone()),
+            Some(l("2026-11-27 08:30")),
+            "slot kept"
+        );
+        assert_eq!(
+            s.next_run(&s.find("b").unwrap().clone()),
+            Some(l("2026-11-27 10:00"))
+        );
+        assert!(!s.reload_if_changed(l("2026-11-27 08:11")));
+    }
+}

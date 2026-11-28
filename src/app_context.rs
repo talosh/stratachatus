@@ -305,6 +305,7 @@ impl App {
         if self.should_auto_compact() {
             self.start_compaction(CompactReason::Threshold, None, true);
         } else {
+            self.inject_scheduled();
             self.start_streaming();
         }
     }
