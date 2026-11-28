@@ -32,10 +32,10 @@ gemma4:latest: Done — wrote a hello world program to /tmp/hello.rs.
 
 - **Multi-server** — configure multiple Ollama/llama.cpp backends, switch with `/server`
 - **Streaming** — token-by-token response rendering, live shell output line-by-line
-- **Tool calling** — shell, read_file, write_file, edit_file, list_files with permission prompts
+- **Tool calling** — shell, read_file, write_file, edit_file, list_files, grep, web tools, todo, subagents, background jobs (see Tools)
 - **MCP support** — stdio, SSE, and streamable HTTP transports with auto-detection
 - **Thinking mode** — parses `<think>` tags with pretty-printed, collapsible blocks and distinct visual styling
-- **Permissions** — allow/deny/save-always/pattern prompts for shell; filesystem tools auto-allowed per session; `--yolo` to skip all prompts
+- **Permissions** — one policy for every caller (see Tools); allow/deny/save-always/pattern prompts; `--yolo` to skip all prompts
 - **Skills** — markdown files with frontmatter, global (`~/.config/llama-chat/skills/`) and per-project (`.llama-chat/skills/`)
 - **Project context** — loads CLAUDE.md, AGENTS.md, Cursor `.cursor/rules/*.mdc`, and `.llama-chat/context.md` as system prompts
 - **Themes** — dark/light presets with per-color hex overrides including thinking-specific colors
@@ -123,24 +123,81 @@ thinking_text = "#b4b4b4"     # thinking block text color
 thinking_border = "#fbbf24"   # thinking block border color
 ```
 
+### Tools
+
+| Tool | Notes |
+|---|---|
+| `shell` | `sh -c` in the project dir, stdin closed, `timeout_secs` (default 120, max 600); output streams live and the full output (also of failing commands) goes to the model, with hints for timeouts, prompts for input and a bare `cd` |
+| `read_file` | numbered lines, `offset`/`limit` (2000 lines by default), refuses binary files |
+| `write_file`, `edit_file` | `edit_file` needs a unique match or `replace_all`; on a miss it says why (line-number prefixes, whitespace) |
+| `list_files`, `grep` | glob patterns incl. `**`; `grep` uses `rg` if installed, else `grep -rnIE`; `.git`, `target`, `node_modules` skipped; results capped |
+| `web_search`, `web_fetch`, `research` | see Web tools |
+| `todo` | the task list panel |
+| `subagent`, `bg_run`, `bg_status`, `bg_cancel` | parallel agents, background jobs |
+
+**Permissions** (the same rules for the main conversation, subagents and
+background jobs):
+
+- run without asking: reading tools, web search/fetch, todo, starting subagents,
+  and `write_file`/`edit_file` **inside the project** (symlinks resolved);
+- ask: `shell`, `research`, writes outside the project, MCP tools of servers
+  without `"trust": true`; `bg_run` asks about the tool it starts;
+- background subagents cannot ask, so anything that would ask is refused there
+  with an explanation.
+
+"Save always" stores a rule in `.llama-chat/permissions.json` (the command for
+shell, `<tool> <arguments>` otherwise); `*` works as a wildcard.
+
+**Deferred tools.** The tool list is part of the prompt prefix the server
+caches, so it never changes mid-session. Rarely used tools are only listed by
+name in `tool_info`; the model reads a definition with `tool_info` and calls the
+tool with `use_tool(name, arguments)`:
+
+```toml
+[tools]
+deferred = ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
+defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": true
+```
+
+`/tools` lists everything, what is deferred, and the token cost.
+
 ### MCP Servers
 
 ```json
 // ~/.config/llama-chat/mcp.json
 {
   "mcpServers": {
-    "filesystem": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/user"]
+    "searxng": {
+      "command": "/usr/bin/node",
+      "args": ["/usr/lib/node_modules/mcp-searxng/dist/cli.js"],
+      "env": {"SEARXNG_URL": "http://127.0.0.1:8888"},
+      "timeout": 60000,
+      "includeTools": ["searxng_web_search", "web_url_read"],
+      "alwaysLoadTools": true
     },
     "remote": {
-      "url": "http://mcp-server:3001/sse"
+      "url": "http://mcp-server:3001/mcp",
+      "headers": {"Authorization": "Bearer ..."}
     }
   }
 }
 ```
 
-Transport is auto-detected: `command` field means stdio, `url` field tries streamable HTTP then falls back to SSE. Set `"transport": "sse"` to override.
+Keys follow Claude Code / Qwen Code, so their blocks can be pasted unchanged
+(unknown keys are ignored): `command`, `args`, `env`, `cwd` (stdio); `url`,
+`headers`, `transport` (`"sse"` for legacy HTTP+SSE servers, otherwise
+streamable HTTP); `timeout` (ms per request); `includeTools` / `excludeTools`;
+`trust` (no permission prompts); `alwaysLoadTools` (never deferred);
+`disabled`.
+
+Servers connect in parallel at startup and llama-chat waits up to 10 s for
+them, so the tool list is complete before the first request. Tools appear as
+`mcp_<server>_<tool>`. A stdio server's stderr and log notifications go to
+`~/.cache/llama-chat/mcp/<server>.log`.
+
+A project's `.mcp.json` is **not** started (a cloned repository could run any
+command that way); llama-chat lists its servers so you can copy them into the
+global file.
 
 ## Usage
 

@@ -199,3 +199,94 @@ impl App {
         (out.join("; "), true)
     }
 }
+
+impl App {
+    /// Register a connected MCP server (or report its failure). `late`: the
+    /// first request has already gone out, so the tool list changes.
+    pub async fn handle_mcp_event(&mut self, ev: crate::event::AppEvent, late: bool) {
+        use crate::app::ChatEntry;
+        match ev {
+            crate::event::AppEvent::McpConnected {
+                server_name,
+                entry,
+                server,
+            } => {
+                let tools = server.lock().await.tools.clone();
+                for tool in &tools {
+                    let exposed = crate::mcp::exposed_name(&server_name, &tool.name);
+                    self.mcp_tool_map
+                        .insert(exposed.clone(), (server_name.clone(), tool.name.clone()));
+                    if entry.always_load_tools {
+                        self.mcp_always_loaded.insert(exposed.clone());
+                    }
+                    self.mcp_tool_defs.push(ToolDefinition {
+                        tool_type: "function".into(),
+                        function: crate::api::types::FunctionDefinition {
+                            name: exposed,
+                            description: tool.description.clone().unwrap_or_default(),
+                            parameters: tool.input_schema.clone(),
+                        },
+                    });
+                }
+                if entry.trust {
+                    self.mcp_trusted.insert(server_name.clone());
+                }
+                self.mcp_servers.insert(server_name.clone(), server);
+                self.tool_count += tools.len();
+                let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+                let mut msg = format!(
+                    "MCP '{server_name}' connected: {}{}{}",
+                    names.join(", "),
+                    if entry.trust { " (trusted)" } else { "" },
+                    if entry.always_load_tools || !self.config.tools.defer_mcp {
+                        ""
+                    } else {
+                        " (deferred: tool_info/use_tool)"
+                    }
+                );
+                if late && self.conversation.iter().any(|m| m.role != "system") {
+                    msg.push_str(
+                        ". It connected after the conversation started, so the tool list \
+                         changed: the next request re-reads the whole conversation.",
+                    );
+                }
+                self.messages.push(ChatEntry::System(msg));
+            }
+            crate::event::AppEvent::McpError { server_name, error } => {
+                self.messages.push(ChatEntry::System(format!(
+                    "MCP '{server_name}' failed: {error}"
+                )));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A project's .mcp.json is not started automatically: a cloned repository
+/// could run any command that way.
+pub fn project_mcp_notice(
+    project_dir: &std::path::Path,
+    global: &crate::config::mcp_config::McpConfig,
+) -> Option<String> {
+    let path = project_dir.join(".mcp.json");
+    let cfg = crate::config::mcp_config::McpConfig::load(&path).ok()?;
+    let mut names: Vec<&String> = cfg
+        .mcp_servers
+        .keys()
+        .filter(|n| !global.mcp_servers.contains_key(*n))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort();
+    Some(format!(
+        "{} defines MCP server(s) {}; they were not started (a repository could run any \
+         command this way). To use them, copy them into ~/.config/llama-chat/mcp.json.",
+        path.display(),
+        names
+            .iter()
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}

@@ -101,29 +101,58 @@ async fn main() -> Result<()> {
         });
     }
 
+    // MCP servers connect in parallel. Wait briefly for them before the
+    // first request, so the tool list (part of the cached prompt prefix)
+    // is complete from the start; late ones are still added.
+    let (mcp_tx, mut mcp_rx) = mpsc::unbounded_channel::<AppEvent>();
+    let mut mcp_waiting = 0usize;
     for (name, entry) in &mcp_config.mcp_servers {
+        if entry.disabled {
+            continue;
+        }
+        mcp_waiting += 1;
         let name = name.clone();
         let entry = entry.clone();
+        let tx = mcp_tx.clone();
+        tokio::spawn(async move {
+            let ev = match mcp::McpServer::connect(name.clone(), &entry).await {
+                Ok(server) => AppEvent::McpConnected {
+                    server_name: name,
+                    entry,
+                    server: std::sync::Arc::new(tokio::sync::Mutex::new(server)),
+                },
+                Err(e) => AppEvent::McpError {
+                    server_name: name,
+                    error: format!("{e:#}"),
+                },
+            };
+            let _ = tx.send(ev);
+        });
+    }
+    drop(mcp_tx);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while mcp_waiting > 0 {
+        match tokio::time::timeout_at(deadline, mcp_rx.recv()).await {
+            Ok(Some(ev)) => {
+                mcp_waiting -= 1;
+                app.handle_mcp_event(ev, false).await;
+            }
+            _ => break,
+        }
+    }
+    if mcp_waiting > 0 {
+        app.messages.push(app::ChatEntry::System(format!(
+            "{mcp_waiting} MCP server(s) still connecting; they will be added when ready."
+        )));
         let tx = event_tx.clone();
         tokio::spawn(async move {
-            match mcp::McpServer::connect(name.clone(), &entry).await {
-                Ok(server) => {
-                    let tool_count = server.tools.len();
-                    let server = std::sync::Arc::new(tokio::sync::Mutex::new(server));
-                    let _ = tx.send(AppEvent::McpConnected {
-                        server_name: name,
-                        tool_count,
-                        server,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::McpError {
-                        server_name: name,
-                        error: e.to_string(),
-                    });
-                }
+            while let Some(ev) = mcp_rx.recv().await {
+                let _ = tx.send(ev);
             }
         });
+    }
+    if let Some(note) = crate::app_tools::project_mcp_notice(&project_dir, &mcp_config) {
+        app.messages.push(app::ChatEntry::System(note));
     }
 
     enable_raw_mode()?;
@@ -326,39 +355,8 @@ async fn main() -> Result<()> {
                     app.tool_output_lines += chunk.matches('\n').count().max(1);
                     app.tool_output_buffer.push_str(&chunk);
                 }
-                AppEvent::McpConnected {
-                    server_name,
-                    tool_count,
-                    server,
-                } => {
-                    {
-                        let srv = server.lock().await;
-                        for tool in &srv.tools {
-                            let full_name = format!("mcp_{}_{}", server_name, tool.name);
-                            app.mcp_tool_map.insert(
-                                full_name.clone(),
-                                (server_name.clone(), tool.name.clone()),
-                            );
-                            app.mcp_tool_defs.push(crate::api::types::ToolDefinition {
-                                tool_type: "function".into(),
-                                function: crate::api::types::FunctionDefinition {
-                                    name: full_name,
-                                    description: tool.description.clone().unwrap_or_default(),
-                                    parameters: tool.input_schema.clone(),
-                                },
-                            });
-                        }
-                    }
-                    app.mcp_servers.insert(server_name.clone(), server);
-                    app.tool_count += tool_count;
-                    app.messages.push(app::ChatEntry::System(format!(
-                        "MCP '{server_name}' connected ({tool_count} tools)"
-                    )));
-                }
-                AppEvent::McpError { server_name, error } => {
-                    app.messages.push(app::ChatEntry::System(format!(
-                        "MCP '{server_name}' failed: {error}"
-                    )));
+                ev @ (AppEvent::McpConnected { .. } | AppEvent::McpError { .. }) => {
+                    app.handle_mcp_event(ev, true).await;
                 }
                 AppEvent::CompactDone(outcome) => {
                     app.last_activity = std::time::Instant::now();

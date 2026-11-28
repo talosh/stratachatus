@@ -1,63 +1,167 @@
+//! MCP client. Transports only move JSON-RPC messages; the protocol
+//! (initialize + initialized, paginated tools/list, tool filters, timeouts,
+//! result rendering) lives here once.
+
 pub mod http;
 pub mod sse;
 pub mod stdio;
 pub mod types;
 
-use anyhow::Result;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use serde_json::Value;
 
 use crate::config::mcp_config::McpServerEntry;
 use types::McpToolInfo;
 
 #[async_trait]
 pub trait McpTransport: Send + Sync {
-    async fn initialize(&mut self) -> Result<()>;
-    async fn list_tools(&mut self) -> Result<Vec<McpToolInfo>>;
-    async fn call_tool(&mut self, name: &str, arguments: serde_json::Value) -> Result<String>;
+    /// Send a request and wait for its result (Err for a JSON-RPC error).
+    async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value>;
+    async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<()>;
 }
 
 pub struct McpServer {
-    #[allow(dead_code)]
     pub name: String,
     pub transport: Box<dyn McpTransport>,
+    /// Tools after include/exclude filtering (server-side names).
     pub tools: Vec<McpToolInfo>,
+    pub timeout: Duration,
+    /// Where a stdio server's stderr and notifications go.
+    pub log_path: Option<PathBuf>,
+}
+
+/// Where server logs go: <cache>/llama-chat/mcp/<name>.log
+pub fn log_path(name: &str) -> Option<PathBuf> {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dirs::cache_dir().map(|d| d.join("llama-chat/mcp").join(format!("{safe}.log")))
+}
+
+/// Name the model sees: mcp_<server>_<tool>, [A-Za-z0-9_-] only, at most 64
+/// characters (the OpenAI function-name limit).
+pub fn exposed_name(server: &str, tool: &str) -> String {
+    let raw = format!("mcp_{server}_{tool}");
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
 }
 
 impl McpServer {
     #[cfg(not(tarpaulin_include))]
     pub async fn connect(name: String, entry: &McpServerEntry) -> Result<Self> {
-        let mut transport: Box<dyn McpTransport> = match entry.detected_transport() {
-            "stdio" => {
-                let cmd = entry.command.as_deref().unwrap_or("echo");
-                let args = entry.args.clone().unwrap_or_default();
-                Box::new(stdio::StdioTransport::new(cmd, &args))
-            }
-            "sse" => {
-                let url = entry.url.as_deref().unwrap_or("");
-                Box::new(sse::SseTransport::new(url))
-            }
-            _ => {
-                let url = entry.url.as_deref().unwrap_or("");
-                Box::new(http::StreamableHttpTransport::new(url))
-            }
+        let timeout = entry.timeout();
+        let log = log_path(&name);
+        let transport: Box<dyn McpTransport> = match entry.detected_transport() {
+            "stdio" => Box::new(stdio::StdioTransport::spawn(entry, log.as_deref())?),
+            "sse" => Box::new(
+                tokio::time::timeout(timeout, sse::SseTransport::connect(entry))
+                    .await
+                    .context("SSE connect timed out")??,
+            ),
+            "streamable-http" | "http" => Box::new(http::StreamableHttpTransport::new(entry)?),
+            other => bail!(
+                "cannot tell how to reach this server (transport '{other}'): give command or url"
+            ),
         };
-
-        transport.initialize().await?;
-        let tools = transport.list_tools().await?;
-
-        Ok(Self {
+        let mut server = Self {
             name,
             transport,
-            tools,
-        })
+            tools: Vec::new(),
+            timeout,
+            log_path: log,
+        };
+        server
+            .handshake(entry)
+            .await
+            .map_err(|e| match &server.log_path {
+                Some(p) if p.exists() => e.context(format!("server log: {}", p.display())),
+                _ => e,
+            })?;
+        Ok(server)
     }
 
-    #[cfg(not(tarpaulin_include))]
-    pub async fn call_tool(
-        &mut self,
-        tool_name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<String> {
-        self.transport.call_tool(tool_name, arguments).await
+    async fn handshake(&mut self, entry: &McpServerEntry) -> Result<()> {
+        self.request("initialize", Some(types::initialize_params()))
+            .await
+            .context("initialize")?;
+        self.transport
+            .notify("notifications/initialized", None)
+            .await
+            .context("notifications/initialized")?;
+        let mut cursor: Option<String> = None;
+        let mut tools = Vec::new();
+        for _ in 0..50 {
+            let params = cursor.as_ref().map(|c| serde_json::json!({"cursor": c}));
+            let v = self
+                .request("tools/list", params)
+                .await
+                .context("tools/list")?;
+            let page: types::McpToolsResult =
+                serde_json::from_value(v).context("tools/list result")?;
+            tools.extend(page.tools);
+            match page.next_cursor.filter(|c| !c.is_empty()) {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        tools.retain(|t| entry.wants_tool(&t.name));
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        self.tools = tools;
+        Ok(())
+    }
+
+    async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        match tokio::time::timeout(self.timeout, self.transport.request(method, params)).await {
+            Ok(r) => r,
+            Err(_) => bail!(
+                "MCP server '{}' did not answer {method} within {} s",
+                self.name,
+                self.timeout.as_secs()
+            ),
+        }
+    }
+
+    pub async fn call_tool(&mut self, tool_name: &str, arguments: Value) -> Result<String> {
+        let v = self
+            .request(
+                "tools/call",
+                Some(serde_json::json!({"name": tool_name, "arguments": arguments})),
+            )
+            .await?;
+        types::render_call_result(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exposed_names_are_valid_function_names() {
+        assert_eq!(
+            exposed_name("searxng", "web_url_read"),
+            "mcp_searxng_web_url_read"
+        );
+        assert_eq!(exposed_name("my server", "a.b/c"), "mcp_my_server_a_b_c");
+        assert_eq!(exposed_name(&"s".repeat(80), "t").len(), 64);
     }
 }

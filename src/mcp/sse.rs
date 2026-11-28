@@ -1,145 +1,233 @@
-use anyhow::{Context, Result};
+//! Legacy HTTP+SSE transport: GET opens a long-lived event stream; its first
+//! `endpoint` event gives the URL to POST requests to; replies arrive later
+//! as `message` events on the stream and are routed to waiters by id.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
-use std::sync::atomic::{AtomicU64, Ordering};
+use serde_json::Value;
+use tokio::sync::oneshot;
 
+use crate::config::mcp_config::McpServerEntry;
 use crate::mcp::McpTransport;
 use crate::mcp::types::*;
 
-#[cfg(not(tarpaulin_include))]
+type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>>;
+
 pub struct SseTransport {
-    url: String,
-    messages_url: Option<String>,
+    messages_url: String,
     http: Client,
-    next_id: AtomicU64,
+    headers: reqwest::header::HeaderMap,
+    waiters: Waiters,
+    reader: tokio::task::JoinHandle<()>,
+    next_id: u64,
 }
 
-#[cfg(not(tarpaulin_include))]
-impl SseTransport {
-    pub fn new(url: &str) -> Self {
-        Self {
-            url: url.into(),
-            messages_url: None,
-            http: Client::new(),
-            next_id: AtomicU64::new(1),
-        }
+impl Drop for SseTransport {
+    fn drop(&mut self) {
+        self.reader.abort();
     }
+}
 
-    async fn send_request(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<JsonRpcResponse> {
-        let url = self
-            .messages_url
-            .as_deref()
-            .context("SSE transport not initialized")?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = JsonRpcRequest::new(id, method, params);
-
-        let resp = self
-            .http
-            .post(url)
-            .json(&req)
-            .send()
-            .await
-            .context("failed to send MCP request")?;
-        let body = resp.text().await?;
-
-        for line in body.lines() {
-            if let Some(data) = line.strip_prefix("data: ")
-                && let Ok(rpc_resp) = serde_json::from_str::<JsonRpcResponse>(data)
-            {
-                if let Some(ref err) = rpc_resp.error {
-                    anyhow::bail!("MCP error {}: {}", err.code, err.message);
-                }
-                return Ok(rpc_resp);
+/// Parse complete SSE events out of `buf`; returns (event name, data).
+pub fn take_events(buf: &mut String) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    while let Some(end) = buf.find("\n\n").or_else(|| buf.find("\r\n\r\n")) {
+        let block: String = buf.drain(..end).collect();
+        let sep = if buf.starts_with("\r\n\r\n") { 4 } else { 2 };
+        buf.drain(..sep.min(buf.len()));
+        let mut event = "message".to_string();
+        let mut data = Vec::new();
+        for line in block.lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some(e) = line.strip_prefix("event:") {
+                event = e.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data.push(d.strip_prefix(' ').unwrap_or(d).to_string());
             }
         }
-        let rpc_resp: JsonRpcResponse =
-            serde_json::from_str(&body).context("failed to parse MCP SSE response")?;
-        Ok(rpc_resp)
+        if !data.is_empty() {
+            out.push((event, data.join("\n")));
+        }
+    }
+    out
+}
+
+/// Resolve the endpoint event's (possibly relative) URL against the SSE URL.
+pub fn resolve_endpoint(sse_url: &str, endpoint: &str) -> String {
+    match reqwest::Url::parse(sse_url).and_then(|base| base.join(endpoint)) {
+        Ok(u) => u.to_string(),
+        Err(_) => endpoint.to_string(),
     }
 }
 
-#[cfg(not(tarpaulin_include))]
-#[async_trait]
-impl McpTransport for SseTransport {
-    async fn initialize(&mut self) -> Result<()> {
-        let resp = self
-            .http
-            .get(&self.url)
+impl SseTransport {
+    pub async fn connect(entry: &McpServerEntry) -> Result<Self> {
+        let url = entry.url.clone().context("no url")?;
+        let http = Client::new();
+        let headers = crate::mcp::http::header_map(&entry.headers)?;
+        let resp = http
+            .get(&url)
+            .headers(headers.clone())
+            .header("Accept", "text/event-stream")
             .send()
             .await
             .context("failed to connect to SSE endpoint")?;
-
-        // Real SSE servers never close the connection, so we must not call
-        // resp.text() — it would block forever. Instead, stream the bytes and
-        // read line-by-line, breaking as soon as we find the endpoint URL.
-        let mut byte_stream = resp.bytes_stream();
-        let mut line_buf = String::new();
-
-        'outer: while let Some(chunk) = byte_stream.next().await {
-            let chunk = chunk.context("SSE stream read error")?;
-            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-            while let Some(nl) = line_buf.find('\n') {
-                let line = line_buf[..nl].trim_end_matches('\r').to_string();
-                line_buf = line_buf[nl + 1..].to_string();
-
-                if let Some(data) = line.strip_prefix("data: ")
-                    && (data.starts_with("http") || data.starts_with('/'))
-                {
-                    self.messages_url = Some(if data.starts_with('/') {
-                        let base = &self.url[..self.url.rfind('/').unwrap_or(self.url.len())];
-                        format!("{}{}", base, data)
-                    } else {
-                        data.to_string()
-                    });
-                    break 'outer;
+        if !resp.status().is_success() {
+            bail!("SSE endpoint returned HTTP {}", resp.status());
+        }
+        let waiters: Waiters = Arc::default();
+        let (endpoint_tx, endpoint_rx) = oneshot::channel::<String>();
+        let reader = {
+            let waiters = waiters.clone();
+            let http = http.clone();
+            let headers = headers.clone();
+            let url = url.clone();
+            tokio::spawn(async move {
+                let mut stream = resp.bytes_stream();
+                let mut buf = String::new();
+                let mut endpoint_tx = Some(endpoint_tx);
+                let mut post_url: Option<String> = None;
+                while let Some(Ok(chunk)) = stream.next().await {
+                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                    for (event, data) in take_events(&mut buf) {
+                        if event == "endpoint" {
+                            let u = resolve_endpoint(&url, data.trim());
+                            post_url = Some(u.clone());
+                            if let Some(tx) = endpoint_tx.take() {
+                                let _ = tx.send(u);
+                            }
+                            continue;
+                        }
+                        let Ok(v) = serde_json::from_str::<Value>(&data) else {
+                            continue;
+                        };
+                        match classify(&v) {
+                            Some(Incoming::Response {
+                                id: Some(id),
+                                result,
+                            }) => {
+                                if let Some(w) = waiters.lock().unwrap().remove(&id) {
+                                    let _ = w.send(result);
+                                }
+                            }
+                            Some(Incoming::Request { id, method }) => {
+                                if let Some(u) = &post_url {
+                                    let _ = http
+                                        .post(u)
+                                        .headers(headers.clone())
+                                        .json(&reply_to(&id, &method))
+                                        .send()
+                                        .await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+                // Stream ended: fail everyone still waiting.
+                waiters.lock().unwrap().clear();
+            })
+        };
+        let messages_url = endpoint_rx
+            .await
+            .context("SSE stream closed before sending its endpoint")?;
+        Ok(Self {
+            messages_url,
+            http,
+            headers,
+            waiters,
+            reader,
+            next_id: 1,
+        })
+    }
+}
+
+#[async_trait]
+impl McpTransport for SseTransport {
+    async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (tx, rx) = oneshot::channel();
+        self.waiters.lock().unwrap().insert(id, tx);
+        let resp = self
+            .http
+            .post(&self.messages_url)
+            .headers(self.headers.clone())
+            .json(&JsonRpcRequest::new(id, method, params))
+            .send()
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                self.waiters.lock().unwrap().remove(&id);
+                return Err(e).context("failed to send MCP request");
             }
+        };
+        // Some servers answer in the POST body instead of on the stream.
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = resp.text().await.unwrap_or_default();
+        if let Some(r) = crate::mcp::http::find_response(&body, &ctype, id) {
+            self.waiters.lock().unwrap().remove(&id);
+            return r.map_err(|e| anyhow::anyhow!("MCP error {}: {}", e.code, e.message));
         }
-
-        if self.messages_url.is_none() {
-            self.messages_url = Some(self.url.clone());
+        match rx.await {
+            Ok(r) => r.map_err(|e| anyhow::anyhow!("MCP error {}: {}", e.code, e.message)),
+            Err(_) => bail!("SSE stream closed before the reply to {method}"),
         }
+    }
 
-        self.send_request(
-            "initialize",
-            Some(serde_json::json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "llama-chat", "version": "0.1.0" }
-            })),
-        )
-        .await?;
-
+    async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<()> {
+        self.http
+            .post(&self.messages_url)
+            .headers(self.headers.clone())
+            .json(&notification(method, params))
+            .send()
+            .await
+            .context("failed to send MCP notification")?;
         Ok(())
     }
+}
 
-    async fn list_tools(&mut self) -> Result<Vec<McpToolInfo>> {
-        let resp = self.send_request("tools/list", None).await?;
-        let result: McpToolsResult =
-            serde_json::from_value(resp.result.context("no result in tools/list response")?)?;
-        Ok(result.tools)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_events_across_chunks() {
+        let mut buf = String::from("event: endpoint\ndata: /messages?session=1\n\nevent: mess");
+        let ev = take_events(&mut buf);
+        assert_eq!(
+            ev,
+            vec![("endpoint".to_string(), "/messages?session=1".to_string())]
+        );
+        assert_eq!(buf, "event: mess");
+        buf.push_str("age\ndata: {\"a\":1}\n\n: comment\n\n");
+        assert_eq!(
+            take_events(&mut buf),
+            vec![("message".to_string(), "{\"a\":1}".to_string())]
+        );
+        assert!(buf.is_empty());
     }
 
-    async fn call_tool(&mut self, name: &str, arguments: serde_json::Value) -> Result<String> {
-        let resp = self
-            .send_request(
-                "tools/call",
-                Some(serde_json::json!({"name": name, "arguments": arguments})),
-            )
-            .await?;
-        let result: McpCallResult =
-            serde_json::from_value(resp.result.context("no result in tools/call response")?)?;
-        Ok(result
-            .content
-            .iter()
-            .filter_map(|c| c.text.as_deref())
-            .collect::<Vec<_>>()
-            .join("\n"))
+    #[test]
+    fn endpoint_resolution() {
+        assert_eq!(
+            resolve_endpoint("http://h:1/sse", "/messages?s=2"),
+            "http://h:1/messages?s=2"
+        );
+        assert_eq!(
+            resolve_endpoint("http://h:1/a/sse", "http://other/x"),
+            "http://other/x"
+        );
     }
 }

@@ -131,7 +131,10 @@ mod tests {
         assert!(e.always_load_tools && e.trust && !e.disabled);
         assert!(e.wants_tool("web_url_read"));
         assert!(!e.wants_tool("searxng_instance_info"));
-        let ex = McpServerEntry { exclude_tools: vec!["b".into()], ..Default::default() };
+        let ex = McpServerEntry {
+            exclude_tools: vec!["b".into()],
+            ..Default::default()
+        };
         assert!(ex.wants_tool("a") && !ex.wants_tool("b"));
     }
 

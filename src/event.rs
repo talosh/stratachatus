@@ -21,7 +21,7 @@ pub enum AppEvent {
     },
     McpConnected {
         server_name: String,
-        tool_count: usize,
+        entry: crate::config::mcp_config::McpServerEntry,
         server: Arc<Mutex<McpServer>>,
     },
     McpError {
