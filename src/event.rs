@@ -50,6 +50,7 @@ pub enum AppEvent {
     CompactDone(crate::app_context::CompactOutcome),
     /// Post-compaction cache warm-up finished.
     CacheWarmed {
+        kind: crate::app_context::WarmKind,
         secs: f64,
         prompt_tokens: Option<u32>,
         error: Option<String>,

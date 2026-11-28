@@ -302,6 +302,9 @@ pub struct ContextConfig {
     /// After an idle compaction, send the new context once (1 output token)
     /// so the server's prompt cache holds it before the next real turn.
     pub warm_after_idle_compact: bool,
+    /// At startup and after /clear, prefill the system messages + tool list
+    /// in the background so the first reply only reads the new message.
+    pub warm_on_start: bool,
     /// Largest tool output (estimated tokens) put into the conversation; a
     /// longer one keeps its head and tail and is saved to a file the model
     /// can page through. Also capped to a quarter of the compaction
@@ -330,6 +333,7 @@ impl Default for ContextConfig {
             idle_compact_secs: 0,
             idle_compact_min_tokens: 32000,
             warm_after_idle_compact: true,
+            warm_on_start: true,
             compact_min_tokens: 4000,
             max_tool_output_tokens: 12000,
             summary_max_tokens: 8192,

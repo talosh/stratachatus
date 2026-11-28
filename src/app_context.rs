@@ -7,10 +7,19 @@ use tokio::sync::mpsc;
 
 use crate::api::client::{ApiClient, StreamEvent};
 use crate::api::context::{grouped, short};
-use crate::api::types::{ChatRequest, ToolDefinition, Usage};
+use crate::api::types::{ChatRequest, Message, ToolDefinition, Usage};
 use crate::app::{App, ChatEntry, Tint};
 use crate::compact;
 use crate::event::AppEvent;
+
+/// What a warm-up request prefilled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmKind {
+    /// The whole conversation (after compaction).
+    Conversation,
+    /// Leading system messages + tools (session start, /clear).
+    Prefix,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactReason {
@@ -100,6 +109,7 @@ impl App {
             ));
         }
         self.messages.push(ChatEntry::System(text));
+        self.warm_prefix();
     }
 
     pub fn cycle_thinking_level(&mut self) {
@@ -163,7 +173,7 @@ impl App {
                 None => format!("No system prompt (no SYSTEM.md found).\n\n{lookup}"),
             },
             Some("show") => match (&self.system_prompt_path, self.conversation.first()) {
-                (Some(_), Some(m)) => m.content.clone().unwrap_or_default(),
+                (Some(_), Some(m)) if m.role == "system" => m.content.clone().unwrap_or_default(),
                 _ => "No system prompt (no SYSTEM.md found).".into(),
             },
             Some("reload") => {
@@ -172,50 +182,41 @@ impl App {
                         .into();
                 }
                 let loaded = sp::load(&self.project_dir, &config_root);
-                let had = self.system_prompt_path.is_some();
-                let old = if had {
-                    self.conversation.first().and_then(|m| m.content.clone())
-                } else {
-                    None
-                };
-                let new_text = loaded.as_ref().map(|l| l.text.clone());
-                let changed = old != new_text;
-                match (had, loaded) {
-                    (true, Some(l)) => {
-                        self.conversation[0].content = Some(l.text);
-                        self.system_prompt_path = Some(l.path);
+                let new_text = loaded.as_ref().map(|l| l.text.clone()).unwrap_or_default();
+                self.system_prompt_path = loaded.map(|l| l.path);
+                let changed = match self.conversation.first_mut() {
+                    Some(m) if m.role == "system" => {
+                        let changed = m.content.as_deref() != Some(new_text.as_str());
+                        m.content = Some(new_text);
+                        changed
                     }
-                    (true, None) => {
-                        self.conversation.remove(0);
-                        self.system_prompt_path = None;
-                    }
-                    (false, Some(l)) => {
+                    _ => {
                         self.conversation.insert(
                             0,
-                            crate::api::types::Message {
+                            Message {
                                 role: "system".into(),
-                                content: Some(l.text),
+                                content: Some(new_text),
                                 tool_calls: None,
                                 tool_call_id: None,
                                 reasoning_content: None,
                             },
                         );
-                        self.system_prompt_path = Some(l.path);
+                        true
                     }
-                    (false, None) => {}
-                }
+                };
                 let state = match &self.system_prompt_path {
                     Some(p) => format!("from {}", p.display()),
                     None => "(none: no SYSTEM.md found)".into(),
                 };
                 if !changed {
                     format!("System prompt unchanged {state}.")
-                } else if self.conversation.len() > 1 {
+                } else if compact::head_len(&self.conversation) < self.conversation.len() {
                     format!(
                         "System prompt reloaded {state}. The next request re-reads the whole \
                          conversation (the server's prompt cache starts at the system prompt)."
                     )
                 } else {
+                    self.warm_prefix();
                     format!("System prompt reloaded {state}.")
                 }
             }
@@ -354,19 +355,12 @@ impl App {
             self.conversation.len() - cut
         )));
 
-        let request = ChatRequest {
-            model: self.active_model.clone(),
-            messages: compact::summary_request(&self.conversation, focus.as_deref()),
-            stream: true,
-            tools: Some(self.all_tool_definitions()),
-            think: true,
-            max_tokens: Some(cfg.summary_max_tokens),
-            chat_template_kwargs: (!cfg.summary_thinking)
-                .then(|| serde_json::json!({ "enable_thinking": false })),
-            // Same level as the conversation: it is rendered into the prompt.
-            reasoning_effort: self.effective_thinking().wire().map(str::to_string),
-            reasoning_budget_tokens: self.thinking_budget,
-        };
+        let mut request = self.build_request(
+            compact::summary_request(&self.conversation, focus.as_deref()),
+            Some(cfg.summary_max_tokens),
+        );
+        request.chat_template_kwargs =
+            (!cfg.summary_thinking).then(|| serde_json::json!({ "enable_thinking": false }));
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
         let task = tokio::spawn(async move {
@@ -479,18 +473,64 @@ impl App {
 
     /// Prefill the compacted context once (1 output token) so the prompt
     /// cache holds it and the user's next turn does not pay for it.
-    fn warm_cache(&mut self) {
-        let request = ChatRequest {
+    /// The request every call for this conversation is built from. All that
+    /// is rendered into the prompt (model, tools, reasoning effort) comes from
+    /// here, so warm-ups and summaries share their prefix with normal turns
+    /// and the server's prompt cache can be reused.
+    pub(crate) fn build_request(
+        &self,
+        messages: Vec<Message>,
+        max_tokens: Option<u32>,
+    ) -> ChatRequest {
+        let tools = self.all_tool_definitions();
+        ChatRequest {
             model: self.active_model.clone(),
-            messages: self.conversation.clone(),
+            messages,
             stream: true,
-            tools: Some(self.all_tool_definitions()),
+            tools: (!tools.is_empty()).then_some(tools),
             think: true,
-            max_tokens: Some(1),
+            max_tokens,
             chat_template_kwargs: None,
             reasoning_effort: self.effective_thinking().wire().map(str::to_string),
             reasoning_budget_tokens: self.thinking_budget,
-        };
+        }
+    }
+
+    /// After a compaction: prefill the whole (new, shorter) conversation.
+    fn warm_cache(&mut self) {
+        let request = self.build_request(self.conversation.clone(), Some(1));
+        self.send_warm_up(request, WarmKind::Conversation);
+    }
+
+    /// Prefill what every conversation starts with: the leading system
+    /// messages and the tool list. The server keeps a saved point there, so
+    /// the first reply of a session (or after /clear) reads only the new
+    /// message. Runs only when the conversation has no turns yet.
+    pub fn warm_prefix(&mut self) {
+        let head = compact::head_len(&self.conversation);
+        if self.warming {
+            // The prefix may have changed (e.g. Alt+T cycling): redo it after
+            // the one in flight.
+            self.warm_again = true;
+            return;
+        }
+        if !self.config.context.warm_on_start
+            || self.waiting_for_response
+            || self.compaction.is_some()
+            || head == 0
+            || head < self.conversation.len()
+        {
+            return;
+        }
+        let request = self.build_request(self.conversation[..head].to_vec(), Some(1));
+        self.send_warm_up(request, WarmKind::Prefix);
+    }
+
+    fn send_warm_up(&mut self, request: ChatRequest, kind: WarmKind) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return; // sync unit tests
+        }
+        self.warming = true;
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
         let started = Instant::now();
@@ -504,11 +544,41 @@ impl App {
                 }
             }
             let _ = tx.send(AppEvent::CacheWarmed {
+                kind,
                 secs: started.elapsed().as_secs_f64(),
                 prompt_tokens: prompt,
                 error: res.err().map(|e| e.to_string()),
             });
         });
+    }
+
+    pub fn on_cache_warmed(
+        &mut self,
+        kind: WarmKind,
+        secs: f64,
+        prompt_tokens: Option<u32>,
+        error: Option<String>,
+    ) {
+        self.warming = false;
+        if std::mem::take(&mut self.warm_again) {
+            self.warm_prefix();
+        }
+        let text = match (kind, error, prompt_tokens) {
+            (_, Some(e), _) => format!("Prompt cache warm-up failed: {e}"),
+            (WarmKind::Conversation, None, Some(n)) => {
+                format!("Prompt cache warmed: {n} tokens prefilled in {secs:.0}s.")
+            }
+            (WarmKind::Conversation, None, None) => format!("Prompt cache warmed in {secs:.0}s."),
+            // Already cached (e.g. after /clear): nothing worth saying.
+            (WarmKind::Prefix, None, _) if secs < 2.0 => return,
+            (WarmKind::Prefix, None, n) => format!(
+                "Prompt cache warmed: system prompt + tools{} in {secs:.0}s; the first reply \
+                 only reads your message.",
+                n.map(|n| format!(" ({} tokens)", short(u64::from(n))))
+                    .unwrap_or_default()
+            ),
+        };
+        self.messages.push(ChatEntry::System(text));
     }
 
     /// Called periodically; compacts when the session has been idle long enough.
@@ -1007,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn system_reload_inserts_replaces_and_removes() {
+    fn system_reload_fills_and_empties_the_first_slot() {
         let global = dirs::config_dir().map(|d| d.join("llama-chat").join("SYSTEM.md"));
         if global.as_ref().is_some_and(|g| g.exists()) {
             return; // a real global SYSTEM.md would change the expectations
@@ -1017,9 +1087,11 @@ mod tests {
         app.project_dir = tmp.path().to_path_buf();
         app.conversation.clear();
         app.system_prompt_path = None;
-        // A project rule (CLAUDE.md) sits first when there is no SYSTEM.md.
+        // Slot 0 (empty: no SYSTEM.md) and a project rule (CLAUDE.md).
+        push(&mut app, "system", 0);
+        app.conversation[0].content = Some(String::new());
         push(&mut app, "system", 10);
-        let rule = app.conversation[0].content.clone();
+        let rule = app.conversation[1].content.clone();
 
         let file = tmp.path().join("SYSTEM.md");
         std::fs::write(&file, "v1 in {{cwd}}").unwrap();
@@ -1042,11 +1114,39 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         app.handle_system_command(Some("reload"));
         assert!(app.system_prompt_path.is_none());
-        assert_eq!(app.conversation.len(), 1);
-        assert_eq!(app.conversation[0].content, rule, "rule message kept");
+        assert_eq!(app.conversation.len(), 2, "the slot stays, emptied");
+        assert_eq!(app.conversation[0].content.as_deref(), Some(""));
+        assert_eq!(app.conversation[1].content, rule, "rule message kept");
         assert!(
             app.handle_system_command(Some("show"))
                 .starts_with("No system prompt")
         );
+    }
+
+    #[test]
+    fn warm_up_request_is_a_prefix_of_the_first_turn() {
+        let mut app = app_with(|_| {});
+        let head = compact::head_len(&app.conversation);
+        assert!(head >= 1, "slot 0 is always a system message");
+        let warm = app.build_request(app.conversation[..head].to_vec(), Some(1));
+        push(&mut app, "user", 20);
+        let turn = app.build_request(app.conversation.clone(), None);
+        let ser = |r: &ChatRequest| {
+            (
+                serde_json::to_string(&r.tools).unwrap(),
+                r.model.clone(),
+                r.reasoning_effort.clone(),
+                r.chat_template_kwargs.clone(),
+            )
+        };
+        assert_eq!(
+            ser(&warm),
+            ser(&turn),
+            "everything rendered into the prompt matches"
+        );
+        let w = serde_json::to_value(&warm.messages).unwrap();
+        let t = serde_json::to_value(&turn.messages[..head]).unwrap();
+        assert_eq!(w, t, "warm-up messages are the turn's leading messages");
+        assert_eq!(turn.messages[head].role, "user");
     }
 }

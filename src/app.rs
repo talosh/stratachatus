@@ -62,6 +62,10 @@ pub struct App {
     pub schedule_queue: Vec<crate::schedule::Entry>,
     /// Due `interrupt` messages for the next request.
     pub schedule_inject: Vec<crate::schedule::Entry>,
+    /// A warm-up request is in flight.
+    pub warming: bool,
+    /// The prefix changed while a warm-up was in flight.
+    pub warm_again: bool,
     /// MCP tools from servers with `alwaysLoadTools: true` (never deferred).
     pub mcp_always_loaded: std::collections::HashSet<String>,
     pub event_tx: mpsc::UnboundedSender<AppEvent>,
@@ -100,7 +104,7 @@ pub struct App {
     /// Thinking level sent as reasoning_effort, and the optional budget.
     pub thinking_level: crate::thinking::Level,
     pub thinking_budget: Option<u32>,
-    /// SYSTEM.md in use; when Some, it is conversation[0].
+    /// SYSTEM.md in use (conversation[0] holds its text; empty when None).
     pub system_prompt_path: Option<PathBuf>,
     /// `ultrathink` in the current user turn: max level until the next one.
     pub turn_ultrathink: bool,
@@ -225,17 +229,19 @@ impl App {
         // Base system prompt: <project>/SYSTEM.md, else
         // ~/.config/llama-chat/SYSTEM.md, else none (the model starts clean).
         let config_root = dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config"));
-        let mut system_prompt_path = None;
-        if let Some(loaded) = crate::system_prompt::load(&project_dir, &config_root) {
-            system_prompt_path = Some(loaded.path);
-            conversation.push(Message {
-                role: "system".into(),
-                content: Some(loaded.text),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            });
-        }
+        // conversation[0] is always this slot: with no SYSTEM.md it is empty
+        // (the model gets no instructions), but it gives every conversation
+        // the same first message, which the prompt-cache warm-up needs
+        // (strata rejects a request with no messages).
+        let loaded = crate::system_prompt::load(&project_dir, &config_root);
+        let system_prompt_path = loaded.as_ref().map(|l| l.path.clone());
+        conversation.push(Message {
+            role: "system".into(),
+            content: Some(loaded.map(|l| l.text).unwrap_or_default()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
 
         // Load repository rules from standard files, in priority order.
         // Each file's content is injected as a system message so the model
@@ -309,6 +315,8 @@ impl App {
             scheduler: None,
             schedule_queue: Vec::new(),
             schedule_inject: Vec::new(),
+            warming: false,
+            warm_again: false,
             mcp_always_loaded: Default::default(),
             event_tx,
             pending_tool_calls: Vec::new(),
@@ -359,7 +367,10 @@ impl App {
         if items.is_empty() {
             return None;
         }
-        let mut s = String::from("<memory>\n");
+        let mut s = String::from(
+            "<memory>\nNotes recalled from earlier sessions (they may not be relevant to this \
+             message):\n",
+        );
         for it in items {
             let scope = match it.scope {
                 crate::memory::Scope::Global => "global",
@@ -572,7 +583,11 @@ impl App {
             ));
         }
 
-        // Inject retrieved memories before the user turn
+        // Retrieved memories go in front of the user's text, inside the user
+        // turn: as a separate system message they could end up first in the
+        // conversation, above the tool list, and change the prompt's cached
+        // start every session.
+        let mut recalled: Option<String> = None;
         if let Some(ref svc) = self.memory {
             let svc_cloned = svc.clone();
             let q = input.clone();
@@ -590,21 +605,17 @@ impl App {
                     .flatten()
                 })
             });
-            if let Some(block) = block_opt {
-                self.conversation.push(crate::api::types::Message {
-                    role: "system".into(),
-                    content: Some(block),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                });
-            }
+            recalled = block_opt;
         }
 
         self.messages.push(shown);
+        let content = match recalled {
+            Some(block) => format!("{}\n\n{input}", block.trim_end()),
+            None => input.clone(),
+        };
         self.conversation.push(Message {
             role: "user".into(),
-            content: Some(input.clone()),
+            content: Some(content),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
@@ -701,6 +712,7 @@ impl App {
                 }
                 self.messages
                     .push(ChatEntry::System("Conversation cleared.".into()));
+                self.warm_prefix();
             }
             "/schedule" => {
                 let text = self.handle_schedule_command(arg);
@@ -748,6 +760,7 @@ impl App {
                     self.refresh_context_limit();
                     self.messages
                         .push(ChatEntry::System(format!("Switched to model: {model}")));
+                    self.warm_prefix();
                 } else {
                     self.messages.push(ChatEntry::System(format!(
                         "Current model: {}. Fetching available models...",
@@ -1121,23 +1134,7 @@ impl App {
     pub(crate) fn start_streaming(&mut self) {
         self.waiting_for_response = true;
         self.streaming_token_count = 0;
-        let tool_defs = self.all_tool_definitions();
-
-        let request = ChatRequest {
-            model: self.active_model.clone(),
-            messages: self.conversation.clone(),
-            stream: true,
-            tools: if tool_defs.is_empty() {
-                None
-            } else {
-                Some(tool_defs)
-            },
-            think: true,
-            max_tokens: None,
-            chat_template_kwargs: None,
-            reasoning_effort: self.effective_thinking().wire().map(str::to_string),
-            reasoning_budget_tokens: self.thinking_budget,
-        };
+        let request = self.build_request(self.conversation.clone(), None);
 
         let tx = self.event_tx.clone();
         let client_server = self.api_client.server().clone();

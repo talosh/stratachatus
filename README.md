@@ -283,6 +283,23 @@ The context window size is read from the server (`/v1/models`, then `/props`).
 On slow-prefill hardware prefer `compact_at_tokens` over a fraction of a very
 large window.
 
+### Prompt-cache warm-up
+
+The tool list and the system messages make up the first ~1.4k tokens of every
+request. At startup (after MCP servers connect), after `/clear`, and after a
+`/system reload`, `/think` or `/model` change on an empty conversation,
+llama-chat sends a 1-token request with just those messages and the tools, in
+the background while you type. The server keeps a saved point at its end, so
+the first reply only reads your message (strata: ~1 s instead of ~15 s; it can
+only resume from such saved points, not from a shared start of a different
+conversation). Disable with `[context] warm_on_start = false`.
+
+For this to work every request starts the same way: the first message is
+always the system-prompt slot (empty when there is no SYSTEM.md, so the model
+still gets no instructions), and recalled memories are placed in the user
+turn, labelled as notes from earlier sessions, instead of as a system message
+that could end up above the tool list.
+
 ### Thinking
 
 Reasoning streamed in `reasoning_content` (strata, llama.cpp, vLLM) or

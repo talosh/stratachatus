@@ -251,6 +251,9 @@ impl App {
                     );
                 }
                 self.messages.push(ChatEntry::System(msg));
+                if late {
+                    self.warm_prefix(); // tool list changed; only if no turns yet
+                }
             }
             crate::event::AppEvent::McpError { server_name, error } => {
                 self.messages.push(ChatEntry::System(format!(

@@ -185,6 +185,9 @@ async fn main() -> Result<()> {
         }
         app.scheduler = Some(sched);
     }
+    // Tool list and system messages are final now: prefill them while the
+    // user types the first message ([context] warm_on_start).
+    app.warm_prefix();
     if let Some(note) = crate::app_tools::project_mcp_notice(&project_dir, &mcp_config) {
         app.messages.push(app::ChatEntry::System(note));
     }
@@ -401,18 +404,12 @@ async fn main() -> Result<()> {
                     app.finish_compaction(outcome);
                 }
                 AppEvent::CacheWarmed {
+                    kind,
                     secs,
                     prompt_tokens,
                     error,
                 } => {
-                    let text = match (error, prompt_tokens) {
-                        (Some(e), _) => format!("Cache warm-up failed: {e}"),
-                        (None, Some(n)) => {
-                            format!("Prompt cache warmed: {n} tokens prefilled in {secs:.0}s.")
-                        }
-                        (None, None) => format!("Prompt cache warmed in {secs:.0}s."),
-                    };
-                    app.messages.push(app::ChatEntry::System(text));
+                    app.on_cache_warmed(kind, secs, prompt_tokens, error);
                 }
                 AppEvent::IdleTick => {
                     app.maybe_idle_compact();
