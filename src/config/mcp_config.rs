@@ -7,12 +7,39 @@ pub struct McpConfig {
     pub mcp_servers: HashMap<String, McpServerEntry>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+/// One server in mcp.json. Key names follow Claude Code / Qwen Code, so a
+/// block from ~/.qwen/settings.json can be pasted unchanged (unknown keys
+/// are ignored).
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct McpServerEntry {
     pub command: Option<String>,
     pub args: Option<Vec<String>>,
     pub url: Option<String>,
     pub transport: Option<String>,
+    /// Extra environment for a stdio server.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Working directory for a stdio server.
+    pub cwd: Option<String>,
+    /// Extra HTTP headers (e.g. Authorization) for url servers.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Per-request timeout in milliseconds (default 60000).
+    pub timeout: Option<u64>,
+    /// Only these tools (server-side names).
+    pub include_tools: Option<Vec<String>>,
+    /// All tools except these.
+    #[serde(default)]
+    pub exclude_tools: Vec<String>,
+    /// Run this server's tools without asking.
+    #[serde(default)]
+    pub trust: bool,
+    /// Send this server's tools in full instead of deferring them.
+    #[serde(default)]
+    pub always_load_tools: bool,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl McpServerEntry {
@@ -27,6 +54,20 @@ impl McpServerEntry {
             return "streamable-http";
         }
         "unknown"
+    }
+}
+
+impl McpServerEntry {
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout.unwrap_or(60_000).max(1_000))
+    }
+
+    /// Whether a server-side tool name passes include/exclude.
+    pub fn wants_tool(&self, tool: &str) -> bool {
+        self.include_tools
+            .as_ref()
+            .is_none_or(|inc| inc.iter().any(|t| t == tool))
+            && !self.exclude_tools.iter().any(|t| t == tool)
     }
 }
 
@@ -77,6 +118,24 @@ mod tests {
     }
 
     #[test]
+    fn qwen_block_parses() {
+        let json = r#"{"mcpServers": {"searxng": {
+            "command": "/usr/bin/node", "args": ["/x/cli.js"],
+            "env": {"SEARXNG_URL": "http://127.0.0.1:8888"},
+            "timeout": 30000, "includeTools": ["searxng_web_search", "web_url_read"],
+            "alwaysLoadTools": true, "trust": true, "unknownKey": 1}}}"#;
+        let c: McpConfig = serde_json::from_str(json).unwrap();
+        let e = &c.mcp_servers["searxng"];
+        assert_eq!(e.env["SEARXNG_URL"], "http://127.0.0.1:8888");
+        assert_eq!(e.timeout().as_secs(), 30);
+        assert!(e.always_load_tools && e.trust && !e.disabled);
+        assert!(e.wants_tool("web_url_read"));
+        assert!(!e.wants_tool("searxng_instance_info"));
+        let ex = McpServerEntry { exclude_tools: vec!["b".into()], ..Default::default() };
+        assert!(ex.wants_tool("a") && !ex.wants_tool("b"));
+    }
+
+    #[test]
     fn empty_json_is_ok() {
         let config: McpConfig = serde_json::from_str("{}").unwrap();
         assert!(config.mcp_servers.is_empty());
@@ -110,6 +169,7 @@ mod tests {
             args: None,
             url: Some("http://example.com".into()),
             transport: Some("sse".into()),
+            ..Default::default()
         };
         // Explicit transport overrides auto-detection
         assert_eq!(entry.detected_transport(), "sse");
@@ -122,6 +182,7 @@ mod tests {
             args: Some(vec!["-y".into(), "server".into()]),
             url: None,
             transport: None,
+            ..Default::default()
         };
         assert_eq!(entry.detected_transport(), "stdio");
     }
@@ -133,6 +194,7 @@ mod tests {
             args: None,
             url: Some("http://example.com/mcp".into()),
             transport: None,
+            ..Default::default()
         };
         assert_eq!(entry.detected_transport(), "streamable-http");
     }
@@ -144,6 +206,7 @@ mod tests {
             args: None,
             url: None,
             transport: None,
+            ..Default::default()
         };
         assert_eq!(entry.detected_transport(), "unknown");
     }
