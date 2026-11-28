@@ -13,7 +13,8 @@ use crate::config::settings::AppConfig;
 use crate::config::theme::Theme;
 use crate::event::AppEvent;
 use crate::mcp::McpServer;
-use crate::skills::{self, Skill};
+use crate::app_skills::skills_user_dir;
+use crate::skills::{self, SkillSet};
 use crate::tools::ToolRegistry;
 use crate::tools::background::{BackgroundTaskManager, BgCancelTool, BgRunTool, BgStatusTool};
 use crate::tools::filesystem::{
@@ -50,7 +51,10 @@ pub struct App {
     pub api_client: ApiClient,
     pub tool_registry: ToolRegistry,
     pub permissions: PermissionManager,
-    pub skills: HashMap<String, Skill>,
+    pub skills: SkillSet,
+    /// Skills added/changed/removed since the list in the prompt was made;
+    /// told to the model with the next tool result or user message.
+    pub skills_notice: Option<String>,
     pub mcp_servers: HashMap<String, Arc<Mutex<McpServer>>>,
     pub mcp_tool_defs: Vec<ToolDefinition>,
     pub mcp_tool_map: HashMap<String, (String, String)>,
@@ -217,12 +221,11 @@ impl App {
 
         let permissions = PermissionManager::load(&project_dir);
 
-        let global_skills_dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("~/.config"))
-            .join("llama-chat/skills");
-        let project_skills_dir = project_dir.join(".llama-chat/skills");
-        let skills =
-            skills::load_all_skills(&global_skills_dir, &project_skills_dir).unwrap_or_default();
+        let skills = SkillSet::load(skills::search_dirs(
+            dirs::home_dir().as_deref(),
+            &dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config")),
+            &project_dir,
+        ));
 
         let mut conversation = Vec::new();
 
@@ -278,6 +281,20 @@ impl App {
                 reasoning_content: None,
             });
         }
+        // The skills list is the last system message (see refresh_skills_section).
+        if config.skills.list_in_prompt {
+            conversation.push(Message {
+                role: "system".into(),
+                content: Some(skills::prompt_section(
+                    &skills,
+                    &project_dir,
+                    &skills_user_dir(),
+                )),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
 
         let thinking_level = config
             .defaults
@@ -308,6 +325,7 @@ impl App {
             tool_registry,
             permissions,
             skills,
+            skills_notice: None,
             mcp_servers: HashMap::new(),
             mcp_tool_defs: Vec::new(),
             mcp_tool_map: HashMap::new(),
@@ -609,10 +627,14 @@ impl App {
         }
 
         self.messages.push(shown);
-        let content = match recalled {
+        let mut content = match recalled {
             Some(block) => format!("{}\n\n{input}", block.trim_end()),
             None => input.clone(),
         };
+        self.skills_poll_with(false);
+        if let Some(note) = self.skills_notice.take() {
+            content = format!("{note}\n\n{content}");
+        }
         self.conversation.push(Message {
             role: "user".into(),
             content: Some(content),
@@ -712,6 +734,8 @@ impl App {
                 }
                 self.messages
                     .push(ChatEntry::System("Conversation cleared.".into()));
+                self.skills.reload_if_changed();
+                self.refresh_skills_section();
                 self.warm_prefix();
             }
             "/schedule" => {
@@ -861,18 +885,8 @@ impl App {
                 self.messages.push(ChatEntry::System(lines.join("\n")));
             }
             "/skills" => {
-                if self.skills.is_empty() {
-                    self.messages
-                        .push(ChatEntry::System("No skills loaded.".into()));
-                } else {
-                    let list: Vec<String> = self
-                        .skills
-                        .values()
-                        .map(|s| format!("  /{} — {}", s.name, s.description))
-                        .collect();
-                    self.messages
-                        .push(ChatEntry::System(format!("Skills:\n{}", list.join("\n"))));
-                }
+                let text = self.skills_report();
+                self.messages.push(ChatEntry::System(text));
             }
             "/init" => {
                 let agents_path = self.project_dir.join("AGENTS.md");
@@ -912,7 +926,12 @@ impl App {
             }
             other => {
                 let skill_name = other.strip_prefix('/').unwrap_or(other);
-                if let Some(skill) = self.skills.get(skill_name) {
+                if let Some(skill) = self
+                    .skills
+                    .skills
+                    .get(skill_name)
+                    .filter(|s| s.user_invocable)
+                {
                     self.conversation.push(Message {
                         role: "system".into(),
                         content: Some(skill.content.clone()),
@@ -1700,6 +1719,13 @@ impl App {
             ));
         }
 
+        // A skill the model just wrote (or one changed on disk) is announced
+        // right away, so it can use it in the same turn.
+        self.skills_poll_with(false);
+        if let Some(note) = self.skills_notice.take() {
+            content.push_str(&format!("\n\n{note}"));
+        }
+
         self.conversation.push(Message {
             role: "tool".into(),
             content: Some(content),
@@ -2460,21 +2486,17 @@ mod app_tests {
     #[test]
     fn slash_skills_empty() {
         let mut app = test_app();
-        app.skills.clear();
+        app.skills.skills.clear();
         app.handle_slash_command("/skills");
-        assert!(matches!(&app.messages[0], ChatEntry::System(s) if s.contains("No skills loaded")));
+        assert!(matches!(&app.messages[0], ChatEntry::System(s) if s.contains("Skills:\n  none")));
     }
 
     #[test]
     fn slash_skills_with_entries() {
         let mut app = test_app();
-        app.skills.insert(
+        app.skills.skills.insert(
             "review".into(),
-            crate::skills::Skill {
-                name: "review".into(),
-                description: "Review code".into(),
-                content: "Review content".into(),
-            },
+crate::skills::Skill::inline("review", "Review code", "Review content"),
         );
         app.handle_slash_command("/skills");
         match &app.messages[0] {
@@ -2498,13 +2520,9 @@ mod app_tests {
     #[test]
     fn slash_skill_activation() {
         let mut app = test_app();
-        app.skills.insert(
+        app.skills.skills.insert(
             "review".into(),
-            crate::skills::Skill {
-                name: "review".into(),
-                description: "Review code".into(),
-                content: "Review the code carefully.".into(),
-            },
+crate::skills::Skill::inline("review", "Review code", "Review the code carefully."),
         );
         app.handle_slash_command("/review");
 

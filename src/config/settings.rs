@@ -21,6 +21,8 @@ pub struct AppConfig {
     pub research: ResearchConfig,
     #[serde(default)]
     pub tools: ToolsConfig,
+    #[serde(default)]
+    pub skills: SkillsConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -185,6 +187,23 @@ impl Default for ToolsConfig {
                 .map(String::from)
                 .to_vec(),
             defer_mcp: true,
+        }
+    }
+}
+
+/// `[skills]`: SKILL.md folders (see `crate::skills` for where they live).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct SkillsConfig {
+    /// Tell the model which skills exist (name, description, path) and how
+    /// to add one. Off: skills only run when you type /name.
+    pub list_in_prompt: bool,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            list_in_prompt: true,
         }
     }
 }
@@ -404,6 +423,7 @@ impl Default for AppConfig {
             background: BackgroundConfig::default(),
             context: ContextConfig::default(),
             web: WebConfig::default(),
+            skills: SkillsConfig::default(),
             research: ResearchConfig::default(),
             tools: ToolsConfig::default(),
         }

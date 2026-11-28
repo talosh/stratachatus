@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod app_context;
 mod app_schedule;
+mod app_skills;
 mod app_tools;
 mod compact;
 mod config;
@@ -414,6 +415,7 @@ async fn main() -> Result<()> {
                 AppEvent::IdleTick => {
                     app.maybe_idle_compact();
                     app.schedule_tick();
+                    app.skills_poll();
                 }
                 AppEvent::Paste(text) => {
                     app.last_activity = std::time::Instant::now();

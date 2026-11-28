@@ -36,7 +36,7 @@ gemma4:latest: Done — wrote a hello world program to /tmp/hello.rs.
 - **MCP support** — stdio, SSE, and streamable HTTP transports with auto-detection
 - **Thinking mode** — parses `<think>` tags with pretty-printed, collapsible blocks and distinct visual styling
 - **Permissions** — one policy for every caller (see Tools); allow/deny/save-always/pattern prompts; `--yolo` to skip all prompts
-- **Skills** — markdown files with frontmatter, global (`~/.config/llama-chat/skills/`) and per-project (`.llama-chat/skills/`)
+- **Skills** — Agent Skills format (`<name>/SKILL.md` plus scripts), project (`.agents/skills/`) and global (`~/.config/llama-chat/skills/`); the model uses them and can write new ones
 - **Project context** — loads CLAUDE.md, AGENTS.md, Cursor `.cursor/rules/*.mdc`, and `.llama-chat/context.md` as system prompts
 - **Themes** — dark/light presets with per-color hex overrides including thinking-specific colors
 - **Memory** — long-term memory with automatic conversation archival, hybrid FTS + vector search, and LLM-based extraction
@@ -432,14 +432,56 @@ Placeholders: `{{cwd}}`, `{{date}}`, `{{os}}`, `{{shell}}`.
 cache starts at the system prompt, so a reload in a long conversation costs
 one full re-read.
 
+### Skills
+
+A skill is a folder with a `SKILL.md`, in the
+[Agent Skills](https://agentskills.io) format used by Claude Code, Codex and
+others, plus any scripts or reference files it needs:
+
+```markdown
+---
+name: line-count
+description: Count lines in the .txt files in this project.
+---
+Run `python3 .agents/skills/line-count/scripts/count.py` and report its output.
+```
+
+Folders, later ones winning when two skills share a name:
+
+| Folder | Use |
+|---|---|
+| `~/.agents/skills/` | shared with other agent tools |
+| `~/.config/llama-chat/skills/` | all projects |
+| `.llama-chat/skills/` | older location (flat `<name>.md` files still work) |
+| `.claude/skills/` | skills written for Claude Code |
+| `.agents/skills/` | this project |
+
+The model gets a short system message listing each skill's name,
+description and path, plus where to write new ones. When a task matches, it
+reads the `SKILL.md` with `read_file` and runs the scripts with `shell`, which
+asks as usual. It can add or change a skill by writing the files. Edits are
+picked up within seconds. A change mid-conversation is announced with the
+next tool result or message, and the list itself is rebuilt at `/clear` and
+at the next session, so the cached prompt start stays the same.
+
+You can also run a skill yourself with `/name`. In the frontmatter,
+`disable-model-invocation: true` keeps a skill out of the model's list, and
+`user-invocable: false` hides it from `/name`. `/skills` lists skills and
+folders. To leave the model's prompt without the list:
+
+```toml
+[skills]
+list_in_prompt = false
+```
+
 ### Per-Project Config
 
 ```
 SYSTEM.md              # system prompt (overrides ~/.config/llama-chat/SYSTEM.md)
+.agents/skills/        # project skills: <name>/SKILL.md (+ scripts)
 .llama-chat/
 ├── permissions.json   # saved allow rules
-├── context.md         # project rules (extra system message)
-└── skills/            # project-specific skills
+└── context.md         # project rules (extra system message)
 ```
 
 The app also reads `CLAUDE.md`, `AGENTS.md`, and `.cursor/rules/*.mdc` from the project root for compatibility with other AI tools.
