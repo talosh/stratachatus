@@ -45,6 +45,15 @@ pub struct App {
     /// waits for it (up to `memory.extraction_timeout_secs`) before exiting.
     pub exit_task: Option<tokio::task::JoinHandle<()>>,
     pub show_thinking: bool,
+    /// Prompt view: system messages, tools and hidden message parts in the log.
+    pub show_prompt: bool,
+    /// First chat-log line shown; None = follow new output at the bottom.
+    pub scroll_top: Option<usize>,
+    /// Set by the renderer: the largest useful scroll_top and the log height.
+    pub chat_max_scroll: std::cell::Cell<usize>,
+    pub chat_view_height: std::cell::Cell<usize>,
+    /// Mouse capture on (wheel scrolls the log); /mouse toggles it.
+    pub mouse_scroll: bool,
 
     pub config: AppConfig,
     pub theme: Theme,
@@ -162,6 +171,9 @@ pub enum ChatEntry {
     },
     ToolOutput(String),
     System(String),
+    /// Sent to the model but not normally shown (recalled memories, skill
+    /// notes, full tool results); visible in the prompt view.
+    Hidden(String),
     SubagentOutput {
         index: usize,
         text: String,
@@ -319,6 +331,11 @@ impl App {
             should_quit: false,
             exit_task: None,
             show_thinking: config.defaults.show_thinking,
+            show_prompt: config.defaults.show_prompt,
+            scroll_top: None,
+            chat_max_scroll: Default::default(),
+            chat_view_height: Default::default(),
+            mouse_scroll: config.defaults.mouse_scroll,
             config,
             theme,
             api_client,
@@ -536,6 +553,7 @@ impl App {
             return;
         }
         self.input_buffer.clear();
+        self.scroll_top = None;
         self.input_cursor = 0;
         self.history.push(&input);
 
@@ -634,6 +652,14 @@ impl App {
         self.skills_poll_with(false);
         if let Some(note) = self.skills_notice.take() {
             content = format!("{note}\n\n{content}");
+        }
+        if let Some(extra) = content.strip_suffix(input.as_str())
+            && !extra.trim().is_empty()
+        {
+            self.messages.push(ChatEntry::Hidden(format!(
+                "also sent with this message:\n{}",
+                extra.trim_end()
+            )));
         }
         self.conversation.push(Message {
             role: "user".into(),
@@ -909,6 +935,12 @@ impl App {
                     self.request_next();
                 }
             }
+            "/prompt" => {
+                self.toggle_prompt_view();
+            }
+            "/mouse" => {
+                self.toggle_mouse_scroll();
+            }
             "/thinking" => {
                 self.show_thinking = !self.show_thinking;
                 let status = if self.show_thinking {
@@ -921,7 +953,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /schedule [run NAME|pause|resume|reload] — scheduled messages (SCHEDULE.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /prompt        — toggle prompt view: system messages, tools, hidden parts\n  /mouse         — toggle mouse-wheel scrolling (off: plain text selection)\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /schedule [run NAME|pause|resume|reload] — scheduled messages (SCHEDULE.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  Alt+P           — toggle prompt view · wheel or PgUp/PgDn/Home/End scroll the log\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
                 ));
             }
             other => {
@@ -943,6 +975,8 @@ impl App {
                         "Skill '{}' activated.",
                         skill.name
                     )));
+                    self.messages
+                        .push(ChatEntry::Hidden(format!("system message:\n{}", skill.content)));
                 } else {
                     self.messages
                         .push(ChatEntry::System(format!("Unknown command: {other}")));
@@ -1724,6 +1758,13 @@ impl App {
         self.skills_poll_with(false);
         if let Some(note) = self.skills_notice.take() {
             content.push_str(&format!("\n\n{note}"));
+        }
+
+        if content != display {
+            self.messages.push(ChatEntry::Hidden(format!(
+                "tool result as sent to the model ({} lines):\n{content}",
+                content.lines().count()
+            )));
         }
 
         self.conversation.push(Message {
@@ -2536,7 +2577,11 @@ crate::skills::Skill::inline("review", "Review code", "Review the code carefully
 
         // User should see activation message
         assert!(
-            matches!(&app.messages.last().unwrap(), ChatEntry::System(s) if s.contains("activated"))
+            matches!(&app.messages[app.messages.len() - 2], ChatEntry::System(s) if s.contains("activated"))
+        );
+        // ...and the prompt view the text the model got.
+        assert!(
+            matches!(app.messages.last().unwrap(), ChatEntry::Hidden(s) if s.contains("Review the code carefully."))
         );
     }
 

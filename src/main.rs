@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod app_context;
+mod app_prompt_view;
 mod app_schedule;
 mod app_skills;
 mod app_tools;
@@ -26,7 +27,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use crossterm::{
     event::{
-        self as ct_event, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyModifiers,
+        self as ct_event, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+        EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -198,6 +200,9 @@ async fn main() -> Result<()> {
     // Bracketed paste: a paste arrives as one Event::Paste instead of key
     // presses, so its newlines do not submit it line by line.
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    if app.mouse_scroll {
+        execute!(stdout, EnableMouseCapture)?;
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -220,6 +225,12 @@ async fn main() -> Result<()> {
                         Event::Key(key) => input_tx.send(AppEvent::Key(key)),
                         Event::Resize(_, _) => input_tx.send(AppEvent::Resize),
                         Event::Paste(text) => input_tx.send(AppEvent::Paste(text)),
+                        // Wheel only; clicks and motion are dropped here.
+                        Event::Mouse(m) => match m.kind {
+                            MouseEventKind::ScrollUp => input_tx.send(AppEvent::Scroll(-3)),
+                            MouseEventKind::ScrollDown => input_tx.send(AppEvent::Scroll(3)),
+                            _ => Ok(()),
+                        },
                         _ => Ok(()),
                     };
                     if sent.is_err() {
@@ -290,7 +301,33 @@ async fn main() -> Result<()> {
             match event {
                 AppEvent::Key(key) => {
                     app.last_activity = std::time::Instant::now();
-                    if app.pattern_input.is_some() {
+                    // Scrolling and the prompt view work in every state.
+                    let alt = key.modifiers.contains(KeyModifiers::ALT);
+                    let handled = match key.code {
+                        KeyCode::PageUp => {
+                            app.scroll_page(true);
+                            true
+                        }
+                        KeyCode::PageDown => {
+                            app.scroll_page(false);
+                            true
+                        }
+                        KeyCode::Home if app.input_buffer.is_empty() => {
+                            app.scroll_to(true);
+                            true
+                        }
+                        KeyCode::End if app.input_buffer.is_empty() => {
+                            app.scroll_to(false);
+                            true
+                        }
+                        KeyCode::Char('p' | 'P') if alt => {
+                            app.toggle_prompt_view();
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                    } else if app.pattern_input.is_some() {
                         match key.code {
                             KeyCode::Enter => {
                                 app.handle_pattern_submit();
@@ -421,6 +458,9 @@ async fn main() -> Result<()> {
                     app.last_activity = std::time::Instant::now();
                     app.paste(&text);
                 }
+                AppEvent::Scroll(lines) => {
+                    app.scroll_lines(lines);
+                }
                 AppEvent::Resize => {
                     // Redraw with new dimensions happens at top of loop
                 }
@@ -549,6 +589,7 @@ async fn main() -> Result<()> {
     execute!(
         terminal.backend_mut(),
         DisableBracketedPaste,
+        DisableMouseCapture,
         LeaveAlternateScreen
     )?;
     terminal.show_cursor()?;

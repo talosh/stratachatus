@@ -110,8 +110,52 @@ fn get_collapsed_preview(content: &str, max_len: usize) -> String {
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
 
+    if app.show_prompt {
+        lines.push(Line::from(Span::styled(
+            "━━ Prompt: what the model receives at the start of every request (/prompt or Alt+P to hide) ━━",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for sec in app.prompt_sections() {
+            lines.push(Line::from(Span::styled(
+                format!("── {} ──", sec.title),
+                Style::default().fg(theme.tool_name).add_modifier(Modifier::BOLD),
+            )));
+            if sec.body.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "(empty)",
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            for l in sec.body.lines() {
+                lines.push(Line::from(Span::styled(
+                    l.to_string(),
+                    Style::default().fg(theme.muted),
+                )));
+            }
+        }
+        lines.push(Line::from(Span::styled(
+            "━━ end of prompt start; the conversation follows ━━",
+            Style::default().fg(theme.accent),
+        )));
+        lines.push(Line::raw(""));
+    }
+
     for entry in &app.messages {
         match entry {
+            ChatEntry::Hidden(text) => {
+                if !app.show_prompt {
+                    continue;
+                }
+                for l in text.lines() {
+                    lines.push(Line::from(vec![
+                        Span::styled("⇢ ", Style::default().fg(theme.accent)),
+                        Span::styled(l.to_string(), Style::default().fg(theme.muted)),
+                    ]));
+                }
+                lines.push(Line::raw(""));
+            }
             ChatEntry::User(text) => {
                 for (i, line) in text.lines().enumerate() {
                     if i == 0 {
@@ -402,11 +446,25 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .wrap(Wrap { trim: false });
 
     let total_visual_lines = chat.line_count(area.width);
-    let scroll = if total_visual_lines > visible_height {
-        (total_visual_lines - visible_height) as u16
-    } else {
-        0
-    };
+    let max_scroll = total_visual_lines.saturating_sub(visible_height);
+    app.chat_max_scroll.set(max_scroll);
+    app.chat_view_height.set(visible_height);
+    let top = app.scroll_top.unwrap_or(max_scroll).min(max_scroll);
+    let back = max_scroll - top;
+    let scroll = top.min(u16::MAX as usize) as u16;
 
+    let chat = if back > 0 {
+        chat.block(
+            Block::default()
+                .borders(Borders::TOP | Borders::BOTTOM)
+                .border_style(Style::default().fg(theme.border))
+                .title_bottom(Span::styled(
+                    format!(" ↓ {back} more lines · PgDn / End "),
+                    Style::default().fg(theme.accent),
+                )),
+        )
+    } else {
+        chat
+    };
     f.render_widget(chat.scroll((scroll, 0)), area);
 }

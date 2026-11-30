@@ -40,6 +40,13 @@ pub struct DefaultsConfig {
     pub model: String,
     #[serde(default = "default_show_thinking")]
     pub show_thinking: bool,
+    /// Start with the prompt view on (system messages and tools in the log).
+    #[serde(default)]
+    pub show_prompt: bool,
+    /// Scroll the chat log with the mouse wheel. While on, select text with
+    /// Shift+drag (Option+drag in iTerm2); /mouse toggles it.
+    #[serde(default = "default_true")]
+    pub mouse_scroll: bool,
     /// Thinking level at start: default, off, low, medium, high, max.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
@@ -57,6 +64,9 @@ fn default_model() -> String {
 fn default_show_thinking() -> bool {
     true
 }
+fn default_true() -> bool {
+    true
+}
 
 impl Default for DefaultsConfig {
     fn default() -> Self {
@@ -64,6 +74,8 @@ impl Default for DefaultsConfig {
             server: default_server(),
             model: default_model(),
             show_thinking: default_show_thinking(),
+            show_prompt: false,
+            mouse_scroll: true,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
         }

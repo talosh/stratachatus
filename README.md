@@ -215,6 +215,8 @@ llama-chat --yolo   # skip all permission prompts
 | `/tools` | List active tools |
 | `/skills` | List skills |
 | `/thinking` | Toggle thinking display |
+| `/prompt` | Toggle the prompt view (see below) |
+| `/mouse` | Toggle mouse-wheel scrolling |
 | `/init` | Generate AGENTS.md for the project |
 | `/remember <text>` | Save a memory (if memory enabled) |
 | `/forget <id>` | Delete a memory by ID |
@@ -243,6 +245,9 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `Backspace` `Delete`, `Ctrl+W`, `Alt+D`, `Ctrl+U` `Ctrl+K` | Delete char, word back/forward, to line start/end |
 | Paste | Inserted as one block at the cursor (bracketed paste); newlines kept |
 | `Alt+T` | Cycle the thinking level |
+| `Alt+P` | Toggle the prompt view |
+| Mouse wheel, `PgUp` / `PgDn` | Scroll the chat log; it stays put while new output arrives, until you scroll back to the bottom |
+| `Home` / `End` (empty input) | Top / bottom of the chat log |
 | `ultrathink` (in a message) | Max thinking for that turn, including its tool calls |
 | `Ctrl+C` | Cancel a running compaction / Stop generating (when streaming) / Quit (when idle) |
 | `t` | Toggle thinking display |
@@ -251,6 +256,28 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `D` | Deny tool call |
 | `S` | Save always (persist to permissions.json) |
 | `P` | Save a glob pattern |
+
+### Prompt view
+
+`/prompt` or `Alt+P` shows what the model actually receives. The top of the
+log lists every system message at the start of the request (SYSTEM.md, project
+rules, the skills list), each with its size, and then every tool definition
+with its parameters. Further down, parts of messages that the chat normally
+hides are marked with `⇢`: recalled memories and skill notes sent with your
+message, full tool results when the chat shows only their first 30 lines,
+and the text of a skill you run with `/name`. Turning it on jumps to the top;
+`End` goes back to the bottom.
+
+To start with it on:
+
+```toml
+[defaults]
+show_prompt = true
+```
+
+The mouse wheel scrolls the log (`[defaults] mouse_scroll = true`, the
+default). While the mouse is captured, select text with Shift+drag (Option+drag
+in iTerm2), or turn capture off with `/mouse`.
 
 ### Context compaction
 

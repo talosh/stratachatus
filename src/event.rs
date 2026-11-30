@@ -59,6 +59,8 @@ pub enum AppEvent {
     IdleTick,
     /// Bracketed paste from the terminal.
     Paste(String),
+    /// Mouse wheel over the terminal: lines, negative = up (older).
+    Scroll(i32),
     Resize,
     Error(String),
     MemoryStatus {
