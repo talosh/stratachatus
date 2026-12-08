@@ -412,7 +412,7 @@ pub struct Scheduler {
     pub entries: Vec<Entry>,
     pub errors: Vec<String>,
     pub paused: bool,
-    files: Vec<(PathBuf, Option<SystemTime>)>,
+    files: Vec<(PathBuf, Option<Stamp>)>,
     state_path: Option<PathBuf>,
     /// key -> last run (unix seconds)
     last: HashMap<String, i64>,
@@ -421,8 +421,12 @@ pub struct Scheduler {
     loaded_at: DateTime<Local>,
 }
 
-fn mtime(p: &Path) -> Option<SystemTime> {
-    p.metadata().ok()?.modified().ok()
+/// Modification time and size: differs after an edit.
+type Stamp = (SystemTime, u64);
+
+fn stamp_of(p: &Path) -> Option<Stamp> {
+    let m = p.metadata().ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 fn from_unix(s: i64) -> Option<DateTime<Local>> {
@@ -455,7 +459,7 @@ impl Scheduler {
         self.entries.clear();
         self.errors.clear();
         for (path, stamp) in &mut self.files {
-            *stamp = mtime(path);
+            *stamp = stamp_of(path);
             if let Ok(text) = std::fs::read_to_string(&*path) {
                 let (e, err) = parse(&text, path);
                 self.entries.extend(e);
@@ -487,17 +491,18 @@ impl Scheduler {
 
     /// Reload when a file changed (or appeared/disappeared).
     pub fn reload_if_changed(&mut self, now: DateTime<Local>) -> bool {
-        let changed = self.files.iter().any(|(p, stamp)| mtime(p) != *stamp);
+        let changed = self.files.iter().any(|(p, stamp)| stamp_of(p) != *stamp);
         if changed {
-            let before: HashMap<String, String> = self
+            let before: HashMap<String, (String, bool)> = self
                 .entries
                 .iter()
-                .map(|e| (e.key(), e.when_text.clone()))
+                .map(|e| (e.key(), (e.when_text.clone(), e.enabled)))
                 .collect();
             self.reload(now, false);
-            // An entry whose `when` changed gets a fresh next time.
+            // An entry whose `when` changed, or that was switched on, gets a
+            // fresh next time (while off, its old one may have passed).
             for e in &self.entries {
-                if before.get(&e.key()) != Some(&e.when_text) {
+                if before.get(&e.key()) != Some(&(e.when_text.clone(), e.enabled)) {
                     let anchor = self
                         .last
                         .get(&e.key())
@@ -806,5 +811,25 @@ mod tests {
             Some(l("2026-11-27 10:00"))
         );
         assert!(!s.reload_if_changed(l("2026-11-27 08:11")));
+    }
+
+    #[test]
+    fn switching_an_entry_on_does_not_fire_a_run_it_slept_through() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join(FILE_NAME);
+        let write = |on: bool| {
+            let text = format!("## a\n- when: every 1h\n- enabled: {on}\n\nhi\n");
+            std::fs::write(&file, text).unwrap();
+        };
+        write(false);
+        let start = Local::now();
+        let mut s = Scheduler::load(vec![file.clone()], None, start);
+        let later = start + chrono::Duration::minutes(90);
+        assert!(s.take_due(later).is_empty());
+        write(true);
+        assert!(s.reload_if_changed(later));
+        assert!(s.take_due(later).is_empty());
+        let much_later = later + chrono::Duration::minutes(61);
+        assert_eq!(s.take_due(much_later).len(), 1);
     }
 }

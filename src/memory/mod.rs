@@ -9,7 +9,7 @@ mod extract;
 mod retrieval;
 mod schema;
 mod store;
-pub mod vector_ext;
+mod vectors;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +23,10 @@ use crate::config::settings::{AppConfig, ServerConfig};
 use crate::memory::embed::EmbeddingClient;
 use crate::memory::store::{Store, default_paths};
 use crate::memory::types::now;
+use crate::memory::vectors::Table;
+
+/// How long a message waits for its vector before words alone are used.
+const QUERY_EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Unparseable extraction replies before a session is given up on.
 const MAX_BAD_EXTRACTIONS: i64 = 3;
@@ -38,9 +42,9 @@ pub struct MemoryService {
     embed: EmbeddingClient,
     top_n: usize,
     decay_half_life_days: u32,
+    cutoffs: crate::memory::retrieval::Cutoffs,
+    query_prefix: String,
     chunk_limits: crate::memory::chunk::ChunkLimits,
-    #[allow(dead_code)]
-    embedding_dim: i64,
 }
 
 impl MemoryService {
@@ -67,30 +71,12 @@ impl MemoryService {
         let embed = EmbeddingClient::new(server, config.memory.embedding_model.clone())
             .with_max_chars(config.memory.embed_max_chars);
 
-        // Probe the embedding dim once at startup by embedding a trivial string.
-        // Failure here disables memory for the session.
-        let probe = embed.embed(vec!["probe".into()]).await?;
-        let dim = match probe {
-            Some(vs) if !vs.is_empty() && !vs[0].is_empty() => vs[0].len() as i64,
-            _ => return Err(MemoryError::Disabled("embedding probe failed".into())),
-        };
-
         let mut paths: Paths = default_paths(project_dir);
         if let Some(ref g) = config.memory.global_db {
             paths.global_db = g.clone();
         }
-        let global = Arc::new(Store::open(
-            Scope::Global,
-            paths.global_db,
-            &config.memory.embedding_model,
-            dim,
-        )?);
-        let project = Arc::new(Store::open(
-            Scope::Project,
-            paths.project_db,
-            &config.memory.embedding_model,
-            dim,
-        )?);
+        let global = Arc::new(Store::open(Scope::Global, paths.global_db)?);
+        let project = Arc::new(Store::open(Scope::Project, paths.project_db)?);
 
         Ok(Self {
             global,
@@ -98,18 +84,17 @@ impl MemoryService {
             embed,
             top_n: config.memory.top_n,
             decay_half_life_days: config.memory.decay_half_life_days,
+            cutoffs: crate::memory::retrieval::Cutoffs {
+                memories: config.memory.min_score,
+                chunks: config.memory.min_score_chunks,
+            },
+            query_prefix: config.memory.embedding_query_prefix.clone(),
             chunk_limits: crate::memory::chunk::ChunkLimits {
                 window_words: config.memory.chunk_words,
                 overlap_words: config.memory.chunk_overlap,
                 max_chars: config.memory.embed_max_chars,
             },
-            embedding_dim: dim,
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn embedding_dim(&self) -> i64 {
-        self.embedding_dim
     }
 
     /// Save a curated memory. Writes into the requested scope.
@@ -130,7 +115,7 @@ impl MemoryService {
             Scope::Project => Arc::clone(&self.project),
         };
 
-        let emb_json = emb.as_ref().map(|v| serde_json::to_string(v).unwrap());
+        let model = self.embed.model().to_string();
 
         tokio::task::spawn_blocking(move || -> Result<i64, MemoryError> {
             let conn = store.conn();
@@ -144,12 +129,8 @@ impl MemoryService {
                 params![kind.as_str(), content, ts, ts, ts],
             )?;
             let id: i64 = tx.last_insert_rowid();
-            if let Some(ref json) = emb_json {
-                tx.execute(
-                    "INSERT INTO memories_vec(rowid, vector)
-                     VALUES (?, vector_from_json(?, 'float4'))",
-                    params![id, json],
-                )?;
+            if let Some(v) = emb {
+                vectors::put(&tx, Table::Memories, id, &model, &v)?;
             }
             tx.commit()?;
             Ok(id)
@@ -165,12 +146,10 @@ impl MemoryService {
         };
         tokio::task::spawn_blocking(move || -> Result<bool, MemoryError> {
             let conn = store.conn();
-            let mut guard = conn.lock().expect("poisoned");
-            let tx = guard.transaction()?;
-            // Delete from vec first; FTS is handled by triggers on memories.
-            tx.execute("DELETE FROM memories_vec WHERE rowid = ?", params![id])?;
-            let n = tx.execute("DELETE FROM memories WHERE id = ?", params![id])?;
-            tx.commit()?;
+            let guard = conn.lock().expect("poisoned");
+            // The vector goes with it (ON DELETE CASCADE), the FTS entry too
+            // (triggers).
+            let n = guard.execute("DELETE FROM memories WHERE id = ?", params![id])?;
             Ok(n > 0)
         })
         .await
@@ -233,7 +212,7 @@ impl MemoryService {
             let n = |sql: &str| g.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
             (
                 n("SELECT count(*) FROM chunks"),
-                n("SELECT count(*) FROM chunks_vec"),
+                n("SELECT count(*) FROM chunk_vectors"),
             )
         })
         .await
@@ -279,6 +258,7 @@ impl MemoryService {
 
         let store = Arc::clone(&self.project);
         let role = role.to_string();
+        let model = self.embed.model().to_string();
         let token_counts: Vec<i64> = chunks.iter().map(|c| c.token_count as i64).collect();
 
         tokio::task::spawn_blocking(move || -> Result<(), MemoryError> {
@@ -307,17 +287,11 @@ impl MemoryService {
                     ],
                 )?;
                 let id = tx.last_insert_rowid();
-                // an empty vector = that chunk alone failed to embed: FTS only
+                // an empty vector = that chunk alone failed to embed
                 if let Some(ref vs) = embs
                     && let Some(v) = vs.get(i)
-                    && !v.is_empty()
                 {
-                    let json = serde_json::to_string(v).unwrap();
-                    tx.execute(
-                        "INSERT INTO chunks_vec(rowid, vector)
-                         VALUES (?, vector_from_json(?, 'float4'))",
-                        params![id, json],
-                    )?;
+                    vectors::put(&tx, Table::Chunks, id, &model, v)?;
                 }
             }
             tx.commit()?;
@@ -351,74 +325,128 @@ impl MemoryService {
         .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
     }
 
-    pub async fn recall(&self, query: &str) -> Result<Vec<RetrievedItem>, MemoryError> {
-        use crate::memory::retrieval::retrieve_from;
-
-        // Embed query (optional)
-        let q_vec = self
+    /// Saved texts that bear on `query`, best first, at most `top_n`. Texts
+    /// already in `conversation` are left out: the model has them.
+    pub async fn recall(
+        &self,
+        query: &str,
+        conversation: &str,
+    ) -> Result<Vec<RetrievedItem>, MemoryError> {
+        // Without a vector, words alone decide.
+        let embedded = self
             .embed
-            .embed(vec![query.to_string()])
-            .await?
-            .and_then(|mut v| v.pop());
+            .embed(vec![format!("{}{query}", self.query_prefix)]);
+        let q_vec = tokio::time::timeout(QUERY_EMBED_TIMEOUT, embedded)
+            .await
+            .ok()
+            .and_then(|r| r.ok().flatten())
+            .and_then(|mut v| v.pop())
+            .filter(|v| !v.is_empty());
 
-        let g = Arc::clone(&self.global);
-        let p = Arc::clone(&self.project);
+        let stores = [Arc::clone(&self.global), Arc::clone(&self.project)];
+        let model = self.embed.model().to_string();
         let query = query.to_string();
-        let top_n = self.top_n;
-        let hl = self.decay_half_life_days;
+        // chunks are stored with their whitespace collapsed
+        let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let conversation = one_line(conversation);
+        let (top_n, half_life) = (self.top_n, self.decay_half_life_days);
+        let cutoffs = self.cutoffs;
 
-        let (mut g_items, mut p_items) = tokio::task::spawn_blocking(
-            move || -> Result<(Vec<RetrievedItem>, Vec<RetrievedItem>), MemoryError> {
-                let g_items = retrieve_from(&g, &query, q_vec.as_deref(), top_n, hl)?;
-                let p_items = retrieve_from(&p, &query, q_vec.as_deref(), top_n, hl)?;
-                Ok((g_items, p_items))
-            },
-        )
-        .await
-        .map_err(|e| MemoryError::Http(format!("join error: {e}")))??;
+        tokio::task::spawn_blocking(move || {
+            let mut found = Vec::new();
+            for store in &stores {
+                let conn = store.conn();
+                let guard = conn.lock().expect("poisoned");
+                found.extend(crate::memory::retrieval::relevant(
+                    &guard,
+                    store.scope,
+                    &model,
+                    &query,
+                    q_vec.as_deref(),
+                    cutoffs,
+                    half_life,
+                )?);
+            }
+            found.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-        // Project boost on ties
-        for it in &mut p_items {
-            it.score *= 1.10;
-        }
-        g_items.append(&mut p_items);
-        g_items.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        g_items.truncate(self.top_n);
-
-        // Bump last_used_at on curated memories we returned. Chunks are not tracked.
-        let store_g = Arc::clone(&self.global);
-        let store_p = Arc::clone(&self.project);
-        let returned = g_items.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), MemoryError> {
-            let ts = now();
-            for it in &returned {
-                if it.kind.is_none() {
-                    continue;
+            let mut out: Vec<RetrievedItem> = Vec::new();
+            for mut item in found {
+                if out.len() >= top_n {
+                    break;
                 }
-                let store = match it.scope {
-                    Scope::Global => &store_g,
-                    Scope::Project => &store_p,
+                let store = match item.scope {
+                    Scope::Global => &stores[0],
+                    Scope::Project => &stores[1],
                 };
                 let conn = store.conn();
                 let guard = conn.lock().expect("poisoned");
-                // Match by content because RetrievedItem does not carry id upstream.
-                // This is a minor inefficiency but keeps the public type simple.
-                guard.execute(
-                    "UPDATE memories SET last_used_at = ?, use_count = use_count + 1
-                     WHERE content = ?",
-                    params![ts, it.content],
-                )?;
+                item.content = crate::memory::retrieval::content(&guard, &item)?;
+                let text = one_line(&item.content);
+                if conversation.contains(&text) || out.iter().any(|o| one_line(&o.content) == text)
+                {
+                    continue;
+                }
+                if item.kind.is_some() {
+                    // best effort: another llama-chat may be writing
+                    let _ = guard.execute(
+                        "UPDATE memories SET last_used_at = ?, use_count = use_count + 1
+                         WHERE id = ?",
+                        params![now(), item.id],
+                    );
+                }
+                out.push(item);
             }
-            Ok(())
+            Ok(out)
         })
         .await
-        .ok();
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
+    }
 
-        Ok(g_items)
+    /// Make the vectors that are missing: texts saved while the embedding
+    /// server was down, or embedded by another model. Returns how many.
+    pub async fn embed_missing(&self) -> Result<usize, MemoryError> {
+        const BATCH: usize = 8;
+        let model = self.embed.model().to_string();
+        let mut done = 0;
+        for store in [&self.global, &self.project] {
+            for table in [Table::Memories, Table::Chunks] {
+                let mut after = 0;
+                loop {
+                    let (s, m) = (Arc::clone(store), model.clone());
+                    let batch = tokio::task::spawn_blocking(move || {
+                        let conn = s.conn();
+                        let guard = conn.lock().expect("poisoned");
+                        vectors::missing(&guard, table, &m, after, BATCH)
+                    })
+                    .await
+                    .map_err(|e| MemoryError::Http(format!("join error: {e}")))??;
+                    let Some(last) = batch.last() else { break };
+                    after = last.0;
+                    let texts = batch.iter().map(|b| b.1.clone()).collect();
+                    let Some(vecs) = self.embed.embed(texts).await? else {
+                        if batch.len() == 1 {
+                            continue; // perhaps only this text
+                        }
+                        return Ok(done);
+                    };
+                    let (s, m) = (Arc::clone(store), model.clone());
+                    done += vecs.iter().filter(|v| !v.is_empty()).count();
+                    tokio::task::spawn_blocking(move || -> Result<(), MemoryError> {
+                        let conn = s.conn();
+                        let mut guard = conn.lock().expect("poisoned");
+                        let tx = guard.transaction()?;
+                        for ((id, _), v) in batch.iter().zip(&vecs) {
+                            vectors::put(&tx, table, *id, &m, v)?;
+                        }
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| MemoryError::Http(format!("join error: {e}")))??;
+                }
+            }
+        }
+        Ok(done)
     }
 
     /// Run end-of-session extraction. Blocking-caller usage: awaited.
@@ -516,7 +544,10 @@ impl MemoryService {
 #[allow(unused_imports)]
 pub mod __test {
     pub use crate::memory::chunk::{ChunkSlice, split as split_chunks};
+    pub use crate::memory::embed::EmbeddingClient;
+    pub use crate::memory::retrieval::{Match, matches};
     pub use crate::memory::schema::init as init_schema;
+    pub use crate::memory::vectors::{Table, put as put_vector, search as search_vectors};
 }
 
 #[cfg(test)]
@@ -575,15 +606,16 @@ mod tests {
     /// Service with one open session holding one message; no embeddings.
     async fn service() -> (tempfile::TempDir, MemoryService, i64) {
         let d = tempfile::tempdir().unwrap();
-        let open = |scope, f: &str| Arc::new(Store::open(scope, d.path().join(f), "t", 3).unwrap());
+        let open = |scope, f: &str| Arc::new(Store::open(scope, d.path().join(f)).unwrap());
         let svc = MemoryService {
             global: open(Scope::Global, "g.db"),
             project: open(Scope::Project, "p.db"),
             embed: EmbeddingClient::new(dead_server(), "t".into()),
             top_n: 8,
             decay_half_life_days: 90,
+            cutoffs: CUTOFFS,
+            query_prefix: String::new(),
             chunk_limits: Default::default(),
-            embedding_dim: 3,
         };
         let id = svc.begin_session(None, None).await.unwrap();
         svc.archive_turn(id, "user", "hello".into()).await.unwrap();
@@ -601,6 +633,11 @@ mod tests {
             )
             .unwrap()
     }
+
+    const CUTOFFS: crate::memory::retrieval::Cutoffs = crate::memory::retrieval::Cutoffs {
+        memories: 0.6,
+        chunks: 0.7,
+    };
 
     const GOOD: &str = r#"{"title":"t","memories":[{"content":"x","kind":"project"}]}"#;
 
@@ -640,5 +677,136 @@ mod tests {
         svc.extract_session(&good, id, "m".into()).await.unwrap();
         assert!(ended(&svc, id));
         assert_eq!(svc.list(Scope::Project, 9).await.unwrap().len(), 1);
+    }
+
+    /// An embedding server: "tea" points one way, "cars" another, anything
+    /// else a third.
+    async fn embed_server() -> ServerConfig {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                let input = loop {
+                    let n = s.read(&mut b).await.unwrap_or(0);
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req).into_owned();
+                    let body = text.split_once("\r\n\r\n").map(|p| p.1);
+                    if let Some(v) =
+                        body.and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+                    {
+                        break v["input"].as_array().unwrap().clone();
+                    }
+                    if n == 0 {
+                        return;
+                    }
+                };
+                let data: Vec<_> = input
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let t = t.as_str().unwrap();
+                        let v = match () {
+                            _ if t.contains("tea") => [1.0, 0.1, 0.0],
+                            _ if t.contains("cars") => [0.0, 1.0, 0.1],
+                            _ => [0.1, 0.0, 1.0],
+                        };
+                        serde_json::json!({"index": i, "embedding": v})
+                    })
+                    .collect();
+                let body = serde_json::json!({"data": data}).to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(format!("{head}{body}").as_bytes()).await;
+            }
+        });
+        server(url)
+    }
+
+    async fn recalled(svc: &MemoryService, q: &str, conversation: &str) -> Vec<String> {
+        let items = svc.recall(q, conversation).await.unwrap();
+        items.into_iter().map(|i| i.content).collect()
+    }
+
+    #[tokio::test]
+    async fn recall_adds_only_what_fits_and_is_not_there_already() {
+        let (_d, mut svc, _) = service().await;
+        svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
+        for t in ["likes green tea", "collects old cars"] {
+            svc.save(t.into(), Kind::User, Scope::Global).await.unwrap();
+        }
+        assert_eq!(recalled(&svc, "some tea?", "").await, ["likes green tea"]);
+        assert!(recalled(&svc, "what is 2 + 2", "").await.is_empty());
+        let before = "noted: likes\n green tea.";
+        assert!(recalled(&svc, "some tea?", before).await.is_empty());
+        // the newest memory's id is used again; its vector must not be
+        assert!(svc.forget(2, Scope::Global).await.unwrap());
+        svc.embed = EmbeddingClient::new(dead_server(), "t".into());
+        let id = svc
+            .save("plays chess".into(), Kind::User, Scope::Global)
+            .await;
+        assert_eq!(id.unwrap(), 2);
+        svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
+        assert!(recalled(&svc, "about cars", "").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn words_alone_decide_while_embeddings_are_down() {
+        let (_d, svc, _) = service().await;
+        for t in ["likes green tea", "collects old cars"] {
+            svc.save(t.into(), Kind::User, Scope::Global).await.unwrap();
+        }
+        assert_eq!(
+            recalled(&svc, "any green teas?", "").await,
+            ["likes green tea"]
+        );
+        assert!(recalled(&svc, "what is this?", "").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn texts_without_a_vector_of_this_model_get_one() {
+        let (_d, mut svc, _) = service().await; // its message has no vector
+        svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
+        svc.save("likes tea".into(), Kind::User, Scope::Global)
+            .await
+            .unwrap();
+        assert_eq!(svc.embed_missing().await.unwrap(), 1);
+        assert_eq!(svc.embed_missing().await.unwrap(), 0);
+        svc.embed = EmbeddingClient::new(embed_server().await, "another".into());
+        assert_eq!(svc.embed_missing().await.unwrap(), 2);
+        assert_eq!(recalled(&svc, "tea", "").await, ["likes tea"]);
+    }
+
+    #[tokio::test]
+    async fn two_windows_keep_each_others_vectors() {
+        let d = tempfile::tempdir().unwrap();
+        let embed = embed_server().await;
+        let open = || MemoryService {
+            global: Arc::new(Store::open(Scope::Global, d.path().join("g.db")).unwrap()),
+            project: Arc::new(Store::open(Scope::Project, d.path().join("p.db")).unwrap()),
+            embed: EmbeddingClient::new(embed.clone(), "t".into()),
+            top_n: 3,
+            decay_half_life_days: 90,
+            cutoffs: CUTOFFS,
+            query_prefix: String::new(),
+            chunk_limits: Default::default(),
+        };
+        let (a, b) = (open(), open());
+        for i in 0..10 {
+            let (x, y) = tokio::join!(
+                a.save(format!("tea {i}"), Kind::User, Scope::Global),
+                b.save(format!("cars {i}"), Kind::User, Scope::Global)
+            );
+            x.unwrap();
+            y.unwrap();
+        }
+        for svc in [&a, &b] {
+            assert_eq!(svc.embed_missing().await.unwrap(), 0);
+            assert!(recalled(svc, "tea", "").await[0].starts_with("tea"));
+            assert!(recalled(svc, "cars", "").await[0].starts_with("cars"));
+        }
     }
 }

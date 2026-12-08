@@ -82,10 +82,13 @@ pub struct Chunk {
 
 #[derive(Debug, Clone)]
 pub struct RetrievedItem {
+    pub id: i64,
     pub scope: Scope,
     pub kind: Option<Kind>, // None for chunks
+    /// When it was saved or last confirmed (unix seconds).
+    pub date: i64,
     pub content: String,
-    pub score: f64,
+    pub score: f32,
 }
 
 #[derive(Debug)]

@@ -444,14 +444,15 @@ impl App {
     async fn build_memory_block(
         svc: std::sync::Arc<crate::memory::MemoryService>,
         query: String,
+        conversation: String,
     ) -> Option<String> {
-        let items = svc.recall(&query).await.ok()?;
+        let items = svc.recall(&query, &conversation).await.ok()?;
         if items.is_empty() {
             return None;
         }
         let mut s = String::from(
             "<memory>\nNotes recalled from earlier sessions (they may not be relevant to this \
-             message):\n",
+             message; if two disagree, trust the later date):\n",
         );
         for it in items {
             let scope = match it.scope {
@@ -459,7 +460,10 @@ impl App {
                 crate::memory::Scope::Project => "project",
             };
             let kind = it.kind.map(|k| k.as_str()).unwrap_or("chunk");
-            s.push_str(&format!("- [{scope}/{kind}] {}\n", it.content));
+            // Dated, so that of two that disagree the newer one can win.
+            let date = chrono::DateTime::from_timestamp(it.date, 0).unwrap_or_default();
+            let date = date.with_timezone(&chrono::Local).format("%Y-%m-%d");
+            s.push_str(&format!("- [{scope}/{kind} {date}] {}\n", it.content));
         }
         s.push_str("</memory>\n");
         Some(s)
@@ -683,6 +687,9 @@ impl App {
         if let Some(ref svc) = self.memory {
             let svc_cloned = svc.clone();
             let q = input.clone();
+            let texts = self.conversation.iter().filter(|m| m.role != "system");
+            let texts: Vec<&str> = texts.filter_map(|m| m.content.as_deref()).collect();
+            let conversation = texts.join("\n");
             // Blocking inline: recall is a hot-path operation that must complete
             // before start_streaming injects the system prompt. We use a short
             // timeout so a hung embeddings endpoint does not brick input.
@@ -690,7 +697,7 @@ impl App {
                 tokio::runtime::Handle::current().block_on(async move {
                     tokio::time::timeout(
                         std::time::Duration::from_secs(3),
-                        App::build_memory_block(svc_cloned, q),
+                        App::build_memory_block(svc_cloned, q, conversation),
                     )
                     .await
                     .ok()
@@ -1043,7 +1050,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /prompt        — toggle prompt view: system messages, tools, hidden parts\n  /mouse         — toggle mouse-wheel scrolling (off: plain text selection)\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /schedule [run NAME|pause|resume|reload] — scheduled messages (SCHEDULE.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop the model and its tools; quit when idle\n  Ctrl+T          — toggle thinking display\n  Alt+T           — cycle thinking level\n  Alt+P           — toggle prompt view · wheel or PgUp/PgDn/Home/End scroll the log\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /prompt        — toggle prompt view: system messages, tools, hidden parts\n  /mouse         — toggle mouse-wheel scrolling (off: plain text selection)\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /schedule [run NAME|pause|resume|reload] — scheduled messages (SCHEDULE.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop the model and its tools; quit when idle\n  Esc Esc Esc     — (quickly) the same; at a permission prompt: deny\n  Ctrl+T          — toggle thinking display\n  Alt+T           — cycle thinking level\n  Alt+P           — toggle prompt view · wheel or PgUp/PgDn/Home/End scroll the log\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
                 ));
             }
             other => {
@@ -2371,7 +2378,6 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return self.abort_streaming(),
-            KeyCode::Esc => return self.handle_permission_response(false, false),
             KeyCode::Backspace => return self.edit_input(crate::line_edit::EditOp::Backspace),
             _ => {}
         }

@@ -113,6 +113,17 @@ pub struct MemoryConfig {
     pub embedding_server: String,
     #[serde(default = "default_top_n")]
     pub top_n: usize,
+    /// How well a memory must fit a message to be added to it: similarity,
+    /// plus 0.3 if it has all the message's words. Right for bge-small.
+    #[serde(default = "default_min_score")]
+    pub min_score: f32,
+    /// The same for passages of earlier conversations.
+    #[serde(default = "default_min_score_chunks")]
+    pub min_score_chunks: f32,
+    /// Put before a message (not before saved texts) to embed it, if the
+    /// embedding model asks for that.
+    #[serde(default)]
+    pub embedding_query_prefix: String,
     #[serde(default = "default_decay_half_life")]
     pub decay_half_life_days: u32,
     #[serde(default = "default_extraction_on_clear")]
@@ -142,7 +153,13 @@ fn default_embedding_server() -> String {
     "local".into()
 }
 fn default_top_n() -> usize {
-    8
+    3
+}
+fn default_min_score() -> f32 {
+    0.57
+}
+fn default_min_score_chunks() -> f32 {
+    0.74
 }
 fn default_decay_half_life() -> u32 {
     90
@@ -167,6 +184,9 @@ impl Default for MemoryConfig {
             embedding_model: String::new(),
             embedding_server: default_embedding_server(),
             top_n: default_top_n(),
+            min_score: default_min_score(),
+            min_score_chunks: default_min_score_chunks(),
+            embedding_query_prefix: String::new(),
             decay_half_life_days: default_decay_half_life(),
             extraction_on_clear: default_extraction_on_clear(),
             chunk_words: default_chunk_words(),
@@ -553,7 +573,7 @@ preset = "light"
     fn default_memory_config_is_disabled() {
         let config = AppConfig::default();
         assert!(!config.memory.enabled);
-        assert_eq!(config.memory.top_n, 8);
+        assert_eq!(config.memory.top_n, 3);
         assert_eq!(config.memory.decay_half_life_days, 90);
         assert!(config.memory.extraction_on_clear);
         assert!(config.memory.embedding_model.is_empty());

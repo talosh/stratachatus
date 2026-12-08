@@ -1,231 +1,191 @@
-//! Hybrid FTS5 + HNSW retrieval with reciprocal-rank fusion and time decay.
+//! Finding the saved texts that bear on a message, by meaning (vectors) and
+//! by words (FTS5). Both give a number that means the same in any database,
+//! so a text that is merely the best of a bad lot can be left out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
-use crate::memory::store::Store;
-use crate::memory::types::{Kind, MemoryError, RetrievedItem, now};
+use crate::memory::types::{Kind, MemoryError, RetrievedItem, Scope, now};
+use crate::memory::vectors::{self, Table};
 
-const FTS_LIMIT: usize = 20;
-const VEC_LIMIT: usize = 20;
-const RRF_K: f64 = 60.0;
+/// How well one saved text fits a query.
+#[derive(Debug, Clone, Copy)]
+pub struct Match {
+    pub id: i64,
+    /// Cosine similarity of the vectors; None if either has none.
+    pub similarity: Option<f32>,
+    /// Share (0..1) of the query's words found in the text, counting rare
+    /// words for more.
+    pub words: f32,
+}
 
-/// Run retrieval against one Store. Returns up to `top_n` items, scored and
-/// decayed. `query_vec` is None when embeddings are unavailable.
-pub fn retrieve_from(
-    store: &Store,
+/// Distinct words of a query that are looked up.
+const MAX_TERMS: usize = 32;
+
+/// Words too common to say what a query is about.
+const STOP_WORDS: &str = " a about above after again all also am an and any are as at be because \
+been before being below between both but by can could did do does doing don down during each few \
+for from further get go had has have having he her here hers him his how if in into is it its \
+just ll let like may me might more most must my need no nor not now of off ok on once one only or \
+other our ours out over own please re same shall she should so some such tell than thank thanks \
+that the their them then there these they thing this those through to too under until up us use \
+using ve very want was we were what when where which while who whom why will with would yes you \
+your yours ";
+
+/// The words of a query worth looking up, as FTS5's tokenizer splits them.
+fn terms(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    query
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.len() > 1 && !STOP_WORDS.contains(&format!(" {w} ")))
+        .filter(|w| seen.insert(w.clone()))
+        .take(MAX_TERMS)
+        .collect()
+}
+
+/// `Match::words` of every text that has any of the query's words.
+fn word_matches(
+    conn: &Connection,
+    table: Table,
+    query: &str,
+) -> Result<HashMap<i64, f32>, MemoryError> {
+    let (texts, fts) = match table {
+        Table::Memories => ("memories", "memories_fts"),
+        Table::Chunks => ("chunks", "chunks_fts"),
+    };
+    let mut found: HashMap<i64, f32> = HashMap::new();
+    let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {texts}"), [], |r| r.get(0))?;
+    if count == 0 {
+        return Ok(found);
+    }
+    let mut stmt = conn.prepare_cached(&format!("SELECT rowid FROM {fts} WHERE {fts} MATCH ?"))?;
+    let mut total = 0.0;
+    for term in terms(query) {
+        let ids: Vec<i64> = stmt
+            .query_map(params![format!("\"{term}\"")], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let weight = (1.0 + count as f32 / (ids.len() as f32 + 0.5)).ln();
+        total += weight;
+        for id in ids {
+            *found.entry(id).or_default() += weight;
+        }
+    }
+    found.values_mut().for_each(|w| *w /= total);
+    Ok(found)
+}
+
+/// Every text that shares a word with the query or has a vector to compare.
+pub fn matches(
+    conn: &Connection,
+    table: Table,
+    model: &str,
     query: &str,
     query_vec: Option<&[f32]>,
-    top_n: usize,
-    decay_half_life_days: u32,
+) -> Result<Vec<Match>, MemoryError> {
+    let mut words = word_matches(conn, table, query)?;
+    let mut out = Vec::new();
+    if let Some(v) = query_vec {
+        for (id, similarity) in vectors::search(conn, table, model, v)? {
+            out.push(Match {
+                id,
+                similarity: Some(similarity),
+                words: words.remove(&id).unwrap_or(0.0),
+            });
+        }
+    }
+    out.extend(words.into_iter().map(|(id, words)| Match {
+        id,
+        similarity: None,
+        words,
+    }));
+    Ok(out)
+}
+
+/// The texts that fit well enough, without their content (see `content`).
+pub fn relevant(
+    conn: &Connection,
+    scope: Scope,
+    model: &str,
+    query: &str,
+    query_vec: Option<&[f32]>,
+    cutoffs: Cutoffs,
+    half_life_days: u32,
 ) -> Result<Vec<RetrievedItem>, MemoryError> {
-    let conn = store.conn();
-    let guard = conn.lock().expect("poisoned");
+    let mut out = Vec::new();
+    for table in [Table::Memories, Table::Chunks] {
+        let cutoff = match table {
+            Table::Memories => cutoffs.memories,
+            Table::Chunks => cutoffs.chunks,
+        };
+        for m in matches(conn, table, model, query, query_vec)? {
+            let Some(score) = score(&m, cutoff) else {
+                continue;
+            };
+            let row = match table {
+                Table::Memories => conn.query_row(
+                    "SELECT kind, updated_at, last_used_at FROM memories WHERE id = ?",
+                    [m.id],
+                    |r| Ok((Some(r.get::<_, String>(0)?), r.get(1)?, r.get(2)?)),
+                )?,
+                Table::Chunks => {
+                    conn.query_row("SELECT created_at FROM chunks WHERE id = ?", [m.id], |r| {
+                        Ok((None, r.get(0)?, now()))
+                    })?
+                }
+            };
+            let (kind, date, last_used): (Option<String>, i64, i64) = row;
+            out.push(RetrievedItem {
+                id: m.id,
+                scope,
+                kind: kind.map(|k| Kind::parse(&k).unwrap_or(Kind::Project)),
+                date,
+                content: String::new(),
+                score: score + fresh(now() - last_used, half_life_days),
+            });
+        }
+    }
+    Ok(out)
+}
 
-    // ── memories ──────────────────────────────────────────────────
-    let fts_mem_ranks = run_fts_memories(&guard, query)?;
-    let vec_mem_ranks = match query_vec {
-        Some(v) => run_vec_memories(&guard, v)?,
-        None => HashMap::new(),
+/// Added to a score: unused memories give way to others, by at most 0.05.
+fn fresh(age_secs: i64, half_life_days: u32) -> f32 {
+    let half_lives = age_secs.max(0) as f32 / (half_life_days.max(1) as f32 * 86_400.0);
+    0.05 * (0.5_f32.powf(half_lives) - 1.0)
+}
+
+/// The least score (see `score`) for a text to be used. Saved messages are
+/// long and touch on many things, so they match by chance more easily.
+#[derive(Debug, Clone, Copy)]
+pub struct Cutoffs {
+    pub memories: f32,
+    pub chunks: f32,
+}
+
+/// Weight of `Match::words` beside the similarity, and the least `words`
+/// when there are no vectors. From examples/recall_bench.rs.
+const WORDS_WEIGHT: f32 = 0.3;
+const MIN_WORDS_ALONE: f32 = 0.5;
+
+/// How far a text is above its cutoff; None below.
+fn score(m: &Match, cutoff: f32) -> Option<f32> {
+    let above = match m.similarity {
+        Some(s) => s + WORDS_WEIGHT * m.words - cutoff,
+        // no vector to compare: words alone
+        None => m.words - MIN_WORDS_ALONE,
     };
+    (above >= 0.0).then_some(above)
+}
 
-    // ── chunks ────────────────────────────────────────────────────
-    let fts_chunk_ranks = run_fts_chunks(&guard, query)?;
-    let vec_chunk_ranks = match query_vec {
-        Some(v) => run_vec_chunks(&guard, v)?,
-        None => HashMap::new(),
+pub fn content(conn: &Connection, item: &RetrievedItem) -> Result<String, MemoryError> {
+    let table = if item.kind.is_some() {
+        "memories"
+    } else {
+        "chunks"
     };
-
-    // RRF fuse per source
-    let mem_scores = rrf_fuse(&[&fts_mem_ranks, &vec_mem_ranks]);
-    let chunk_scores = rrf_fuse(&[&fts_chunk_ranks, &vec_chunk_ranks]);
-
-    // Materialise
-    let mut items: Vec<(i64, f64, ItemRow)> = Vec::new();
-    for (id, score) in &mem_scores {
-        if let Some(row) = load_memory(&guard, *id)? {
-            items.push((*id, *score, ItemRow::Memory(row)));
-        }
-    }
-    for (id, score) in &chunk_scores {
-        if let Some(row) = load_chunk(&guard, *id)? {
-            items.push((*id, *score, ItemRow::Chunk(row)));
-        }
-    }
-
-    // Apply decay (memories only)
-    let now_ts = now();
-    let half_life = (decay_half_life_days as i64).max(1) * 86_400;
-    for (_, score, row) in items.iter_mut() {
-        if let ItemRow::Memory(m) = row {
-            let age = (now_ts - m.last_used_at).max(0);
-            let factor = 0.5_f64.powf(age as f64 / half_life as f64);
-            *score *= factor;
-        }
-    }
-
-    // Sort and truncate
-    items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    items.truncate(top_n);
-
-    Ok(items
-        .into_iter()
-        .map(|(_, score, row)| match row {
-            ItemRow::Memory(m) => RetrievedItem {
-                scope: store.scope,
-                kind: Some(m.kind),
-                content: m.content,
-                score,
-            },
-            ItemRow::Chunk(c) => RetrievedItem {
-                scope: store.scope,
-                kind: None,
-                content: c.content,
-                score,
-            },
-        })
-        .collect())
-}
-
-enum ItemRow {
-    Memory(MemRow),
-    Chunk(ChunkRow),
-}
-struct MemRow {
-    kind: Kind,
-    content: String,
-    last_used_at: i64,
-}
-struct ChunkRow {
-    content: String,
-}
-
-fn load_memory(conn: &rusqlite::Connection, id: i64) -> Result<Option<MemRow>, MemoryError> {
-    let row = conn.query_row(
-        "SELECT kind, content, last_used_at FROM memories WHERE id = ?",
-        params![id],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        },
-    );
-    match row {
-        Ok((k, content, last_used_at)) => Ok(Some(MemRow {
-            kind: Kind::parse(&k).unwrap_or(Kind::Project),
-            content,
-            last_used_at,
-        })),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn load_chunk(conn: &rusqlite::Connection, id: i64) -> Result<Option<ChunkRow>, MemoryError> {
-    let row = conn.query_row(
-        "SELECT content FROM chunks WHERE id = ?",
-        params![id],
-        |r| r.get::<_, String>(0),
-    );
-    match row {
-        Ok(content) => Ok(Some(ChunkRow { content })),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Raw BM25 FTS5 query for memories. Returns map id → rank (0-based).
-fn run_fts_memories(
-    conn: &rusqlite::Connection,
-    query: &str,
-) -> Result<HashMap<i64, usize>, MemoryError> {
-    if query.trim().is_empty() {
-        return Ok(HashMap::new());
-    }
-    let match_q = fts_safe(query);
-    let mut stmt = conn.prepare(
-        "SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?
-         ORDER BY bm25(memories_fts) LIMIT ?",
-    )?;
-    let ids: Vec<i64> = stmt
-        .query_map(params![match_q, FTS_LIMIT as i64], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    Ok(ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect())
-}
-
-fn run_fts_chunks(
-    conn: &rusqlite::Connection,
-    query: &str,
-) -> Result<HashMap<i64, usize>, MemoryError> {
-    if query.trim().is_empty() {
-        return Ok(HashMap::new());
-    }
-    let match_q = fts_safe(query);
-    let mut stmt = conn.prepare(
-        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?
-         ORDER BY bm25(chunks_fts) LIMIT ?",
-    )?;
-    let ids: Vec<i64> = stmt
-        .query_map(params![match_q, FTS_LIMIT as i64], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    Ok(ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect())
-}
-
-fn run_vec_memories(
-    conn: &rusqlite::Connection,
-    v: &[f32],
-) -> Result<HashMap<i64, usize>, MemoryError> {
-    let json = serde_json::to_string(v).unwrap();
-    let mut stmt = conn.prepare(
-        "SELECT rowid FROM memories_vec
-         WHERE knn_match(distance, vector_from_json(?, 'float4'))
-         LIMIT ?",
-    )?;
-    let ids: Vec<i64> = stmt
-        .query_map(params![json, VEC_LIMIT as i64], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    Ok(ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect())
-}
-
-fn run_vec_chunks(
-    conn: &rusqlite::Connection,
-    v: &[f32],
-) -> Result<HashMap<i64, usize>, MemoryError> {
-    let json = serde_json::to_string(v).unwrap();
-    let mut stmt = conn.prepare(
-        "SELECT rowid FROM chunks_vec
-         WHERE knn_match(distance, vector_from_json(?, 'float4'))
-         LIMIT ?",
-    )?;
-    let ids: Vec<i64> = stmt
-        .query_map(params![json, VEC_LIMIT as i64], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    Ok(ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect())
-}
-
-/// Escape FTS5 special characters by wrapping each term in double quotes.
-fn fts_safe(query: &str) -> String {
-    query
-        .split_whitespace()
-        .map(|t| t.replace('"', ""))
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\""))
-        .collect::<Vec<_>>()
-        .join(" OR ")
-}
-
-/// Reciprocal Rank Fusion: score(id) = sum over lists of 1 / (k + rank).
-fn rrf_fuse(lists: &[&HashMap<i64, usize>]) -> HashMap<i64, f64> {
-    let mut out: HashMap<i64, f64> = HashMap::new();
-    for list in lists {
-        for (id, rank) in *list {
-            *out.entry(*id).or_insert(0.0) += 1.0 / (RRF_K + *rank as f64 + 1.0);
-        }
-    }
-    out
+    let sql = format!("SELECT content FROM {table} WHERE id = ?");
+    Ok(conn.query_row(&sql, [item.id], |r| r.get(0))?)
 }
 
 #[cfg(test)]
@@ -233,33 +193,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rrf_prefers_better_ranks() {
-        let mut a = HashMap::new();
-        a.insert(1, 0);
-        a.insert(2, 1);
-        let mut b = HashMap::new();
-        b.insert(2, 0);
-        b.insert(1, 1);
-        let fused = rrf_fuse(&[&a, &b]);
-        assert!(fused[&1] > 0.0 && fused[&2] > 0.0);
-        // Item that ranked 0 in both would beat one that ranked 0 in only one.
+    fn terms_drop_common_words_punctuation_and_repeats() {
+        assert_eq!(
+            terms("What's the \"Wi-Fi\" password? The password, please!"),
+            ["wi", "fi", "password"]
+        );
+        assert!(terms("ok, what is it?").is_empty());
     }
 
     #[test]
-    fn fts_safe_escapes_quotes_and_joins() {
-        let q = fts_safe(r#"hello "world" foo"#);
-        assert!(q.contains("OR"));
-        assert!(!q.contains(r#""""#));
-    }
-
-    #[test]
-    fn rrf_monotonic_on_insert() {
-        let mut a = HashMap::new();
-        a.insert(10, 5);
-        let before = rrf_fuse(&[&a])[&10];
-        let mut a2 = a.clone();
-        a2.insert(99, 0); // new higher-ranked item
-        let after = rrf_fuse(&[&a2])[&10];
-        assert_eq!(before, after);
+    fn words_count_rare_ones_for_more_and_are_stemmed() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::memory::schema::init(&mut c).unwrap();
+        for text in [
+            "the trip to Porto was booked",
+            "a trip by train",
+            "another trip",
+            "cats",
+        ] {
+            c.execute(
+                "INSERT INTO memories(kind, content, source, created_at, updated_at, last_used_at)
+                 VALUES ('user', ?, 'user_command', 0, 0, 0)",
+                params![text],
+            )
+            .unwrap();
+        }
+        let w = word_matches(&c, Table::Memories, "trips booking porto").unwrap();
+        assert!((w[&1] - 1.0).abs() < 1e-6, "{w:?}");
+        assert!(w[&2] < 0.3 && w[&2] == w[&3], "{w:?}");
+        assert!(!w.contains_key(&4));
+        // words nobody saved count against a match
+        let w = word_matches(&c, Table::Memories, "train to glasgow tomorrow").unwrap();
+        assert!(w[&2] < 0.4, "{w:?}");
     }
 }

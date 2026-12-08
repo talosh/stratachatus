@@ -11,6 +11,7 @@ use crate::api::types::{ChatRequest, Message};
 use crate::memory::embed::EmbeddingClient;
 use crate::memory::store::Store;
 use crate::memory::types::{Kind, MemoryError, Source, now};
+use crate::memory::vectors::{self, Table};
 
 pub const EXTRACTION_PROMPT: &str = "\
 You analyse a chat transcript and extract DURABLE facts worth remembering \
@@ -75,19 +76,13 @@ pub fn load_transcript(store: &Store, session_id: i64) -> Result<String, MemoryE
     Ok(out)
 }
 
-/// Nearest neighbours looked at when checking for a duplicate.
-const DEDUP_CANDIDATES: i64 = 20;
-
 /// An existing memory of the same kind that says the same thing: identical
 /// text, or cosine similarity >= DEDUP_THRESHOLD.
-///
-/// The KNN query must not be joined with `memories`: SQLite then walks
-/// `memories` by kind and probes the vector table per row, so `LIMIT 1` is the
-/// first memory of that kind instead of the nearest one.
 fn find_duplicate(
     conn: &rusqlite::Connection,
     kind: Kind,
     content: &str,
+    model: &str,
     emb: Option<&[f32]>,
 ) -> Result<Option<i64>, MemoryError> {
     let same_text = conn
@@ -104,20 +99,9 @@ fn find_duplicate(
         return Ok(same_text);
     }
 
-    let mut knn = conn.prepare(
-        "SELECT rowid, distance FROM memories_vec
-         WHERE knn_match(distance, vector_from_json(?, 'float4'))
-         LIMIT ?",
-    )?;
-    let hits: Vec<(i64, f64)> = knn
-        .query_map(params![serde_json::to_string(v)?, DEDUP_CANDIDATES], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    for (id, distance) in hits {
-        // cosine distance in sqlite-vector-rs is 1 - similarity
-        if (1.0 - distance as f32) < DEDUP_THRESHOLD {
-            continue;
+    for (id, similarity) in vectors::search(conn, Table::Memories, model, v)? {
+        if similarity < DEDUP_THRESHOLD {
+            break; // best first
         }
         let same_kind = conn
             .query_row(
@@ -138,13 +122,14 @@ pub fn upsert_extracted(
     store: Arc<Store>,
     kind: Kind,
     content: String,
+    model: &str,
     emb: Option<Vec<f32>>,
 ) -> Result<(), MemoryError> {
     let conn = store.conn();
     let mut guard = conn.lock().expect("poisoned");
     let ts = now();
 
-    let dup_id = find_duplicate(&guard, kind, &content, emb.as_deref())?;
+    let dup_id = find_duplicate(&guard, kind, &content, model, emb.as_deref())?;
 
     let tx = guard.transaction()?;
     if let Some(id) = dup_id {
@@ -168,11 +153,7 @@ pub fn upsert_extracted(
         )?;
         let id = tx.last_insert_rowid();
         if let Some(v) = emb {
-            tx.execute(
-                "INSERT INTO memories_vec(rowid, vector)
-                 VALUES (?, vector_from_json(?, 'float4'))",
-                params![id, serde_json::to_string(&v).unwrap()],
-            )?;
+            vectors::put(&tx, Table::Memories, id, model, &v)?;
         }
     }
     tx.commit()?;
@@ -260,7 +241,8 @@ pub async fn run(
             .and_then(|mut v| v.pop());
         let content = m.content;
         let t = Arc::clone(&target);
-        tokio::task::spawn_blocking(move || upsert_extracted(t, kind, content, emb))
+        let model = embed.model().to_string();
+        tokio::task::spawn_blocking(move || upsert_extracted(t, kind, content, &model, emb))
             .await
             .map_err(|e| MemoryError::Http(format!("join: {e}")))??;
     }
@@ -295,18 +277,12 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, Arc<Store>) {
         let d = tempfile::tempdir().unwrap();
-        let s = Store::open(
-            crate::memory::types::Scope::Project,
-            d.path().join("m.db"),
-            "test",
-            3,
-        )
-        .unwrap();
+        let s = Store::open(crate::memory::types::Scope::Project, d.path().join("m.db")).unwrap();
         (d, Arc::new(s))
     }
 
     fn add(s: &Arc<Store>, kind: Kind, text: &str, v: Option<[f32; 3]>) -> i64 {
-        upsert_extracted(Arc::clone(s), kind, text.into(), v.map(|v| v.to_vec())).unwrap();
+        upsert_extracted(Arc::clone(s), kind, text.into(), "m", v.map(|v| v.to_vec())).unwrap();
         s.conn()
             .lock()
             .unwrap()

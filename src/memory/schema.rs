@@ -2,23 +2,20 @@
 //! because we wrap them in a single transaction and rely on the
 //! `meta.schema_version` row to decide what to apply.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::memory::types::{MemoryError, now};
 
 /// Current schema version this build knows how to produce.
-pub const CURRENT_VERSION: i64 = 1;
+/// 1: vectors in sqlite-vector-rs virtual tables; 2: in ordinary tables.
+pub const CURRENT_VERSION: i64 = 2;
 
 /// Initialise a fresh DB or migrate an older one.
 ///
 /// Returns the final schema version. Errors if the DB was written by
 /// a newer llama-chat build than this one — refusing to run is safer
 /// than silently corrupting the user's data.
-pub fn init(
-    conn: &mut Connection,
-    embedding_model: &str,
-    embedding_dim: i64,
-) -> Result<i64, MemoryError> {
+pub fn init(conn: &mut Connection) -> Result<i64, MemoryError> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -30,33 +27,75 @@ pub fn init(
     ",
     )?;
 
-    let found = read_version(conn)?;
-
+    // Immediate: of two llama-chats started at once, one migrates.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found = read_version(&tx)?;
+    if found > CURRENT_VERSION {
+        return Err(MemoryError::SchemaTooNew {
+            found,
+            supported: CURRENT_VERSION,
+        });
+    }
+    if found == CURRENT_VERSION {
+        return Ok(found);
+    }
     if found == 0 {
-        let tx = conn.transaction()?;
-        apply_v1(&tx, embedding_model, embedding_dim)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta(k, v) VALUES('schema_version', ?)",
-            params![CURRENT_VERSION.to_string()],
-        )?;
+        apply_v1(&tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO meta(k, v) VALUES('created_at', ?)",
             params![now().to_string()],
         )?;
-        tx.commit()?;
-        Ok(CURRENT_VERSION)
-    } else if found == CURRENT_VERSION {
-        Ok(found)
-    } else if found > CURRENT_VERSION {
-        Err(MemoryError::SchemaTooNew {
-            found,
-            supported: CURRENT_VERSION,
-        })
-    } else {
-        // Future migrations would run here, in order.
-        // For v1 only, this branch is unreachable.
-        Ok(found)
     }
+    apply_v2(&tx)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(k, v) VALUES('schema_version', ?)",
+        params![CURRENT_VERSION.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(CURRENT_VERSION)
+}
+
+/// Vectors move to ordinary tables. The old ones are dropped, not copied:
+/// they may belong to other texts than their number says. Missing vectors are
+/// made again from the texts (MemoryService::embed_missing).
+fn apply_v2(tx: &rusqlite::Transaction) -> Result<(), MemoryError> {
+    let mut stmt = tx.prepare(
+        "SELECT name, sql LIKE 'CREATE VIRTUAL TABLE%' FROM sqlite_master
+         WHERE type = 'table'
+           AND (name IN ('memories_vec', 'chunks_vec')
+                OR name GLOB 'memories_vec_*' OR name GLOB 'chunks_vec_*')",
+    )?;
+    let old: Vec<(String, bool)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    for (name, _) in old.iter().filter(|(_, is_virtual)| !is_virtual) {
+        tx.execute_batch(&format!("DROP TABLE \"{name}\""))?;
+    }
+    if old.iter().any(|(_, is_virtual)| *is_virtual) {
+        // DROP TABLE would need the extension, so remove the entries by hand.
+        // They have no pages of their own.
+        tx.execute_batch(
+            "PRAGMA writable_schema = ON;
+             DELETE FROM sqlite_master
+             WHERE name IN ('memories_vec', 'chunks_vec') AND rootpage = 0;
+             PRAGMA writable_schema = RESET;",
+        )?;
+    }
+    tx.execute_batch(
+        "DELETE FROM meta WHERE k IN ('embedding_model', 'embedding_dim');
+         CREATE TABLE memory_vectors (
+             id     INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+             model  TEXT NOT NULL,
+             vector BLOB NOT NULL
+         );
+         CREATE TABLE chunk_vectors (
+             id     INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+             model  TEXT NOT NULL,
+             vector BLOB NOT NULL
+         );",
+    )?;
+    Ok(())
 }
 
 fn read_version(conn: &Connection) -> Result<i64, MemoryError> {
@@ -68,21 +107,7 @@ fn read_version(conn: &Connection) -> Result<i64, MemoryError> {
     Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
 }
 
-fn apply_v1(
-    tx: &rusqlite::Transaction,
-    embedding_model: &str,
-    embedding_dim: i64,
-) -> Result<(), MemoryError> {
-    // Record the embedding model & dim so mismatches on later startups are detected.
-    tx.execute(
-        "INSERT OR REPLACE INTO meta(k, v) VALUES('embedding_model', ?)",
-        params![embedding_model],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO meta(k, v) VALUES('embedding_dim', ?)",
-        params![embedding_dim.to_string()],
-    )?;
-
+fn apply_v1(tx: &rusqlite::Transaction) -> Result<(), MemoryError> {
     // Curated memories
     tx.execute_batch(
         "
@@ -161,14 +186,6 @@ fn apply_v1(
     ",
     )?;
 
-    // Virtual vector tables. Must register sqlite-vector-rs on the connection
-    // before calling this function — the caller in store.rs does so.
-    let vec_ddl = format!(
-        "CREATE VIRTUAL TABLE memories_vec USING vector(dim={embedding_dim}, type=float4, metric=cosine);
-         CREATE VIRTUAL TABLE chunks_vec   USING vector(dim={embedding_dim}, type=float4, metric=cosine);"
-    );
-    tx.execute_batch(&vec_ddl)?;
-
     Ok(())
 }
 
@@ -176,23 +193,17 @@ fn apply_v1(
 mod tests {
     use super::*;
 
-    fn open_with_extension() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::memory::vector_ext::register(&conn).unwrap();
-        conn
-    }
-
     #[test]
     fn init_fresh_db_creates_tables() {
-        let mut conn = open_with_extension();
-        let v = init(&mut conn, "test-model", 4).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v = init(&mut conn).unwrap();
         assert_eq!(v, CURRENT_VERSION);
 
         // memories table exists
         conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get::<_, i64>(0))
             .unwrap();
         // vector table exists
-        conn.query_row("SELECT COUNT(*) FROM memories_vec", [], |r| {
+        conn.query_row("SELECT COUNT(*) FROM memory_vectors", [], |r| {
             r.get::<_, i64>(0)
         })
         .unwrap();
@@ -200,25 +211,68 @@ mod tests {
 
     #[test]
     fn init_idempotent() {
-        let mut conn = open_with_extension();
-        init(&mut conn, "test-model", 4).unwrap();
-        let v = init(&mut conn, "test-model", 4).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init(&mut conn).unwrap();
+        let v = init(&mut conn).unwrap();
         assert_eq!(v, CURRENT_VERSION);
     }
 
     #[test]
     fn refuses_newer_schema() {
-        let mut conn = open_with_extension();
-        init(&mut conn, "test-model", 4).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init(&mut conn).unwrap();
         conn.execute("UPDATE meta SET v = '99' WHERE k = 'schema_version'", [])
             .unwrap();
-        let err = init(&mut conn, "test-model", 4).unwrap_err();
+        let err = init(&mut conn).unwrap_err();
         match err {
             MemoryError::SchemaTooNew { found, supported } => {
                 assert_eq!(found, 99);
                 assert_eq!(supported, CURRENT_VERSION);
             }
             _ => panic!("wrong error"),
+        }
+    }
+
+    #[test]
+    fn v1_db_is_migrated_without_the_extension() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("m.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+                .unwrap();
+            let tx = c.transaction().unwrap();
+            apply_v1(&tx).unwrap();
+            // What the extension's tables look like from outside.
+            tx.execute_batch(
+                "INSERT INTO meta VALUES ('schema_version', '1'), ('embedding_model', 'x');
+                 CREATE TABLE memories_vec_data(id INTEGER PRIMARY KEY AUTOINCREMENT, vector BLOB);
+                 CREATE TABLE memories_vec_index(k TEXT PRIMARY KEY, v BLOB);
+                 INSERT INTO memories_vec_data(vector) VALUES (x'00');
+                 INSERT INTO memories
+                     VALUES (7, 'user', 'likes tea', 'user_command', 0, 0, 0, 0);
+                 PRAGMA writable_schema = ON;
+                 INSERT INTO sqlite_master VALUES ('table', 'memories_vec', 'memories_vec', 0,
+                     'CREATE VIRTUAL TABLE memories_vec USING vector(dim=3)');
+                 PRAGMA writable_schema = OFF;",
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for _ in 0..2 {
+            let mut c = Connection::open(&path).unwrap();
+            assert_eq!(init(&mut c).unwrap(), CURRENT_VERSION);
+            let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+            assert_eq!(one("PRAGMA integrity_check"), "ok");
+            assert_eq!(
+                one("SELECT content FROM memories WHERE id = 7"),
+                "likes tea"
+            );
+            assert_eq!(
+                one("SELECT count(*) || '' FROM sqlite_master WHERE name LIKE 'memories_vec%'"),
+                "0"
+            );
+            c.execute("DELETE FROM memory_vectors", []).unwrap();
         }
     }
 }

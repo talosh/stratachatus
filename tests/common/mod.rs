@@ -20,13 +20,11 @@ pub fn fake_embed(text: &str, dim: usize) -> Vec<f32> {
     out.iter().map(|v| v / n).collect()
 }
 
-/// Opens an in-memory-style DB (tempfile-backed), registers the vector
-/// extension, and initialises the v1 schema.
-pub fn open_test_db(dim: i64) -> (TempDir, PathBuf, Arc<Mutex<Connection>>) {
+/// Opens a DB in a temporary directory with the current schema.
+pub fn open_test_db() -> (TempDir, PathBuf, Arc<Mutex<Connection>>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.db");
     let mut conn = Connection::open(&path).unwrap();
-    llama_chat::memory::vector_ext::register(&conn).unwrap();
-    llama_chat::memory::__test::init_schema(&mut conn, "test-model", dim).unwrap();
+    llama_chat::memory::__test::init_schema(&mut conn).unwrap();
     (dir, path, Arc::new(Mutex::new(conn)))
 }

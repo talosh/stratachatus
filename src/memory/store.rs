@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::memory::schema;
 use crate::memory::types::{MemoryError, Scope};
@@ -17,23 +17,17 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open (or create) the DB at `path`, register the vector extension,
-    /// and run schema migrations.
-    pub fn open(
-        scope: Scope,
-        path: PathBuf,
-        embedding_model: &str,
-        embedding_dim: i64,
-    ) -> Result<Self, MemoryError> {
+    /// Open (or create) the DB at `path` and run schema migrations.
+    pub fn open(scope: Scope, path: PathBuf) -> Result<Self, MemoryError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
         let mut conn = Connection::open(&path)?;
-        crate::memory::vector_ext::register(&conn)
-            .map_err(|e| MemoryError::Http(format!("vector extension register: {e}")))?;
-
-        schema::init(&mut conn, embedding_model, embedding_dim)?;
+        // Several llama-chats share the global DB. A transaction that starts
+        // as a reader cannot wait for its turn to write; it just fails.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        schema::init(&mut conn)?;
 
         Ok(Self {
             scope,
@@ -70,7 +64,7 @@ mod tests {
     fn open_creates_file_and_parent() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("sub/dir/memory.db");
-        let _store = Store::open(Scope::Project, path.clone(), "m", 4).unwrap();
+        let _store = Store::open(Scope::Project, path.clone()).unwrap();
         assert!(path.exists());
     }
 
@@ -78,8 +72,8 @@ mod tests {
     fn open_is_idempotent() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("memory.db");
-        let _a = Store::open(Scope::Project, path.clone(), "m", 4).unwrap();
-        let _b = Store::open(Scope::Project, path, "m", 4).unwrap();
+        let _a = Store::open(Scope::Project, path.clone()).unwrap();
+        let _b = Store::open(Scope::Project, path).unwrap();
     }
 
     #[test]

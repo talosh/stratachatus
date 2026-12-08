@@ -24,26 +24,42 @@ impl App {
         ChatEntry::User(format!("⏰ {}\n{}", e.name, e.body))
     }
 
-    /// Called every few seconds and after each reply: reload changed files,
-    /// collect due entries, send what can be sent now.
-    pub fn schedule_tick(&mut self) {
+    /// Re-read edited files. Messages already waiting follow the edit: new
+    /// text and mode, or not sent if removed or disabled.
+    fn schedule_refresh(&mut self) {
         let Some(s) = self.scheduler.as_mut() else {
             return;
         };
-        let now = Local::now();
-        if s.reload_if_changed(now) {
-            let n = s.entries.len();
-            let errs = s.errors.clone();
-            self.messages.push(ChatEntry::System(format!(
-                "Schedule reloaded: {n} entr{}.{}",
-                if n == 1 { "y" } else { "ies" },
-                if errs.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n{}", errs.join("\n"))
-                }
-            )));
+        if !s.reload_if_changed(Local::now()) {
+            return;
         }
+        let waiting = std::mem::take(&mut self.schedule_inject)
+            .into_iter()
+            .chain(std::mem::take(&mut self.schedule_queue));
+        for old in waiting {
+            let now = s.entries.iter().find(|e| e.key() == old.key());
+            match now.filter(|e| e.enabled).cloned() {
+                Some(e) if e.mode == Mode::Interrupt => self.schedule_inject.push(e),
+                Some(e) => self.schedule_queue.push(e),
+                None => {}
+            }
+        }
+        let n = s.entries.len();
+        let mut note = format!(
+            "Schedule reloaded: {n} entr{}.",
+            if n == 1 { "y" } else { "ies" }
+        );
+        for e in &s.errors {
+            note.push_str(&format!("\n! {e}"));
+        }
+        self.messages.push(ChatEntry::System(note));
+    }
+
+    /// Called every few seconds and after each reply: reload changed files,
+    /// collect due entries, send what can be sent now.
+    pub fn schedule_tick(&mut self) {
+        self.schedule_refresh();
+        let now = Local::now();
         let Some(s) = self.scheduler.as_mut() else {
             return;
         };
@@ -75,6 +91,7 @@ impl App {
     /// turns. Called only when all tool results are in, so the conversation
     /// stays valid (tool calls are always followed by their results).
     pub fn inject_scheduled(&mut self) {
+        self.schedule_refresh();
         for e in std::mem::take(&mut self.schedule_inject) {
             self.messages.push(Self::scheduled_shown(&e));
             self.conversation.push(Message {
@@ -91,11 +108,12 @@ impl App {
         let arg = arg.map(str::trim).unwrap_or("");
         let (sub, rest) = arg.split_once(' ').unwrap_or((arg, ""));
         let rest = rest.trim();
+        self.schedule_refresh();
         let Some(s) = self.scheduler.as_mut() else {
             return "Scheduling is not set up.".into();
         };
         match sub {
-            "" | "list" => {}
+            "" | "list" | "reload" => {} // refreshed above
             "pause" => {
                 s.paused = true;
                 return "Schedule paused (nothing is sent until /schedule resume).".into();
@@ -103,9 +121,6 @@ impl App {
             "resume" => {
                 s.paused = false;
                 return "Schedule resumed.".into();
-            }
-            "reload" => {
-                s.reload_if_changed(Local::now());
             }
             "run" => {
                 let Some(e) = s.find(rest).cloned() else {
@@ -285,5 +300,37 @@ mod tests {
         s.mark_run(&q, Local::now() - chrono::Duration::days(2));
         app.schedule_tick();
         assert_eq!(app.schedule_queue.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_messages_follow_edits() {
+        let (mut app, d) = app_with_file("## a\n- when: every 1h\n\nold text\n");
+        let file = d.path().join("SCHEDULE.md");
+        app.waiting_for_response = true;
+        app.handle_schedule_command(Some("run a"));
+        assert_eq!(app.schedule_queue[0].body, "old text");
+
+        std::fs::write(&file, "## a\n- when: every 1h\n\nnew longer text\n").unwrap();
+        app.schedule_tick();
+        assert_eq!(app.schedule_queue[0].body, "new longer text");
+
+        let interrupt = "## a\n- when: every 1h\n- mode: interrupt\n\nnow\n";
+        std::fs::write(&file, interrupt).unwrap();
+        app.inject_scheduled();
+        assert!(app.schedule_queue.is_empty() && app.schedule_inject.is_empty());
+        assert!(user_turns(&app).last().unwrap().ends_with("now"));
+
+        app.handle_schedule_command(Some("run a"));
+        std::fs::write(&file, "## b\n- when: every 2h\n\nother\n").unwrap();
+        let report = app.handle_schedule_command(None);
+        assert!(
+            report.contains("b") && report.contains("every 2h"),
+            "{report}"
+        );
+        assert!(app.schedule_inject.is_empty() && app.schedule_queue.is_empty());
+
+        std::fs::remove_file(&file).unwrap();
+        app.schedule_tick();
+        assert!(app.scheduler.as_ref().unwrap().entries.is_empty());
     }
 }

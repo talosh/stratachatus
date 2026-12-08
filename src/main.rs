@@ -18,6 +18,7 @@ mod subagent;
 mod system_prompt;
 mod thinking;
 mod tools;
+mod triple_esc;
 mod ui;
 mod web;
 
@@ -98,6 +99,7 @@ async fn main() -> Result<()> {
         let api = app.api_client.clone();
         let model = app.active_model.clone();
         tokio::spawn(async move {
+            let _ = svc.embed_missing().await;
             if let Ok(n) = svc.recover_orphans(&api, model).await
                 && n > 0
             {
@@ -315,6 +317,7 @@ async fn main() -> Result<()> {
         }
     });
 
+    let mut triple_esc = triple_esc::TripleEsc::default();
     loop {
         // The health check follows /server.
         health_watch.send_if_modified(|s| {
@@ -355,6 +358,9 @@ async fn main() -> Result<()> {
                 }
                 AppEvent::Key(key) => {
                     app.last_activity = std::time::Instant::now();
+                    if key.code != KeyCode::Esc {
+                        triple_esc.reset();
+                    }
                     // Scrolling and the prompt view work in every state.
                     let alt = key.modifiers.contains(KeyModifiers::ALT);
                     let handled = match key.code {
@@ -410,6 +416,22 @@ async fn main() -> Result<()> {
                             }
                             _ => {}
                         }
+                    } else if key.code == KeyCode::Esc {
+                        use triple_esc::Target;
+                        let target = if app.pending_permission.is_some() {
+                            Target::Deny
+                        } else if app.busy() {
+                            Target::Stop
+                        } else {
+                            Target::Quit
+                        };
+                        if triple_esc.press(std::time::Instant::now(), target) {
+                            match target {
+                                Target::Deny => app.handle_permission_response(false, false),
+                                Target::Stop => app.abort_streaming(),
+                                Target::Quit => app.should_quit = true,
+                            }
+                        }
                     } else if app.pending_permission.is_some() {
                         app.handle_permission_key(key);
                     } else {
@@ -448,12 +470,6 @@ async fn main() -> Result<()> {
                             }
                             KeyCode::Down => {
                                 app.arrow_down();
-                            }
-                            KeyCode::Esc if app.busy() => {
-                                app.abort_streaming();
-                            }
-                            KeyCode::Esc => {
-                                app.should_quit = true;
                             }
                             _ => {
                                 if let Some(op) = line_edit::op_for_key(&key) {

@@ -21,7 +21,11 @@ pub struct EmbeddingClient {
 impl EmbeddingClient {
     pub fn new(server: ServerConfig, model: String) -> Self {
         Self {
-            http: Client::new(),
+            http: Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .unwrap_or_default(),
             server,
             model,
             max_chars: 0,
@@ -42,7 +46,6 @@ impl EmbeddingClient {
         }
     }
 
-    #[cfg(test)]
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -93,25 +96,16 @@ impl EmbeddingClient {
 
         let resp = match req.send().await {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("[memory] embed transport error: {e}");
-                return Ok(None);
-            }
+            Err(_) => return Ok(None),
         };
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            eprintln!("[memory] embed http {status}: {body}");
             return Ok(None);
         }
 
         let parsed: EmbedResponse = match resp.json().await {
             Ok(v) => v,
-            Err(e) => {
-                eprintln!("[memory] embed parse: {e}");
-                return Ok(None);
-            }
+            Err(_) => return Ok(None),
         };
 
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(parsed.data.len());

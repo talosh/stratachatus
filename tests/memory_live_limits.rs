@@ -62,7 +62,7 @@ async fn code_dense_turn_archives_with_vectors_under_a_512_token_model() {
 
     // A long query is truncated for its vector instead of failing.
     let long_query = "why does the iterator map collect into a vector ".repeat(200);
-    svc.recall(&long_query)
+    svc.recall(&long_query, "")
         .await
         .expect("recall with an over-long query");
 }

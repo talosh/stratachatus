@@ -56,7 +56,11 @@ llama-chat includes an optional long-term memory system that maintains two datab
 enabled = true
 embedding_model = "nomic-embed-text"  # model name for embeddings
 embedding_server = "local"            # server from [servers] to use
-top_n = 8                             # max memories injected per turn
+top_n = 3                             # most memories added to a message
+min_score = 0.57                      # how well a memory must fit to be added
+min_score_chunks = 0.74               # the same for passages of earlier conversations
+# put before a message to embed it; bge models want:
+# embedding_query_prefix = "Represent this sentence for searching relevant passages: "
 decay_half_life_days = 90             # time decay for curated memories
 extraction_on_clear = true            # run extraction on /clear
 
@@ -77,8 +81,8 @@ The embedding server must support OpenAI-compatible `/embeddings` endpoint. All 
 ### How It Works
 
 1. **Automatic archival**: Each conversation turn is chunked (500 tokens, 50-token overlap), embedded, and stored in the project database
-2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (HNSW), fused with reciprocal rank fusion
-3. **Injection**: Top-N memories are injected into the system prompt as a `<memories>` block
+2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
+3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block
 4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories. After `/clear` this runs in the background
 5. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
 
@@ -257,7 +261,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `ultrathink` (in a message) | Max thinking for that turn, including its tool calls |
 | `Ctrl+C` | Cancel a running compaction / Stop the model and its tools (when busy) / Quit (when idle) |
 | `Ctrl+T` | Toggle thinking display |
-| `Esc` | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
+| `Esc` `Esc` `Esc` (quickly) | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
 | `Enter` while the model works | Queues the message; it is sent when the model is done |
 | `A` | Allow tool call |
 | `D` | Deny tool call |
@@ -445,8 +449,9 @@ Re-read the todo list and say in one line whether you are on track.
 
 The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
 shows `⏰ NAME`. A message that is still waiting is not queued twice. Files are
-re-read when they change (checked every 10 s, which is also the timing
-resolution). Last runs are kept in `~/.local/state/llama-chat/schedule-state.json`.
+re-read when they change, no restart needed (checked every 10 s, which is also
+the timing resolution); a message still waiting is sent as edited, or not at all
+if removed or disabled. Last runs are kept in `~/.local/state/llama-chat/schedule-state.json`.
 
 `/schedule` lists entries with next and last run; `/schedule run NAME` sends
 one now; `/schedule pause` / `resume`; `/schedule reload`.
