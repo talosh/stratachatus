@@ -56,8 +56,12 @@ pub struct AgentSpec {
 }
 
 pub fn parse_args(arguments: &str) -> Result<SubagentArgs, String> {
-    serde_json::from_str::<SubagentArgs>(arguments)
-        .map_err(|e| format!("Invalid subagent arguments: {e}"))
+    let args = serde_json::from_str::<SubagentArgs>(arguments)
+        .map_err(|e| format!("Invalid subagent arguments: {e}"))?;
+    if args.agents.is_empty() {
+        return Err("Invalid subagent arguments: agents is empty".into());
+    }
+    Ok(args)
 }
 
 pub fn tool_definition() -> ToolDefinition {

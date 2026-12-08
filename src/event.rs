@@ -9,7 +9,19 @@ use crate::mcp::McpServer;
 #[allow(dead_code)]
 pub enum AppEvent {
     Key(KeyEvent),
+    /// From the work of one turn (reply, tools, subagents): dropped if that
+    /// turn was stopped or cleared meanwhile.
+    Turn {
+        turn: u64,
+        event: Box<AppEvent>,
+    },
     Stream(StreamEvent),
+    /// The reply could not be completed.
+    StreamFailed(String),
+    SubagentFailed {
+        index: usize,
+        error: String,
+    },
     ToolResult {
         tool_call_id: String,
         result: String,
@@ -67,8 +79,9 @@ pub enum AppEvent {
         disabled: bool,
         reason: String,
     },
+    /// Background extraction after /clear finished.
     MemoryExtractionDone {
-        session_id: i64,
+        message: String,
     },
     BackgroundTaskDone {
         label: String,

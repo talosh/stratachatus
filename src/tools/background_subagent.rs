@@ -44,45 +44,41 @@ pub async fn run_background_subagents(
     mut abort_rx: oneshot::Receiver<()>,
 ) {
     let run_agents = async {
-        let mut handles = Vec::new();
+        // A JoinSet: cancelling drops it, which stops the agents.
+        let mut set = tokio::task::JoinSet::new();
         for (i, agent) in agents.into_iter().enumerate() {
-            let ctx = ctx.clone();
-            let tx = tx.clone();
-            let label = label.clone();
-            handles.push(tokio::spawn(async move {
-                run_single_agent(i, agent, ctx, tx, label).await
-            }));
+            set.spawn(run_single_agent(
+                i,
+                agent,
+                ctx.clone(),
+                tx.clone(),
+                label.clone(),
+            ));
         }
 
-        let mut agent_results: Vec<(usize, Vec<String>)> = Vec::new();
-        for handle in handles {
-            match handle.await {
-                Ok(result) => agent_results.push(result),
-                Err(e) => agent_results.push((usize::MAX, vec![format!("Agent panicked: {e}")])),
-            }
+        let mut agent_results: Vec<(usize, Vec<String>, bool)> = Vec::new();
+        while let Some(r) = set.join_next().await {
+            agent_results.push(
+                r.unwrap_or_else(|e| (usize::MAX, vec![format!("[agent failed: {e}]")], false)),
+            );
         }
-        agent_results.sort_by_key(|(idx, _)| *idx);
+        agent_results.sort_by_key(|(idx, ..)| *idx);
+        let success = agent_results.iter().any(|r| r.2);
 
         let mut combined = String::new();
-        for (i, (_, parts)) in agent_results.iter().enumerate() {
+        for (i, (_, parts, _)) in agent_results.iter().enumerate() {
             combined.push_str(&format!("[agent-{} result]\n", i));
             combined.push_str(&parts.join("\n"));
             combined.push_str("\n\n");
         }
-        combined.trim().to_string()
+        (combined.trim().to_string(), success)
     };
 
     tokio::select! {
-        result = run_agents => {
-            let _ = tx.send(AppEvent::BackgroundTaskDone { label, result, success: true });
+        (result, success) = run_agents => {
+            let _ = tx.send(AppEvent::BackgroundTaskDone { label, result, success });
         }
-        _ = &mut abort_rx => {
-            let _ = tx.send(AppEvent::BackgroundTaskDone {
-                label,
-                result: "(cancelled)".to_string(),
-                success: false,
-            });
-        }
+        _ = &mut abort_rx => {} // cancelled: already recorded
     }
 }
 
@@ -123,7 +119,7 @@ async fn run_single_agent(
     ctx: Context,
     tx: mpsc::UnboundedSender<AppEvent>,
     label: String,
-) -> (usize, Vec<String>) {
+) -> (usize, Vec<String>, bool) {
     let mut conversation = Vec::new();
     if let Some(ref sys) = agent.system {
         conversation.push(Message {
@@ -159,48 +155,53 @@ async fn run_single_agent(
             reasoning_effort: None,
             reasoning_budget_tokens: None,
         };
-        tokio::spawn(async move {
-            let _ = client.chat_stream(request, stream_tx).await;
-        });
-
         let mut streaming_buffer = String::new();
         let mut assembling_tool_calls: HashMap<u32, ToolCall> = HashMap::new();
-        while let Some(event) = stream_rx.recv().await {
-            match event {
-                StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
-                StreamEvent::Token(text) => {
-                    streaming_buffer.push_str(&text);
-                    let _ = tx.send(AppEvent::BackgroundTaskOutput {
-                        label: label.clone(),
-                        chunk: text,
-                    });
-                }
-                StreamEvent::ToolCallDelta(delta) => {
-                    let entry =
-                        assembling_tool_calls
-                            .entry(delta.index)
-                            .or_insert_with(|| ToolCall {
-                                id: String::new(),
-                                call_type: "function".into(),
-                                function: FunctionCall {
-                                    name: String::new(),
-                                    arguments: String::new(),
-                                },
-                            });
-                    if let Some(id) = delta.id {
-                        entry.id = id;
+        let collect = async {
+            while let Some(event) = stream_rx.recv().await {
+                match event {
+                    StreamEvent::Reasoning(_) | StreamEvent::Usage(_) | StreamEvent::Done => {}
+                    StreamEvent::Token(text) => {
+                        streaming_buffer.push_str(&text);
+                        let _ = tx.send(AppEvent::BackgroundTaskOutput {
+                            label: label.clone(),
+                            chunk: text,
+                        });
                     }
-                    if let Some(ref fc) = delta.function {
-                        if let Some(ref name) = fc.name {
-                            entry.function.name.push_str(name);
+                    StreamEvent::ToolCallDelta(delta) => {
+                        let entry =
+                            assembling_tool_calls
+                                .entry(delta.index)
+                                .or_insert_with(|| ToolCall {
+                                    id: String::new(),
+                                    call_type: "function".into(),
+                                    function: FunctionCall {
+                                        name: String::new(),
+                                        arguments: String::new(),
+                                    },
+                                });
+                        if let Some(id) = delta.id {
+                            entry.id = id;
                         }
-                        if let Some(ref args) = fc.arguments {
-                            entry.function.arguments.push_str(args);
+                        if let Some(ref fc) = delta.function {
+                            if let Some(ref name) = fc.name {
+                                entry.function.name.push_str(name);
+                            }
+                            if let Some(ref args) = fc.arguments {
+                                entry.function.arguments.push_str(args);
+                            }
                         }
                     }
                 }
-                StreamEvent::Done => break,
             }
+        };
+        let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), collect);
+        if let Err(e) = sent {
+            if !streaming_buffer.is_empty() {
+                result_parts.push(streaming_buffer);
+            }
+            result_parts.push(format!("[agent failed: {e:#}]"));
+            return (index, result_parts, false);
         }
 
         let mut sorted: Vec<(u32, ToolCall)> = assembling_tool_calls.into_iter().collect();
@@ -250,7 +251,7 @@ async fn run_single_agent(
         }
     }
 
-    (index, result_parts)
+    (index, result_parts, true)
 }
 
 /// Truncate a string for display in progress messages.

@@ -55,10 +55,9 @@ fn format_tool_command(name: &str, raw: &str) -> String {
 }
 
 fn truncate_display(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max])
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((i, _)) => format!("{}...", &s[..i]),
     }
 }
 
@@ -93,11 +92,7 @@ fn parse_streaming_think_tags(buffer: &str) -> (Vec<(String, bool)>, String) {
 
 fn get_collapsed_preview(content: &str, max_len: usize) -> String {
     let first_line = content.lines().next().unwrap_or(content);
-    let preview = if first_line.len() > max_len {
-        format!("{}...", &first_line[..max_len])
-    } else {
-        first_line.to_string()
-    };
+    let preview = truncate_display(first_line, max_len);
     let line_count = content.lines().count();
     if line_count > 1 {
         format!("{preview} ({line_count} lines)")
@@ -212,7 +207,12 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 // Show a concise version of the command — for shell tools
                 // show just the command string, for file tools show path only,
                 // and truncate very long argument strings.
-                let display = format_tool_command(name, command);
+                // While it waits for approval, all of it must be readable.
+                let display = if status == "pending" {
+                    command.clone()
+                } else {
+                    format_tool_command(name, command)
+                };
                 for cmd_line in display.lines() {
                     lines.push(Line::from(Span::styled(
                         format!("  {cmd_line}"),
@@ -467,4 +467,22 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         chat
     };
     f.render_widget(chat.scroll((scroll, 0)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_never_splits_a_character() {
+        for pad in 0..4 {
+            let s = format!("{}{}", "a".repeat(pad), "Привіт🦀".repeat(40));
+            for max in [1, 60, 119, 120, 121] {
+                let t = truncate_display(&s, max);
+                assert_eq!(t.chars().count(), max + 3);
+                get_collapsed_preview(&s, max);
+            }
+        }
+        assert_eq!(truncate_display("short", 120), "short");
+    }
 }

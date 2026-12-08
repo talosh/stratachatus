@@ -194,7 +194,27 @@ async fn main() -> Result<()> {
     if let Some(note) = crate::app_tools::project_mcp_notice(&project_dir, &mcp_config) {
         app.messages.push(app::ChatEntry::System(note));
     }
+    if let Some(note) = crate::tools::permissions::legacy_notice(&project_dir) {
+        app.messages.push(app::ChatEntry::System(note));
+    }
 
+    // A crash must not leave the terminal unusable and its message unseen.
+    // (Only here: a panic in a worker task does not end the app.)
+    let main_thread = std::thread::current().id();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == main_thread {
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                io::stdout(),
+                DisableBracketedPaste,
+                DisableMouseCapture,
+                LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            default_hook(info);
+        }
+    }));
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     // Bracketed paste: a paste arrives as one Event::Paste instead of key
@@ -243,13 +263,14 @@ async fn main() -> Result<()> {
         })?;
 
     let health_tx = event_tx.clone();
-    let health_server = app.api_client.server().clone();
+    let (health_watch, mut health_server) =
+        tokio::sync::watch::channel(app.api_client.server().clone());
     tokio::spawn(async move {
         let client = reqwest::Client::new();
         loop {
-            let url = format!("{}/models", health_server.url);
-            let mut req = client.get(&url);
-            if let Some(ref key) = health_server.api_key {
+            let server = health_server.borrow_and_update().clone();
+            let mut req = client.get(format!("{}/models", server.url));
+            if let Some(ref key) = server.api_key {
                 req = req.bearer_auth(key);
             }
             let healthy = req
@@ -257,8 +278,17 @@ async fn main() -> Result<()> {
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
-            let _ = health_tx.send(AppEvent::HealthCheck(healthy));
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            // Not if the server was switched during the check.
+            match health_server.has_changed() {
+                Ok(false) => {
+                    let _ = health_tx.send(AppEvent::HealthCheck(healthy));
+                }
+                Ok(true) => continue,
+                Err(_) => break,
+            }
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(30), health_server.changed())
+                    .await;
         }
     });
 
@@ -276,7 +306,8 @@ async fn main() -> Result<()> {
     let poll_tx = event_tx.clone();
     let poll_interval = app.config.background.poll_interval;
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval));
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(poll_interval.max(1)));
         interval.tick().await; // skip the immediate first tick
         loop {
             interval.tick().await;
@@ -285,6 +316,15 @@ async fn main() -> Result<()> {
     });
 
     loop {
+        // The health check follows /server.
+        health_watch.send_if_modified(|s| {
+            let now = app.api_client.server();
+            let changed = s.url != now.url || s.api_key != now.api_key;
+            if changed {
+                *s = now.clone();
+            }
+            changed
+        });
         terminal.draw(|f| {
             ui::draw(f, &app, &app.theme.clone());
         })?;
@@ -298,7 +338,21 @@ async fn main() -> Result<()> {
         let mut pending = event_rx.recv().await;
         let mut batch = 0;
         while let Some(event) = pending.take() {
+            let event = match event {
+                // Left over from work that was stopped or cleared.
+                AppEvent::Turn { turn, .. } if turn != app.turn => {
+                    pending = event_rx.try_recv().ok();
+                    continue;
+                }
+                AppEvent::Turn { event, .. } => *event,
+                other => other,
+            };
             match event {
+                AppEvent::Turn { .. } => {} // unwrapped above
+                AppEvent::StreamFailed(e) => app.handle_stream_failed(e),
+                AppEvent::SubagentFailed { index, error } => {
+                    app.handle_subagent_failed(index, error);
+                }
                 AppEvent::Key(key) => {
                     app.last_activity = std::time::Instant::now();
                     // Scrolling and the prompt view work in every state.
@@ -335,6 +389,15 @@ async fn main() -> Result<()> {
                             KeyCode::Esc => {
                                 app.pattern_input = None;
                             }
+                            KeyCode::Char(c)
+                                if key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                            {
+                                if c == 'c' && key.modifiers.contains(KeyModifiers::CONTROL) {
+                                    app.abort_streaming();
+                                }
+                            }
                             KeyCode::Char(c) => {
                                 if let Some(ref mut buf) = app.pattern_input {
                                     buf.push(c);
@@ -348,27 +411,13 @@ async fn main() -> Result<()> {
                             _ => {}
                         }
                     } else if app.pending_permission.is_some() {
-                        match key.code {
-                            KeyCode::Char('a') | KeyCode::Char('A') => {
-                                app.handle_permission_response(true, false);
-                            }
-                            KeyCode::Char('d') | KeyCode::Char('D') => {
-                                app.handle_permission_response(false, false);
-                            }
-                            KeyCode::Char('s') | KeyCode::Char('S') => {
-                                app.handle_permission_response(true, true);
-                            }
-                            KeyCode::Char('p') | KeyCode::Char('P') => {
-                                app.pattern_input = Some(String::new());
-                            }
-                            _ => {}
-                        }
+                        app.handle_permission_key(key);
                     } else {
                         match key.code {
                             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 if app.compaction.is_some() {
                                     app.cancel_compaction();
-                                } else if app.waiting_for_response {
+                                } else if app.busy() {
                                     app.abort_streaming();
                                 } else {
                                     app.should_quit = true;
@@ -379,11 +428,10 @@ async fn main() -> Result<()> {
                             {
                                 app.cycle_thinking_level();
                             }
-                            KeyCode::Char('t' | 'T') if app.waiting_for_response => {
+                            KeyCode::Char('t' | 'T')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
                                 app.toggle_thinking();
-                            }
-                            KeyCode::Char(' ') if app.waiting_for_response => {
-                                app.abort_streaming();
                             }
                             KeyCode::Enter
                                 if key
@@ -400,6 +448,9 @@ async fn main() -> Result<()> {
                             }
                             KeyCode::Down => {
                                 app.arrow_down();
+                            }
+                            KeyCode::Esc if app.busy() => {
+                                app.abort_streaming();
                             }
                             KeyCode::Esc => {
                                 app.should_quit = true;
@@ -516,8 +567,9 @@ async fn main() -> Result<()> {
                         app.memory_session_id = Some(id);
                     }
                 }
-                AppEvent::MemoryExtractionDone { session_id: _ } => {
-                    app.memory_session_id = None;
+                AppEvent::MemoryExtractionDone { message } => {
+                    app.messages.push(app::ChatEntry::System(message));
+                    app.warm_prefix();
                 }
                 AppEvent::BackgroundTaskDone {
                     label,
@@ -525,41 +577,13 @@ async fn main() -> Result<()> {
                     success,
                 } => {
                     app.bg_tasks.complete(&label, result, success);
-                    // If idle, inject results and prompt the LLM
-                    if !app.waiting_for_response && app.pending_tool_calls.is_empty() {
-                        let completed = app.bg_tasks.drain_completed();
-                        for r in completed {
-                            let status = if r.success { "completed" } else { "failed" };
-                            let content = format!(
-                                "[Background task '{}' ({}) {} after {:.1}s]\n{}",
-                                r.label,
-                                r.tool_name,
-                                status,
-                                r.elapsed.as_secs_f64(),
-                                app.fit_tool_output(r.result.clone(), &r.label)
-                            );
-                            app.conversation.push(crate::api::types::Message {
-                                role: "system".into(),
-                                content: Some(content.clone()),
-                                tool_calls: None,
-                                tool_call_id: None,
-                                reasoning_content: None,
-                            });
-                            app.messages.push(app::ChatEntry::System(content));
-                        }
-                        app.request_next();
-                    }
-                    // If busy, results stay in the queue for drain at end of tool chain
+                    // on_idle passes it on to the model.
                 }
                 AppEvent::BackgroundTaskOutput { label, chunk } => {
                     app.bg_tasks.append_output(&label, chunk);
                 }
                 AppEvent::BackgroundTaskPoll => {
-                    if app.bg_tasks.has_running_tasks()
-                        && app.compaction.is_none()
-                        && !app.waiting_for_response
-                        && app.pending_tool_calls.is_empty()
-                    {
+                    if app.bg_tasks.has_running_tasks() && app.idle() {
                         let summary = app.bg_tasks.running_summary();
                         let content = format!("[Background tasks still running:]\n{}", summary);
                         app.conversation.push(crate::api::types::Message {
@@ -574,6 +598,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            app.on_idle();
             batch += 1;
             if batch < 512 && !app.should_quit {
                 pending = event_rx.try_recv().ok();
@@ -601,8 +626,10 @@ async fn main() -> Result<()> {
         let secs = app.config.memory.extraction_timeout_secs;
         println!("Saving memories from this session (up to {secs}s, Ctrl+C to skip)...");
         match tokio::time::timeout(std::time::Duration::from_secs(secs), task).await {
-            Ok(_) => println!("Memories saved."),
-            Err(_) => println!("Timed out; the session will be extracted on next start."),
+            Ok(Ok(Ok(()))) => println!("Memories saved."),
+            Ok(Ok(Err(e))) => println!("Memories not saved: {e}."),
+            Ok(Err(e)) => println!("Memories not saved: {e}."),
+            Err(_) => println!("Timed out; the session will be extracted on a later start."),
         }
     }
 

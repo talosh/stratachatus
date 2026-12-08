@@ -24,6 +24,13 @@ use crate::memory::embed::EmbeddingClient;
 use crate::memory::store::{Store, default_paths};
 use crate::memory::types::now;
 
+/// Unparseable extraction replies before a session is given up on.
+const MAX_BAD_EXTRACTIONS: i64 = 3;
+
+fn bad_extraction_key(session_id: i64) -> String {
+    format!("bad_extractions:{session_id}")
+}
+
 /// Public facade. All app-side interactions go through this type.
 pub struct MemoryService {
     global: Arc<Store>,
@@ -334,6 +341,10 @@ impl MemoryService {
                 "UPDATE sessions SET ended_at = ?, title = COALESCE(?, title) WHERE id = ?",
                 params![now(), title, session_id],
             )?;
+            guard.execute(
+                "DELETE FROM meta WHERE k = ?",
+                params![bad_extraction_key(session_id)],
+            )?;
             Ok(())
         })
         .await
@@ -418,7 +429,7 @@ impl MemoryService {
         session_id: i64,
         model_name: String,
     ) -> Result<(), MemoryError> {
-        let title = crate::memory::extract::run(
+        let result = crate::memory::extract::run(
             api,
             &self.embed,
             Arc::clone(&self.project),
@@ -426,8 +437,40 @@ impl MemoryService {
             session_id,
             model_name,
         )
-        .await?;
-        self.end_session_mark(session_id, title).await
+        .await;
+        match result {
+            Ok(title) => self.end_session_mark(session_id, title).await,
+            // The session stays open, so recover_orphans retries it. A reply we
+            // cannot parse costs a full model run each time, so give up on
+            // those after a few; a server that is down costs nothing.
+            Err(MemoryError::BadExtraction) => {
+                if self.count_bad_extraction(session_id).await? >= MAX_BAD_EXTRACTIONS {
+                    self.end_session_mark(session_id, None).await?;
+                }
+                Err(MemoryError::BadExtraction)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Count an unparseable extraction reply for this session (kept in `meta`,
+    /// so no schema change). Returns the total so far.
+    async fn count_bad_extraction(&self, session_id: i64) -> Result<i64, MemoryError> {
+        let store = Arc::clone(&self.project);
+        tokio::task::spawn_blocking(move || -> Result<i64, MemoryError> {
+            let conn = store.conn();
+            let guard = conn.lock().expect("poisoned");
+            let n: String = guard.query_row(
+                "INSERT INTO meta(k, v) VALUES (?, '1')
+                 ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1
+                 RETURNING CAST(v AS TEXT)",
+                params![bad_extraction_key(session_id)],
+                |r| r.get(0),
+            )?;
+            Ok(n.parse().unwrap_or(MAX_BAD_EXTRACTIONS))
+        })
+        .await
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
     }
 
     /// Find sessions with ended_at IS NULL and started_at > 1h ago, and run
@@ -474,4 +517,128 @@ impl MemoryService {
 pub mod __test {
     pub use crate::memory::chunk::{ChunkSlice, split as split_chunks};
     pub use crate::memory::schema::init as init_schema;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::client::ApiClient;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn server(url: String) -> ServerConfig {
+        ServerConfig {
+            name: "t".into(),
+            url,
+            api_key: None,
+        }
+    }
+
+    /// A chat server that always streams `reply`.
+    async fn chat_server(reply: &str) -> ApiClient {
+        let chunk = serde_json::json!({"id": "a", "choices": [
+            {"index": 0, "delta": {"content": reply}, "finish_reason": "stop"}]});
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                // the whole request: headers, then Content-Length bytes
+                loop {
+                    let n = s.read(&mut b).await.unwrap_or(0);
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let done = text.split_once("\r\n\r\n").is_some_and(|(h, body)| {
+                        let len = h.split("content-length: ").nth(1);
+                        let len = len.and_then(|l| l.lines().next()?.parse().ok());
+                        body.len() >= len.unwrap_or(0)
+                    });
+                    if n == 0 || done {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(format!("{head}{body}").as_bytes()).await;
+            }
+        });
+        ApiClient::new(server(url))
+    }
+
+    fn dead_server() -> ServerConfig {
+        server("http://127.0.0.1:1".into())
+    }
+
+    /// Service with one open session holding one message; no embeddings.
+    async fn service() -> (tempfile::TempDir, MemoryService, i64) {
+        let d = tempfile::tempdir().unwrap();
+        let open = |scope, f: &str| Arc::new(Store::open(scope, d.path().join(f), "t", 3).unwrap());
+        let svc = MemoryService {
+            global: open(Scope::Global, "g.db"),
+            project: open(Scope::Project, "p.db"),
+            embed: EmbeddingClient::new(dead_server(), "t".into()),
+            top_n: 8,
+            decay_half_life_days: 90,
+            chunk_limits: Default::default(),
+            embedding_dim: 3,
+        };
+        let id = svc.begin_session(None, None).await.unwrap();
+        svc.archive_turn(id, "user", "hello".into()).await.unwrap();
+        (d, svc, id)
+    }
+
+    fn ended(svc: &MemoryService, id: i64) -> bool {
+        let conn = svc.project.conn();
+        let guard = conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT ended_at IS NOT NULL FROM sessions WHERE id = ?",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    const GOOD: &str = r#"{"title":"t","memories":[{"content":"x","kind":"project"}]}"#;
+
+    #[tokio::test]
+    async fn unreachable_model_leaves_session_open_for_retry() {
+        let (_d, svc, id) = service().await;
+        let down = ApiClient::new(dead_server());
+        for _ in 0..5 {
+            assert!(svc.extract_session(&down, id, "m".into()).await.is_err());
+            assert!(!ended(&svc, id));
+        }
+        let up = chat_server(GOOD).await;
+        svc.extract_session(&up, id, "m".into()).await.unwrap();
+        assert!(ended(&svc, id));
+        assert_eq!(svc.list(Scope::Project, 9).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bad_json_is_retried_then_given_up() {
+        let (_d, svc, id) = service().await;
+        let bad = chat_server("sorry, no JSON today").await;
+        for _ in 1..MAX_BAD_EXTRACTIONS {
+            let r = svc.extract_session(&bad, id, "m".into()).await;
+            assert!(matches!(r, Err(MemoryError::BadExtraction)), "{r:?}");
+            assert!(!ended(&svc, id));
+        }
+        assert!(svc.extract_session(&bad, id, "m".into()).await.is_err());
+        assert!(ended(&svc, id));
+    }
+
+    #[tokio::test]
+    async fn bad_json_then_good_saves_the_memories() {
+        let (_d, svc, id) = service().await;
+        let bad = chat_server("{").await;
+        assert!(svc.extract_session(&bad, id, "m".into()).await.is_err());
+        let good = chat_server(GOOD).await;
+        svc.extract_session(&good, id, "m".into()).await.unwrap();
+        assert!(ended(&svc, id));
+        assert_eq!(svc.list(Scope::Project, 9).await.unwrap().len(), 1);
+    }
 }

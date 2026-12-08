@@ -12,6 +12,17 @@ pub fn parse_sse_line(line: &str) -> Option<ChatResponse> {
     serde_json::from_str(data).ok()
 }
 
+/// Take the text at the start of `raw`, leaving an unfinished character (a
+/// chunk may end in the middle of one) for the next call.
+pub fn take_utf8(raw: &mut Vec<u8>) -> String {
+    let n = match std::str::from_utf8(raw) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => raw.len(),
+    };
+    let head: Vec<u8> = raw.drain(..n).collect();
+    String::from_utf8_lossy(&head).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

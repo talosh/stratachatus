@@ -177,7 +177,7 @@ impl App {
                 _ => "No system prompt (no SYSTEM.md found).".into(),
             },
             Some("reload") => {
-                if self.waiting_for_response || self.compaction.is_some() {
+                if !self.idle() {
                     return "Busy: wait for the current reply to finish, then /system reload."
                         .into();
                 }
@@ -382,6 +382,8 @@ impl App {
     pub fn cancel_compaction(&mut self) {
         if let Some(c) = self.compaction.take() {
             c.task.abort();
+            self.turn_busy = false;
+            self.unqueue_input();
             // Do not retry automatically until the model has replied again.
             self.compacted_since_reply = true;
             self.messages.push(ChatEntry::System(
@@ -394,6 +396,7 @@ impl App {
         let Some(job) = self.compaction.take() else {
             return; // cancelled
         };
+        self.turn_busy = false; // start_streaming sets it again
         // No retry loop: the next automatic attempt waits for a model reply.
         self.compacted_since_reply = true;
         let secs = job.started.elapsed().as_secs_f64();
@@ -515,8 +518,7 @@ impl App {
             return;
         }
         if !self.config.context.warm_on_start
-            || self.waiting_for_response
-            || self.compaction.is_some()
+            || !self.idle()
             || head == 0
             || head < self.conversation.len()
         {
@@ -587,9 +589,7 @@ impl App {
         if cfg.idle_compact_secs == 0
             || self.compaction.is_some()
             || self.compacted_since_reply
-            || self.waiting_for_response
-            || !self.pending_tool_calls.is_empty()
-            || self.pending_permission.is_some()
+            || self.busy()
             || self.bg_tasks.has_running_tasks()
             || self.last_activity.elapsed().as_secs() < cfg.idle_compact_secs
             || self.estimate_prompt_tokens() < cfg.idle_compact_min_tokens
@@ -846,21 +846,21 @@ fn prune_dir(dir: &std::path::Path, keep: usize) {
 /// Run the summary request and collect its text.
 async fn run_summary(client: ApiClient, request: ChatRequest) -> CompactOutcome {
     let (stx, mut srx) = mpsc::unbounded_channel();
-    let handle = tokio::spawn(async move { client.chat_stream(request, stx).await });
-    let mut text = String::new();
-    let mut usage = None;
-    while let Some(ev) = srx.recv().await {
-        match ev {
-            StreamEvent::Token(t) => text.push_str(&t),
-            StreamEvent::Usage(u) => usage = Some(u),
-            StreamEvent::Reasoning(_) | StreamEvent::ToolCallDelta(_) | StreamEvent::Done => {}
+    let collect = async {
+        let mut text = String::new();
+        let mut usage = None;
+        while let Some(ev) = srx.recv().await {
+            match ev {
+                StreamEvent::Token(t) => text.push_str(&t),
+                StreamEvent::Usage(u) => usage = Some(u),
+                StreamEvent::Reasoning(_) | StreamEvent::ToolCallDelta(_) | StreamEvent::Done => {}
+            }
         }
-    }
-    let result = match handle.await {
-        Ok(Ok(())) => Ok(text),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(e) => Err(e.to_string()),
+        (text, usage)
     };
+    // Joined, not spawned, so that cancelling also stops the server.
+    let (sent, (text, usage)) = tokio::join!(client.chat_stream(request, stx), collect);
+    let result = sent.map(|()| text).map_err(|e| e.to_string());
     CompactOutcome { result, usage }
 }
 

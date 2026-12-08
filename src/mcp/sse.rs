@@ -90,10 +90,12 @@ impl SseTransport {
             tokio::spawn(async move {
                 let mut stream = resp.bytes_stream();
                 let mut buf = String::new();
+                let mut raw: Vec<u8> = Vec::new();
                 let mut endpoint_tx = Some(endpoint_tx);
                 let mut post_url: Option<String> = None;
                 while let Some(Ok(chunk)) = stream.next().await {
-                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                    raw.extend_from_slice(&chunk);
+                    buf.push_str(&crate::api::stream::take_utf8(&mut raw));
                     for (event, data) in take_events(&mut buf) {
                         if event == "endpoint" {
                             let u = resolve_endpoint(&url, data.trim());

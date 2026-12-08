@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::api::client::ApiClient;
@@ -75,34 +75,58 @@ pub fn load_transcript(store: &Store, session_id: i64) -> Result<String, MemoryE
     Ok(out)
 }
 
-/// Dedup check: cosine similarity > threshold to any existing memory of same
-/// kind counts as a duplicate. Returns Some(existing_id) if dup.
-#[allow(dead_code)]
-pub fn find_duplicate(
-    store: &Store,
+/// Nearest neighbours looked at when checking for a duplicate.
+const DEDUP_CANDIDATES: i64 = 20;
+
+/// An existing memory of the same kind that says the same thing: identical
+/// text, or cosine similarity >= DEDUP_THRESHOLD.
+///
+/// The KNN query must not be joined with `memories`: SQLite then walks
+/// `memories` by kind and probes the vector table per row, so `LIMIT 1` is the
+/// first memory of that kind instead of the nearest one.
+fn find_duplicate(
+    conn: &rusqlite::Connection,
     kind: Kind,
-    candidate_vec: &[f32],
+    content: &str,
+    emb: Option<&[f32]>,
 ) -> Result<Option<i64>, MemoryError> {
-    let conn = store.conn();
-    let guard = conn.lock().expect("poisoned");
-    let qjson = serde_json::to_string(candidate_vec).unwrap();
-    let mut stmt = guard.prepare(
-        "SELECT v.rowid, v.distance
-         FROM memories_vec v
-         JOIN memories m ON m.id = v.rowid
-         WHERE m.kind = ?
-           AND knn_match(v.distance, vector_from_json(?, 'float4'))
-         LIMIT 1",
+    let same_text = conn
+        .query_row(
+            "SELECT id FROM memories WHERE kind = ? AND content = ? LIMIT 1",
+            params![kind.as_str(), content],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(v) = emb.filter(|v| !v.is_empty()) else {
+        return Ok(same_text);
+    };
+    if same_text.is_some() {
+        return Ok(same_text);
+    }
+
+    let mut knn = conn.prepare(
+        "SELECT rowid, distance FROM memories_vec
+         WHERE knn_match(distance, vector_from_json(?, 'float4'))
+         LIMIT ?",
     )?;
-    let hit: Option<(i64, f64)> = stmt
-        .query_row(params![kind.as_str(), qjson], |r| {
+    let hits: Vec<(i64, f64)> = knn
+        .query_map(params![serde_json::to_string(v)?, DEDUP_CANDIDATES], |r| {
             Ok((r.get(0)?, r.get(1)?))
-        })
-        .ok();
-    if let Some((id, distance)) = hit {
+        })?
+        .collect::<Result<_, _>>()?;
+    for (id, distance) in hits {
         // cosine distance in sqlite-vector-rs is 1 - similarity
-        let similarity = 1.0 - distance as f32;
-        if similarity >= DEDUP_THRESHOLD {
+        if (1.0 - distance as f32) < DEDUP_THRESHOLD {
+            continue;
+        }
+        let same_kind = conn
+            .query_row(
+                "SELECT 1 FROM memories WHERE id = ? AND kind = ?",
+                params![id, kind.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if same_kind.is_some() {
             return Ok(Some(id));
         }
     }
@@ -120,29 +144,7 @@ pub fn upsert_extracted(
     let mut guard = conn.lock().expect("poisoned");
     let ts = now();
 
-    let dup_id = if let Some(ref v) = emb {
-        // Use the same connection for the dup probe — borrow the lock we hold.
-        let qjson = serde_json::to_string(v).unwrap();
-        let hit: Option<(i64, f64)> = guard
-            .query_row(
-                "SELECT v.rowid, v.distance
-             FROM memories_vec v JOIN memories m ON m.id = v.rowid
-             WHERE m.kind = ? AND knn_match(v.distance, vector_from_json(?, 'float4'))
-             LIMIT 1",
-                params![kind.as_str(), qjson],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-        hit.and_then(|(id, d)| {
-            if (1.0 - d as f32) >= DEDUP_THRESHOLD {
-                Some(id)
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
+    let dup_id = find_duplicate(&guard, kind, &content, emb.as_deref())?;
 
     let tx = guard.transaction()?;
     if let Some(id) = dup_id {
@@ -178,7 +180,8 @@ pub fn upsert_extracted(
 }
 
 /// High-level driver: load transcript, ask the model, parse, dedup, write.
-/// Returns the extracted title (if any).
+/// Returns the extracted title (if any). Errors if the server failed (`Http`)
+/// or its reply was not the JSON asked for (`BadExtraction`).
 pub async fn run(
     api: &ApiClient,
     embed: &EmbeddingClient,
@@ -224,22 +227,22 @@ pub async fn run(
         reasoning_budget_tokens: None,
     };
 
+    // Joined, not spawned: a caller's timeout then also drops the request,
+    // instead of leaving the server generating for nobody.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let api_clone = api.clone();
-    let task = tokio::spawn(async move { api_clone.chat_stream(req, tx).await });
-
-    let mut buf = String::new();
-    while let Some(ev) = rx.recv().await {
-        if let crate::api::client::StreamEvent::Token(t) = ev {
-            buf.push_str(&t);
+    let collect = async {
+        let mut buf = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let crate::api::client::StreamEvent::Token(t) = ev {
+                buf.push_str(&t);
+            }
         }
-    }
-    task.await.ok();
-
-    let Some(payload) = parse_payload(&buf) else {
-        eprintln!("[memory] extraction returned malformed JSON, skipping");
-        return Ok(None);
+        buf
     };
+    let (sent, buf) = tokio::join!(api.chat_stream(req, tx), collect);
+    sent.map_err(|e| MemoryError::Http(format!("{e:#}")))?;
+
+    let payload = parse_payload(&buf).ok_or(MemoryError::BadExtraction)?;
 
     // Global-vs-project kind routing: user & feedback go global;
     // project & reference go project.
@@ -257,9 +260,9 @@ pub async fn run(
             .and_then(|mut v| v.pop());
         let content = m.content;
         let t = Arc::clone(&target);
-        let _ = tokio::task::spawn_blocking(move || upsert_extracted(t, kind, content, emb))
+        tokio::task::spawn_blocking(move || upsert_extracted(t, kind, content, emb))
             .await
-            .map_err(|e| MemoryError::Http(format!("join: {e}")))?;
+            .map_err(|e| MemoryError::Http(format!("join: {e}")))??;
     }
 
     Ok(payload.title)
@@ -288,5 +291,51 @@ mod tests {
     fn parse_malformed_returns_none() {
         assert!(parse_payload("{").is_none());
         assert!(parse_payload("hello world").is_none());
+    }
+
+    fn store() -> (tempfile::TempDir, Arc<Store>) {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(
+            crate::memory::types::Scope::Project,
+            d.path().join("m.db"),
+            "test",
+            3,
+        )
+        .unwrap();
+        (d, Arc::new(s))
+    }
+
+    fn add(s: &Arc<Store>, kind: Kind, text: &str, v: Option<[f32; 3]>) -> i64 {
+        upsert_extracted(Arc::clone(s), kind, text.into(), v.map(|v| v.to_vec())).unwrap();
+        s.conn()
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM memories", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn near_duplicate_found_when_not_the_first_of_its_kind() {
+        let (_d, s) = store();
+        assert_eq!(add(&s, Kind::Project, "a", Some([1.0, 0.0, 0.0])), 1);
+        assert_eq!(add(&s, Kind::Project, "b", Some([0.0, 1.0, 0.0])), 2);
+        assert_eq!(add(&s, Kind::Project, "b again", Some([0.0, 1.0, 0.05])), 2);
+        assert_eq!(add(&s, Kind::Project, "c", Some([0.0, 0.0, 1.0])), 3);
+    }
+
+    #[test]
+    fn duplicate_found_behind_a_nearer_memory_of_another_kind() {
+        let (_d, s) = store();
+        add(&s, Kind::User, "other kind", Some([0.0, 1.0, 0.0]));
+        assert_eq!(add(&s, Kind::Project, "b", Some([0.0, 1.0, 0.1])), 2);
+        assert_eq!(add(&s, Kind::Project, "b again", Some([0.0, 1.0, 0.0])), 2);
+    }
+
+    #[test]
+    fn identical_text_is_a_duplicate_without_embeddings() {
+        let (_d, s) = store();
+        assert_eq!(add(&s, Kind::Project, "same", None), 1);
+        assert_eq!(add(&s, Kind::Project, "same", None), 1);
+        assert_eq!(add(&s, Kind::User, "same", None), 2);
     }
 }

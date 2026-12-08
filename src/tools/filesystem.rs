@@ -432,6 +432,8 @@ impl Tool for GrepTool {
         match out.status.code() {
             Some(0) => {}
             Some(1) => return Ok("(no matches)".into()),
+            // Some files could not be read; the matches are still good.
+            Some(2) if !out.stdout.is_empty() => {}
             _ => bail!(
                 "grep failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -448,6 +450,15 @@ impl Tool for GrepTool {
             result.push(format!(
                 "[{} more matches not shown; narrow the pattern, path or glob]",
                 lines.len() - max
+            ));
+        }
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let n = err.lines().count();
+            result.push(format!(
+                "[{n} error{}, e.g. {}]",
+                if n == 1 { "" } else { "s" },
+                crate::web::clip(err.lines().next().unwrap_or("?"), 200)
             ));
         }
         Ok(result.join("\n"))
@@ -719,5 +730,24 @@ mod tests {
             .unwrap();
         assert_eq!(r, "(no matches)");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn grep_keeps_matches_when_a_file_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.txt"), "needle here").unwrap();
+        let locked = d.path().join("locked.txt");
+        std::fs::write(&locked, "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            return; // running as root
+        }
+        let args = serde_json::json!({"pattern": "needle", "path": d.path()});
+        let out = GrepTool.execute(&args.to_string()).await.unwrap();
+        assert!(
+            out.contains("needle here") && out.contains("[1 error"),
+            "{out}"
+        );
     }
 }

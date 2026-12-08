@@ -94,8 +94,13 @@ pub enum MemoryError {
     Sqlite(rusqlite::Error),
     Http(String),
     Json(serde_json::Error),
-    SchemaTooNew { found: i64, supported: i64 },
+    SchemaTooNew {
+        found: i64,
+        supported: i64,
+    },
     Disabled(String),
+    /// The model's extraction reply was not the JSON asked for.
+    BadExtraction,
 }
 
 impl fmt::Display for MemoryError {
@@ -109,6 +114,7 @@ impl fmt::Display for MemoryError {
                 write!(f, "schema version {found} newer than supported {supported}")
             }
             MemoryError::Disabled(reason) => write!(f, "disabled: {reason}"),
+            MemoryError::BadExtraction => write!(f, "the model did not return valid JSON"),
         }
     }
 }

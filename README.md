@@ -79,8 +79,8 @@ The embedding server must support OpenAI-compatible `/embeddings` endpoint. All 
 1. **Automatic archival**: Each conversation turn is chunked (500 tokens, 50-token overlap), embedded, and stored in the project database
 2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (HNSW), fused with reciprocal rank fusion
 3. **Injection**: Top-N memories are injected into the system prompt as a `<memories>` block
-4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories
-5. **Orphan recovery**: Crashed sessions are automatically extracted on next startup
+4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories. After `/clear` this runs in the background
+5. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
 
 Memories are scoped: global memories appear in all projects, project memories only in their project.
 
@@ -145,8 +145,14 @@ background jobs):
 - background subagents cannot ask, so anything that would ask is refused there
   with an explanation.
 
-"Save always" stores a rule in `.llama-chat/permissions.json` (the command for
-shell, `<tool> <arguments>` otherwise); `*` works as a wildcard.
+Saved rules live in `<config>/llama-chat/permissions.json`, per project path. A
+`.llama-chat/permissions.json` inside a project is ignored: a project must not
+approve its own commands. `S` saves exactly this command (for other tools
+`<tool> <arguments>`); in a pattern (`P`), `*` is a wildcard that, for shell
+commands, does not match `; & | < > $`, backticks or newlines, so `echo *` does
+not allow `echo hi; rm x`.
+
+Writing to `.git/` or `.llama-chat/` inside the project asks, too.
 
 **Deferred tools.** The tool list is part of the prompt prefix the server
 caches, so it never changes mid-session. Rarely used tools are only listed by
@@ -249,13 +255,17 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | Mouse wheel, `PgUp` / `PgDn` | Scroll the chat log; it stays put while new output arrives, until you scroll back to the bottom |
 | `Home` / `End` (empty input) | Top / bottom of the chat log |
 | `ultrathink` (in a message) | Max thinking for that turn, including its tool calls |
-| `Ctrl+C` | Cancel a running compaction / Stop generating (when streaming) / Quit (when idle) |
-| `t` | Toggle thinking display |
-| `Esc` | Quit |
+| `Ctrl+C` | Cancel a running compaction / Stop the model and its tools (when busy) / Quit (when idle) |
+| `Ctrl+T` | Toggle thinking display |
+| `Esc` | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
+| `Enter` while the model works | Queues the message; it is sent when the model is done |
 | `A` | Allow tool call |
 | `D` | Deny tool call |
-| `S` | Save always (persist to permissions.json) |
+| `S` | Save always (exactly this command) |
 | `P` | Save a glob pattern |
+
+Letters typed within a second of other typing do not answer a permission prompt;
+they go on into your draft.
 
 ### Prompt view
 
@@ -507,7 +517,6 @@ list_in_prompt = false
 SYSTEM.md              # system prompt (overrides ~/.config/llama-chat/SYSTEM.md)
 .agents/skills/        # project skills: <name>/SKILL.md (+ scripts)
 .llama-chat/
-├── permissions.json   # saved allow rules
 └── context.md         # project rules (extra system message)
 ```
 

@@ -71,6 +71,14 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("attern...", Style::default().fg(theme.fg)),
+        Span::styled(
+            if app.input_buffer.is_empty() {
+                ""
+            } else {
+                "   (your draft is kept; pause, then answer)"
+            },
+            Style::default().fg(theme.muted),
+        ),
     ]);
 
     let prompt = Paragraph::new(vec![tool_line, options_line]);

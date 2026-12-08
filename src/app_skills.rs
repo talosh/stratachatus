@@ -104,7 +104,7 @@ impl App {
     /// From the idle timer.
     pub fn skills_poll(&mut self) {
         // Inside a request the warm-up would only compete with it.
-        let warm = !self.waiting_for_response;
+        let warm = self.idle();
         self.skills_poll_with(warm);
     }
 

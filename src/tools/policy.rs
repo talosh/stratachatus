@@ -84,7 +84,12 @@ impl Policy<'_> {
             return Decision::Allow;
         }
         let key = rule_key(tool, arguments);
-        if self.rules.is_allowed(&key) {
+        let ruled = if tool == "shell" {
+            self.rules.is_allowed(&key)
+        } else {
+            self.rules.is_tool_allowed(&key)
+        };
+        if ruled {
             return Decision::Allow;
         }
         match tool {
@@ -93,7 +98,19 @@ impl Policy<'_> {
                     .ok()
                     .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from));
                 match path {
-                    Some(p) if inside(self.project_dir, Path::new(&p)) => Decision::Allow,
+                    Some(p) if inside(self.project_dir, Path::new(&p)) => {
+                        if protected(self.project_dir, Path::new(&p)) {
+                            Decision::Ask {
+                                key,
+                                display: format!(
+                                    "{} (can change what runs without asking)",
+                                    display(tool, arguments)
+                                ),
+                            }
+                        } else {
+                            Decision::Allow
+                        }
+                    }
                     _ => Decision::Ask {
                         key,
                         display: format!("{} (outside the project)", display(tool, arguments)),
@@ -125,52 +142,47 @@ impl Policy<'_> {
     }
 }
 
-/// Lexical normalisation (no filesystem access): resolves `.` and `..`.
-fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
+/// The real location of `path` (relative paths are relative to `project`),
+/// resolving symlinks and `..` the way the OS does; the last parts need not
+/// exist. None: goes through a dangling symlink.
+fn resolve(project: &Path, path: &Path) -> Option<PathBuf> {
+    let mut cur = PathBuf::new();
+    for c in project.join(path).components() {
         match c {
             Component::ParentDir => {
-                out.pop();
+                cur.pop();
             }
             Component::CurDir => {}
-            other => out.push(other.as_os_str()),
+            other => {
+                cur.push(other.as_os_str());
+                if cur.is_symlink() {
+                    cur = cur.canonicalize().ok()?;
+                }
+            }
         }
     }
-    out
+    Some(cur)
 }
 
-/// Whether `path` (relative paths are relative to `project`) stays inside
-/// `project`, following symlinks of the longest existing ancestor.
+/// Whether `path` stays inside `project`.
 pub fn inside(project: &Path, path: &Path) -> bool {
-    let project = project
-        .canonicalize()
-        .unwrap_or_else(|_| normalize(project));
-    let joined = normalize(&if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        project.join(path)
-    });
-    // Resolve symlinks in the part that exists.
-    let mut existing = joined.clone();
-    let mut rest = Vec::new();
-    while !existing.exists() {
-        match (
-            existing.file_name().map(|n| n.to_owned()),
-            existing.parent(),
-        ) {
-            (Some(name), Some(parent)) => {
-                rest.push(name);
-                existing = parent.to_path_buf();
-            }
-            _ => break,
-        }
+    match (resolve(project, Path::new("")), resolve(project, path)) {
+        (Some(root), Some(p)) => p.starts_with(root),
+        _ => false,
     }
-    let mut resolved = existing.canonicalize().unwrap_or(existing);
-    for name in rest.into_iter().rev() {
-        resolved.push(name);
-    }
-    resolved.starts_with(&project)
+}
+
+/// Files inside the project that decide what runs unasked: git hooks and
+/// config, and llama-chat's own settings (when started from $HOME, say).
+fn protected(project: &Path, path: &Path) -> bool {
+    let Some(p) = resolve(project, path) else {
+        return true;
+    };
+    let in_config = dirs::config_dir()
+        .and_then(|d| resolve(project, &d.join("llama-chat")))
+        .is_some_and(|d| p.starts_with(d));
+    let named = |n: &str| p.components().any(|c| c.as_os_str() == n);
+    in_config || named(".git") || named(".llama-chat")
 }
 
 #[cfg(test)]
@@ -179,7 +191,7 @@ mod tests {
 
     fn mgr(rules: &[&str]) -> PermissionManager {
         let dir = tempfile::tempdir().unwrap();
-        let mut m = PermissionManager::load(dir.path());
+        let mut m = PermissionManager::load(None, dir.path());
         for r in rules {
             m.add_pattern(r).unwrap();
         }
@@ -281,6 +293,35 @@ mod tests {
                 p.decide("write_file", r#"{"path":"link/x"}"#),
                 Decision::Ask { .. }
             ));
+        });
+    }
+
+    #[test]
+    fn symlink_tricks_are_outside() {
+        with_policy(&[], false, |p, proj| {
+            let outside = tempfile::tempdir().unwrap();
+            let deep = outside.path().join("deep");
+            std::fs::create_dir(&deep).unwrap();
+            std::os::unix::fs::symlink(&deep, proj.join("link")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("new"), proj.join("dangling")).unwrap();
+            for path in ["link/../x", "dangling", "dangling/x"] {
+                let d = p.decide("write_file", &format!(r#"{{"path":"{path}"}}"#));
+                assert!(matches!(d, Decision::Ask { .. }), "{path}: {d:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn files_that_grant_permissions_ask() {
+        with_policy(&[], false, |p, _| {
+            for path in [".git/hooks/pre-commit", ".llama-chat/permissions.json"] {
+                let d = p.decide("write_file", &format!(r#"{{"path":"{path}"}}"#));
+                assert!(matches!(d, Decision::Ask { .. }), "{path}: {d:?}");
+            }
+            assert_eq!(
+                p.decide("write_file", r#"{"path":".gitignore"}"#),
+                Decision::Allow
+            );
         });
     }
 

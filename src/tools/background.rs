@@ -259,13 +259,19 @@ impl BackgroundTaskManager {
     pub fn append_output(&mut self, label: &str, chunk: String) {
         if let Some(task) = self.tasks.get_mut(label) {
             task.output_chunks.push(chunk);
+            // Only the last 100 are ever shown.
+            if task.output_chunks.len() > 2000 {
+                task.output_chunks.drain(..1000);
+            }
         }
     }
 
     /// Mark a task as completed or failed, set its result and timing, clear
     /// the abort channel, and push a `CompletedTaskResult` into the queue.
     pub fn complete(&mut self, label: &str, result: String, success: bool) {
-        if let Some(task) = self.tasks.get_mut(label) {
+        if let Some(task) = self.tasks.get_mut(label)
+            && task.status == BackgroundTaskStatus::Running
+        {
             task.status = if success {
                 BackgroundTaskStatus::Completed
             } else {
@@ -753,5 +759,15 @@ mod tests {
         assert!(mgr.drain_completed().is_empty());
         // The abort signal was sent
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn late_result_of_a_cancelled_task_is_ignored() {
+        let mut mgr = BackgroundTaskManager::new();
+        mgr.insert(make_task("build")).unwrap();
+        mgr.cancel("build").unwrap();
+        mgr.complete("build", "(cancelled)".into(), false);
+        assert!(mgr.drain_completed().is_empty());
+        assert!(mgr.status_one("build").unwrap().contains("Cancelled"));
     }
 }

@@ -10,11 +10,7 @@ use crate::schedule::{Entry, Mode, Scheduler};
 impl App {
     /// The model is not working and nothing is waiting on the user.
     fn schedule_idle(&self) -> bool {
-        !self.waiting_for_response
-            && self.pending_tool_calls.is_empty()
-            && self.pending_permission.is_none()
-            && self.compaction.is_none()
-            && self.subagents_pending == 0
+        self.idle() && self.queued_input.is_empty()
     }
 
     fn scheduled_text(e: &Entry) -> String {

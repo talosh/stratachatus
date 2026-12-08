@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::mpsc;
 
 use crate::tools::Tool;
@@ -82,6 +82,74 @@ pub struct ShellOutput {
     pub success: bool,
 }
 
+/// Output kept per command: this much from the start and from the end.
+const KEEP_BYTES: usize = 4 << 20;
+/// Output shown live per command.
+const MAX_LIVE_BYTES: usize = 2 << 20;
+const MAX_LINE_BYTES: u64 = 64 << 10;
+/// How long to wait for more output once the shell itself has exited.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// The command and everything it started; killed when dropped.
+struct ProcessGroup(Option<u32>);
+
+impl ProcessGroup {
+    fn kill(&mut self) {
+        if let Some(pid) = self.0.take().and_then(|p| i32::try_from(p).ok()) {
+            // SAFETY: plain syscall; setsid made the pid its group's id.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+
+    fn release(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Command output, bounded: the first and last KEEP_BYTES.
+#[derive(Default)]
+struct Capture {
+    head: String,
+    tail: std::collections::VecDeque<String>,
+    tail_bytes: usize,
+    dropped: usize,
+}
+
+impl Capture {
+    fn push(&mut self, line: String) {
+        if self.tail.is_empty() && self.head.len() + line.len() <= KEEP_BYTES {
+            self.head.push_str(&line);
+            return;
+        }
+        self.tail_bytes += line.len();
+        self.tail.push_back(line);
+        while self.tail_bytes > KEEP_BYTES
+            && let Some(old) = self.tail.pop_front()
+        {
+            self.tail_bytes -= old.len();
+            self.dropped += old.len();
+        }
+    }
+
+    fn into_text(self) -> String {
+        let mut out = self.head;
+        if self.dropped > 0 {
+            out.push_str(&format!(
+                "[... {} bytes of output dropped ...]\n",
+                self.dropped
+            ));
+        }
+        out.extend(self.tail);
+        out
+    }
+}
+
 type Reader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 
 /// Run `command`. Lines are also sent to `live` as they arrive (for the UI).
@@ -90,8 +158,8 @@ pub async fn run(
     timeout: Duration,
     live: Option<mpsc::UnboundedSender<String>>,
 ) -> ShellOutput {
-    let child = tokio::process::Command::new("sh")
-        .arg("-c")
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -100,8 +168,17 @@ pub async fn run(
         .env("DEBIAN_FRONTEND", "noninteractive")
         .env("npm_config_yes", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true)
-        .spawn();
+        .kill_on_drop(true);
+    // Its own session: everything it starts can be killed together, and a
+    // password prompt cannot take over our terminal.
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -112,7 +189,10 @@ pub async fn run(
         }
     };
 
-    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+    let mut group = ProcessGroup(child.id());
+
+    // Bounded: a command that prints faster than we read has to wait.
+    let (line_tx, mut line_rx) = mpsc::channel::<String>(256);
     let streams: Vec<(Reader, &'static str)> = [
         child.stdout.take().map(|s| (Box::new(s) as Reader, "")),
         child
@@ -130,12 +210,19 @@ pub async fn run(
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stream);
                 let mut buf = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                // A "line" of endless output without newlines is cut up.
+                while let Ok(n) = (&mut reader)
+                    .take(MAX_LINE_BYTES)
+                    .read_until(b'\n', &mut buf)
+                    .await
+                {
                     if n == 0 {
                         break;
                     }
                     let line = String::from_utf8_lossy(&buf).into_owned();
-                    let _ = tx.send(format!("{prefix}{line}"));
+                    if tx.send(format!("{prefix}{line}")).await.is_err() {
+                        break;
+                    }
                     buf.clear();
                 }
             })
@@ -143,23 +230,46 @@ pub async fn run(
         .collect();
     drop(line_tx);
 
-    let mut text = String::new();
+    let mut captured = Capture::default();
+    let mut lingering = false;
     let waited = tokio::time::timeout(timeout, async {
-        let collect = async {
-            while let Some(line) = line_rx.recv().await {
-                if let Some(live) = &live {
-                    let _ = live.send(line.clone());
+        let mut live_bytes = 0;
+        let mut status = None;
+        let mut eof = false;
+        let mut grace = tokio::time::Instant::now();
+        while status.is_none() || !eof {
+            tokio::select! {
+                line = line_rx.recv(), if !eof => match line {
+                    Some(line) => {
+                        if let Some(live) = &live
+                            && live_bytes < MAX_LIVE_BYTES
+                        {
+                            live_bytes += line.len();
+                            let _ = live.send(line.clone());
+                        }
+                        captured.push(line);
+                    }
+                    None => eof = true,
+                },
+                s = child.wait(), if status.is_none() => {
+                    status = Some(s);
+                    grace = tokio::time::Instant::now() + LINGER;
                 }
-                text.push_str(&line);
+                // The shell is gone but something it left running (`cmd &`)
+                // still holds its output open.
+                _ = tokio::time::sleep_until(grace), if status.is_some() => {
+                    lingering = true;
+                    break;
+                }
             }
-        };
-        let (status, ()) = tokio::join!(child.wait(), collect);
-        status
+        }
+        status.expect("loop ends with a status")
     })
     .await;
     for r in readers {
         r.abort();
     }
+    let text = captured.into_text();
 
     let (success, status_line, timed_out) = match waited {
         Ok(Ok(s)) if s.success() => (true, String::new(), false),
@@ -173,6 +283,7 @@ pub async fn run(
         ),
         Ok(Err(e)) => (false, format!("(wait failed: {e})"), false),
         Err(_) => {
+            group.kill();
             let _ = child.kill().await;
             (
                 false,
@@ -184,7 +295,14 @@ pub async fn run(
             )
         }
     };
+    group.release(); // what it deliberately left running may go on
     let mut out = text.trim_end().to_string();
+    if lingering {
+        out.push_str(
+            "\n[a process started by this command is still running; its later output is not \
+             shown. Send it to a file, or use bg_run.]",
+        );
+    }
     if !status_line.is_empty() {
         if !out.is_empty() {
             out.push('\n');
@@ -363,5 +481,64 @@ mod tests {
         );
         assert!(ShellTool.execute(r#"{"command":"exit 1"}"#).await.is_err());
         assert!(ShellTool.execute("not json").await.is_err());
+    }
+
+    fn alive(pattern: &str) -> bool {
+        std::process::Command::new("pgrep")
+            .args(["-fx", pattern])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_children_too() {
+        run("(sleep 61.17; true) | cat", Duration::from_secs(1), None).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!alive("sleep 61.17"));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_run_kills_children_too() {
+        let h = tokio::spawn(run(
+            "(sleep 61.19; true) | cat",
+            Duration::from_secs(60),
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(alive("sleep 61.19"));
+        h.abort();
+        let _ = h.await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!alive("sleep 61.19"));
+    }
+
+    #[tokio::test]
+    async fn background_process_does_not_hold_up_the_result() {
+        let t = std::time::Instant::now();
+        let out = run("sleep 5.23 & echo started", Duration::from_secs(60), None).await;
+        assert!(t.elapsed() < Duration::from_secs(4));
+        assert!(
+            out.success && out.text.starts_with("started"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("still running"));
+    }
+
+    #[tokio::test]
+    async fn endless_output_is_bounded() {
+        for cmd in ["yes", "cat /dev/zero"] {
+            let out = run(cmd, Duration::from_secs(1), None).await;
+            assert!(out.text.len() < 4 * KEEP_BYTES, "{cmd}: {}", out.text.len());
+            assert!(out.text.contains("timed out"));
+        }
+    }
+
+    #[tokio::test]
+    async fn large_output_keeps_start_and_end() {
+        let out = run("seq 1 2000000", Duration::from_secs(60), None).await;
+        assert!(out.success);
+        assert!(out.text.starts_with("1\n2\n") && out.text.ends_with("\n2000000"));
+        assert!(out.text.contains("bytes of output dropped"));
     }
 }

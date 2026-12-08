@@ -7,13 +7,13 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::api::client::{ApiClient, StreamEvent};
 use crate::api::types::*;
+use crate::app_skills::skills_user_dir;
 use crate::app_tools::{Caller, Scope};
 use crate::config::mcp_config::McpConfig;
 use crate::config::settings::AppConfig;
 use crate::config::theme::Theme;
 use crate::event::AppEvent;
 use crate::mcp::McpServer;
-use crate::app_skills::skills_user_dir;
 use crate::skills::{self, SkillSet};
 use crate::tools::ToolRegistry;
 use crate::tools::background::{BackgroundTaskManager, BgCancelTool, BgRunTool, BgStatusTool};
@@ -23,6 +23,22 @@ use crate::tools::filesystem::{
 use crate::tools::permissions::PermissionManager;
 use crate::tools::policy::Decision;
 use crate::tools::shell::ShellTool;
+
+/// Sends events that belong to one turn.
+#[derive(Clone)]
+struct TurnTx {
+    turn: u64,
+    tx: mpsc::UnboundedSender<AppEvent>,
+}
+
+impl TurnTx {
+    fn send(&self, event: AppEvent) {
+        let _ = self.tx.send(AppEvent::Turn {
+            turn: self.turn,
+            event: Box::new(event),
+        });
+    }
+}
 
 pub struct App {
     pub messages: Vec<ChatEntry>,
@@ -43,7 +59,9 @@ pub struct App {
     pub should_quit: bool,
     /// End-of-session memory extraction started by /exit or /quit; main()
     /// waits for it (up to `memory.extraction_timeout_secs`) before exiting.
-    pub exit_task: Option<tokio::task::JoinHandle<()>>,
+    pub exit_task: Option<ExtractTask>,
+    /// Extraction started by /clear, running in the background.
+    pub clear_task: Option<ExtractTask>,
     pub show_thinking: bool,
     /// Prompt view: system messages, tools and hidden message parts in the log.
     pub show_prompt: bool,
@@ -90,7 +108,20 @@ pub struct App {
     pub thinking_buffer: String,
     pub in_thinking: bool,
     pub waiting_for_response: bool,
-    pub abort_handle: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The model is working: from a request until a reply without tool calls.
+    /// See `busy`.
+    pub turn_busy: bool,
+    /// Bumped when the work in progress is stopped; see `AppEvent::Turn`.
+    pub turn: u64,
+    /// The running request, tools and subagents of this turn.
+    pub turn_tasks: tokio::task::JoinSet<()>,
+    /// Messages entered while busy, sent when the turn ends.
+    pub queued_input: Vec<String>,
+    /// Prompts waiting behind `pending_permission` (parallel subagents).
+    pub permission_queue: std::collections::VecDeque<PendingPermission>,
+    /// When the current permission prompt appeared, and the last text typed.
+    pub permission_since: std::time::Instant,
+    pub last_typed: Option<std::time::Instant>,
     pub anim_frame: u8,
     pub todo_items: Vec<TodoItem>,
     pub server_healthy: Option<bool>,
@@ -198,6 +229,9 @@ pub struct TodoItem {
     pub done: bool,
 }
 
+/// Memory extraction running in the background.
+pub type ExtractTask = tokio::task::JoinHandle<std::result::Result<(), String>>;
+
 impl App {
     pub fn new(
         config: AppConfig,
@@ -231,7 +265,13 @@ impl App {
         tool_registry.register(Box::new(BgCancelTool));
         let tool_count = tool_registry.tool_count() + 2 + crate::web::definitions().len(); // + todo + subagent + web
 
-        let permissions = PermissionManager::load(&project_dir);
+        // Tests must not touch the user's saved rules.
+        let rules_file = if cfg!(test) {
+            None
+        } else {
+            crate::tools::permissions::default_file()
+        };
+        let permissions = PermissionManager::load(rules_file, &project_dir);
 
         let skills = SkillSet::load(skills::search_dirs(
             dirs::home_dir().as_deref(),
@@ -330,6 +370,7 @@ impl App {
             yolo: false,
             should_quit: false,
             exit_task: None,
+            clear_task: None,
             show_thinking: config.defaults.show_thinking,
             show_prompt: config.defaults.show_prompt,
             scroll_top: None,
@@ -361,7 +402,13 @@ impl App {
             thinking_buffer: String::new(),
             in_thinking: false,
             waiting_for_response: false,
-            abort_handle: None,
+            turn_busy: false,
+            turn: 0,
+            turn_tasks: tokio::task::JoinSet::new(),
+            queued_input: Vec::new(),
+            permission_queue: std::collections::VecDeque::new(),
+            permission_since: std::time::Instant::now(),
+            last_typed: None,
             anim_frame: 0,
             todo_items: Vec::new(),
             server_healthy: None,
@@ -455,7 +502,8 @@ impl App {
         let text = crate::line_edit::clean_paste(text);
         if let Some(ref mut buf) = self.pattern_input {
             buf.push_str(&text.replace('\n', " "));
-        } else if self.pending_permission.is_none() {
+        } else {
+            self.last_typed = Some(std::time::Instant::now());
             crate::line_edit::insert_str(&mut self.input_buffer, &mut self.input_cursor, &text);
         }
     }
@@ -539,6 +587,7 @@ impl App {
     }
 
     pub fn edit_input(&mut self, op: crate::line_edit::EditOp) {
+        self.last_typed = Some(std::time::Instant::now());
         crate::line_edit::apply(&mut self.input_buffer, &mut self.input_cursor, op);
     }
 
@@ -568,6 +617,13 @@ impl App {
                  Wait for it to finish or press Ctrl+C to cancel it."
                     .into(),
             ));
+            return;
+        }
+        if self.busy() {
+            self.messages.push(ChatEntry::System(format!(
+                "Queued until the model is done: {input}"
+            )));
+            self.queued_input.push(input);
             return;
         }
         self.send_user_text(input.clone(), ChatEntry::User(input));
@@ -698,8 +754,20 @@ impl App {
         let cmd = parts[0];
         let arg = parts.get(1).map(|s| s.trim());
 
+        // These add to the conversation, which must not change in the middle
+        // of a reply or between a tool call and its result.
+        let is_skill = self.skills.skills.contains_key(cmd.trim_start_matches('/'));
+        if (cmd == "/init" || is_skill) && !self.idle() {
+            self.messages.push(ChatEntry::System(format!(
+                "Busy: wait for the model to finish (or stop it with Ctrl+C), then {cmd}."
+            )));
+            return;
+        }
+
         match cmd {
             "/exit" | "/quit" => {
+                // an extraction from an earlier /clear may still be running
+                let pending = self.clear_task.take();
                 if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
                     let svc = svc.clone();
                     let api = self.api_client.clone();
@@ -707,50 +775,64 @@ impl App {
                     // Kept (not detached): the runtime shuts down as soon as main()
                     // returns, which used to cancel this before it ever ran.
                     self.exit_task = Some(tokio::spawn(async move {
-                        let _ = svc.extract_session(&api, sid, model).await;
+                        if let Some(t) = pending {
+                            let _ = t.await;
+                        }
+                        svc.extract_session(&api, sid, model)
+                            .await
+                            .map_err(|e| e.to_string())
                     }));
+                } else {
+                    self.exit_task = pending.filter(|t| !t.is_finished());
                 }
                 self.should_quit = true;
             }
             "/clear" => {
+                self.stop_turn();
+                self.queued_input.clear();
+                let mut extracting = false;
                 if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id)
                     && self.config.memory.extraction_on_clear
                 {
+                    // In the background: it is a model call, so minutes on a slow
+                    // local model. If it fails, the session stays open and is
+                    // retried at a later start.
                     let svc = svc.clone();
                     let api = self.api_client.clone();
                     let model = self.active_model.clone();
-                    // Block (with a visible "extracting..." placeholder) up to 30s.
-                    self.messages.push(crate::app::ChatEntry::System(
-                        "[extracting memories…]".into(),
-                    ));
-                    let result = tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(async move {
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(30),
-                                svc.extract_session(&api, sid, model),
-                            )
-                            .await
-                        })
-                    });
-                    match result {
-                        Ok(Ok(())) => {
-                            self.messages
-                                .push(crate::app::ChatEntry::System("memories saved".into()));
+                    let tx = self.event_tx.clone();
+                    let secs = self.config.memory.extraction_timeout_secs.max(30);
+                    let pending = self.clear_task.take();
+                    self.clear_task = Some(tokio::spawn(async move {
+                        if let Some(t) = pending {
+                            let _ = t.await;
                         }
-                        Ok(Err(e)) => {
-                            self.messages
-                                .push(crate::app::ChatEntry::System(format!("extract error: {e}")));
-                        }
-                        Err(_) => {
-                            self.messages
-                                .push(crate::app::ChatEntry::System("extraction timed out".into()));
-                        }
-                    }
+                        let result = match tokio::time::timeout(
+                            std::time::Duration::from_secs(secs),
+                            svc.extract_session(&api, sid, model),
+                        )
+                        .await
+                        {
+                            Ok(r) => r.map_err(|e| e.to_string()),
+                            Err(_) => Err(format!("timed out after {secs}s")),
+                        };
+                        let message = match &result {
+                            Ok(()) => "Memories saved.".to_string(),
+                            Err(e) => format!("Memories not saved: {e}"),
+                        };
+                        let _ = tx.send(crate::event::AppEvent::MemoryExtractionDone { message });
+                        result
+                    }));
+                    extracting = true;
                 }
                 self.memory_session_id = None;
                 self.bg_tasks.clear_all();
                 self.messages.clear();
-                self.conversation.retain(|m| m.role == "system");
+                // Back to the leading system messages; later ones (background
+                // results, skills) belong to the conversation.
+                self.conversation
+                    .truncate(crate::compact::head_len(&self.conversation));
+                self.consecutive_errors = 0;
                 self.context_used = None;
                 self.last_token_usage = None;
                 self.usage_conv_len = 0;
@@ -762,7 +844,15 @@ impl App {
                     .push(ChatEntry::System("Conversation cleared.".into()));
                 self.skills.reload_if_changed();
                 self.refresh_skills_section();
-                self.warm_prefix();
+                if extracting {
+                    // the prompt cache is warmed when it is done (it would be
+                    // pushed out by the extraction request otherwise)
+                    self.messages.push(ChatEntry::System(
+                        "Saving memories in the background...".into(),
+                    ));
+                } else {
+                    self.warm_prefix();
+                }
             }
             "/schedule" => {
                 let text = self.handle_schedule_command(arg);
@@ -784,7 +874,7 @@ impl App {
                 self.messages.push(ChatEntry::Styled(report));
             }
             "/compact" => {
-                if self.waiting_for_response || !self.pending_tool_calls.is_empty() {
+                if self.busy() {
                     self.messages.push(ChatEntry::System(
                         "Busy: wait for the current reply/tool calls to finish, then /compact."
                             .into(),
@@ -953,7 +1043,7 @@ impl App {
             }
             "/help" => {
                 self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /prompt        — toggle prompt view: system messages, tools, hidden parts\n  /mouse         — toggle mouse-wheel scrolling (off: plain text selection)\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /schedule [run NAME|pause|resume|reload] — scheduled messages (SCHEDULE.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop generating\n  t               — toggle thinking display (while streaming)\n  Alt+T           — cycle thinking level\n  Alt+P           — toggle prompt view · wheel or PgUp/PgDn/Home/End scroll the log\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
+                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /prompt        — toggle prompt view: system messages, tools, hidden parts\n  /mouse         — toggle mouse-wheel scrolling (off: plain text selection)\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /schedule [run NAME|pause|resume|reload] — scheduled messages (SCHEDULE.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop the model and its tools; quit when idle\n  Ctrl+T          — toggle thinking display\n  Alt+T           — cycle thinking level\n  Alt+P           — toggle prompt view · wheel or PgUp/PgDn/Home/End scroll the log\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
                 ));
             }
             other => {
@@ -975,8 +1065,10 @@ impl App {
                         "Skill '{}' activated.",
                         skill.name
                     )));
-                    self.messages
-                        .push(ChatEntry::Hidden(format!("system message:\n{}", skill.content)));
+                    self.messages.push(ChatEntry::Hidden(format!(
+                        "system message:\n{}",
+                        skill.content
+                    )));
                 } else {
                     self.messages
                         .push(ChatEntry::System(format!("Unknown command: {other}")));
@@ -1109,16 +1201,164 @@ impl App {
         self.show_thinking = !self.show_thinking;
     }
 
-    pub fn abort_streaming(&mut self) {
-        if let Some(tx) = self.abort_handle.take() {
-            let _ = tx.send(());
+    /// The model is working or waits for an answer from the user.
+    pub fn busy(&self) -> bool {
+        self.turn_busy
+            || self.waiting_for_response
+            || !self.pending_tool_calls.is_empty()
+            || self.pending_permission.is_some()
+            || self.subagents_pending > 0
+    }
+
+    /// Nothing is going on: a new request may be sent.
+    pub fn idle(&self) -> bool {
+        !self.busy() && self.compaction.is_none()
+    }
+
+    fn turn_tx(&self) -> TurnTx {
+        TurnTx {
+            turn: self.turn,
+            tx: self.event_tx.clone(),
         }
-        self.waiting_for_response = false;
+    }
+
+    /// Stop the work in progress, if any, and leave the conversation valid.
+    /// What was already shown of the reply is kept.
+    pub fn stop_turn(&mut self) {
+        self.turn += 1;
+        self.turn_tasks.abort_all();
+        while self.turn_tasks.try_join_next().is_some() {}
+        // A half-received tool call must not run.
+        self.assembling_tool_calls.clear();
+        let len = self.conversation.len();
         if !self.streaming_buffer.is_empty() {
             self.finalize_response();
+            let blank = |m: &Message| m.content.as_deref().is_none_or(|c| c.trim().is_empty());
+            if self.conversation.len() > len && self.conversation.last().is_some_and(blank) {
+                self.conversation.pop(); // only thinking
+                self.usage_conv_len = len;
+            }
         }
+        self.reasoning_buffer.clear();
+        self.reasoning_open = false;
+        self.waiting_for_response = false;
+        self.turn_busy = false;
+        self.pending_tool_calls.clear();
+        self.pending_permission = None;
+        self.permission_queue.clear();
+        self.pattern_input = None;
+        self.tool_output_buffer.clear();
+        self.tool_output_lines = 0;
+        self.subagent_states.clear();
+        self.subagents_pending = 0;
+        self.subagent_call_id = None;
+        for m in &mut self.messages {
+            if let ChatEntry::ToolCall { status, .. } = m
+                && status == "pending"
+            {
+                *status = "denied".into();
+            }
+        }
+        self.answer_open_tool_calls();
+    }
+
+    /// Every tool call in the conversation needs a result.
+    fn answer_open_tool_calls(&mut self) {
+        let Some(at) = self
+            .conversation
+            .iter()
+            .rposition(|m| m.role == "assistant" && m.tool_calls.is_some())
+        else {
+            return;
+        };
+        let mut end = at + 1;
+        while self.conversation.get(end).is_some_and(|m| m.role == "tool") {
+            end += 1;
+        }
+        let calls = self.conversation[at].tool_calls.clone().unwrap_or_default();
+        for tc in calls {
+            let answered = self.conversation[at + 1..end]
+                .iter()
+                .any(|m| m.tool_call_id.as_ref() == Some(&tc.id));
+            if !answered {
+                self.conversation.insert(
+                    end,
+                    Message {
+                        role: "tool".into(),
+                        content: Some("Stopped by the user; no result.".into()),
+                        tool_calls: None,
+                        tool_call_id: Some(tc.id),
+                        reasoning_content: None,
+                    },
+                );
+                end += 1;
+            }
+        }
+    }
+
+    /// Ctrl+C while busy.
+    pub fn abort_streaming(&mut self) {
+        self.stop_turn();
+        self.unqueue_input();
+        self.messages.push(ChatEntry::System("Stopped.".into()));
+    }
+
+    pub fn handle_stream_failed(&mut self, error: String) {
+        self.stop_turn();
+        self.unqueue_input();
         self.messages
-            .push(ChatEntry::System("Generation stopped.".into()));
+            .push(ChatEntry::System(format!("Error: {error}")));
+    }
+
+    /// Put queued messages back in the input line.
+    pub fn unqueue_input(&mut self) {
+        if self.queued_input.is_empty() {
+            return;
+        }
+        let mut parts = std::mem::take(&mut self.queued_input);
+        if !self.input_buffer.trim().is_empty() {
+            parts.push(std::mem::take(&mut self.input_buffer));
+        }
+        self.set_input(parts.join("\n"));
+    }
+
+    /// Called after every event: once idle, send what has been waiting.
+    pub fn on_idle(&mut self) {
+        if !self.idle() || self.should_quit {
+            return;
+        }
+        if !self.queued_input.is_empty() {
+            let text = std::mem::take(&mut self.queued_input).join("\n\n");
+            self.send_user_text(text.clone(), ChatEntry::User(text));
+        } else if self.push_background_results() {
+            self.request_next();
+        }
+    }
+
+    /// Add finished background tasks to the conversation; false if none.
+    fn push_background_results(&mut self) -> bool {
+        let completed = self.bg_tasks.drain_completed();
+        let any = !completed.is_empty();
+        for r in completed {
+            let status = if r.success { "completed" } else { "failed" };
+            let content = format!(
+                "[Background task '{}' ({}) {} after {:.1}s]\n{}",
+                r.label,
+                r.tool_name,
+                status,
+                r.elapsed.as_secs_f64(),
+                self.fit_tool_output(r.result, &r.label)
+            );
+            self.conversation.push(Message {
+                role: "system".into(),
+                content: Some(content.clone()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+            self.messages.push(ChatEntry::System(content));
+        }
+        any
     }
 
     pub fn todo_tool_definitions(&self) -> Vec<ToolDefinition> {
@@ -1186,25 +1426,22 @@ impl App {
     #[cfg(not(tarpaulin_include))]
     pub(crate) fn start_streaming(&mut self) {
         self.waiting_for_response = true;
+        self.turn_busy = true;
         self.streaming_token_count = 0;
         let request = self.build_request(self.conversation.clone(), None);
-
-        let tx = self.event_tx.clone();
-        let client_server = self.api_client.server().clone();
-        let api_client = ApiClient::new(client_server);
-
-        tokio::spawn(async move {
+        let tx = self.turn_tx();
+        let client = ApiClient::new(self.api_client.server().clone());
+        while self.turn_tasks.try_join_next().is_some() {}
+        self.turn_tasks.spawn(async move {
             let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
-            let tx2 = tx.clone();
-
-            tokio::spawn(async move {
-                if let Err(e) = api_client.chat_stream(request, stream_tx).await {
-                    let _ = tx2.send(AppEvent::Error(e.to_string()));
+            let forward = async {
+                while let Some(event) = stream_rx.recv().await {
+                    tx.send(AppEvent::Stream(event));
                 }
-            });
-
-            while let Some(event) = stream_rx.recv().await {
-                let _ = tx.send(AppEvent::Stream(event));
+            };
+            let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
+            if let Err(e) = sent {
+                tx.send(AppEvent::StreamFailed(format!("{e:#}")));
             }
         });
     }
@@ -1408,6 +1645,7 @@ impl App {
         self.usage_conv_len = self.conversation.len();
         self.compacted_since_reply = false;
 
+        self.turn_busy = !tool_calls.is_empty();
         if !tool_calls.is_empty() {
             self.pending_tool_calls = tool_calls;
             self.process_next_tool_call();
@@ -1419,7 +1657,7 @@ impl App {
             self.request_next();
             return;
         };
-        let tx = self.event_tx.clone();
+        let tx = self.turn_tx();
         match self.catalog(Scope::Main).unwrap_use_tool(&tc) {
             Ok(Some(inner)) => {
                 tc = inner;
@@ -1433,7 +1671,7 @@ impl App {
                     command: crate::tools::policy::display("use_tool", &tc.function.arguments),
                     status: "invalid".into(),
                 });
-                let _ = tx.send(AppEvent::ToolResult {
+                tx.send(AppEvent::ToolResult {
                     tool_call_id: tc.id,
                     result: e,
                     success: false,
@@ -1463,7 +1701,7 @@ impl App {
                     command: display.clone(),
                     status: "pending".into(),
                 });
-                self.pending_permission = Some(PendingPermission {
+                self.ask_permission(PendingPermission {
                     tool_name: tc.function.name.clone(),
                     command: display,
                     tool_call_id: tc.id.clone(),
@@ -1474,7 +1712,7 @@ impl App {
             }
             Decision::Deny(reason) => {
                 self.pending_tool_calls.remove(0);
-                let _ = tx.send(AppEvent::ToolResult {
+                tx.send(AppEvent::ToolResult {
                     tool_call_id: tc.id,
                     result: reason,
                     success: false,
@@ -1490,10 +1728,10 @@ impl App {
         let tool_name = tc.function.name.clone();
         let arguments = tc.function.arguments.clone();
         let call_id = tc.id.clone();
-        let tx = self.event_tx.clone();
+        let tx = self.turn_tx();
 
         if let Some((result, success)) = self.run_state_tool(&tool_name, &arguments, Scope::Main) {
-            let _ = tx.send(AppEvent::ToolResult {
+            tx.send(AppEvent::ToolResult {
                 tool_call_id: call_id,
                 result,
                 success,
@@ -1508,7 +1746,7 @@ impl App {
                 let args = match crate::tools::background::BgRunTool::parse_args(&arguments) {
                     Ok(a) => a,
                     Err(e) => {
-                        let _ = tx.send(AppEvent::ToolResult {
+                        tx.send(AppEvent::ToolResult {
                             tool_call_id: call_id,
                             result: e,
                             success: false,
@@ -1534,7 +1772,7 @@ impl App {
                     acknowledged: false,
                 };
                 if let Err(e) = self.bg_tasks.insert(task) {
-                    let _ = tx.send(AppEvent::ToolResult {
+                    tx.send(AppEvent::ToolResult {
                         tool_call_id: call_id,
                         result: e,
                         success: false,
@@ -1545,10 +1783,10 @@ impl App {
                     label.clone(),
                     inner_tool.clone(),
                     inner_args_str.clone(),
-                    tx.clone(),
+                    self.event_tx.clone(),
                     abort_rx,
                 );
-                let _ = tx.send(AppEvent::ToolResult {
+                tx.send(AppEvent::ToolResult {
                     tool_call_id: call_id,
                     result: format!(
                         "Background task '{label}' started ({inner_tool}: {}). Check it with \
@@ -1592,7 +1830,7 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(AppEvent::ToolResult {
+                        tx.send(AppEvent::ToolResult {
                             tool_call_id: call_id,
                             result: e,
                             success: false,
@@ -1607,14 +1845,14 @@ impl App {
         // Everything else: the shared runner. Shell output is also streamed
         // to the chat as it arrives; the result carries the full output.
         let env = self.exec_env();
-        tokio::spawn(async move {
+        self.turn_tasks.spawn(async move {
             let (live, forward) = if tool_name == "shell" {
                 let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
                 let tx2 = tx.clone();
                 let id2 = call_id.clone();
                 let h = tokio::spawn(async move {
                     while let Some(chunk) = lrx.recv().await {
-                        let _ = tx2.send(AppEvent::ToolOutputChunk {
+                        tx2.send(AppEvent::ToolOutputChunk {
                             tool_call_id: id2.clone(),
                             chunk,
                         });
@@ -1629,7 +1867,7 @@ impl App {
             if let Some(h) = forward {
                 let _ = h.await;
             }
-            let _ = tx.send(AppEvent::ToolResult {
+            tx.send(AppEvent::ToolResult {
                 tool_call_id: call_id,
                 result,
                 success,
@@ -1701,7 +1939,7 @@ impl App {
             // with it (kill_on_drop).
             let (result, success) = tokio::select! {
                 r = crate::tools::exec::run(&tool_name, &arguments, &env, live) => r,
-                _ = abort_rx => ("(cancelled)".to_string(), false),
+                _ = abort_rx => return, // cancelled: already recorded
             };
             let _ = forward.await;
             let _ = tx.send(AppEvent::BackgroundTaskDone {
@@ -1776,30 +2014,7 @@ impl App {
         });
         // If no more pending foreground tools, drain completed background results
         if self.pending_tool_calls.is_empty() {
-            let completed = self.bg_tasks.drain_completed();
-            for result in completed {
-                let status = if result.success {
-                    "completed"
-                } else {
-                    "failed"
-                };
-                let content = format!(
-                    "[Background task '{}' ({}) {} after {:.1}s]\n{}",
-                    result.label,
-                    result.tool_name,
-                    status,
-                    result.elapsed.as_secs_f64(),
-                    self.fit_tool_output(result.result, &result.label)
-                );
-                self.conversation.push(Message {
-                    role: "system".into(),
-                    content: Some(content.clone()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                });
-                self.messages.push(ChatEntry::System(content));
-            }
+            self.push_background_results();
         }
         self.process_next_tool_call();
     }
@@ -1811,9 +2026,18 @@ impl App {
         match event {
             StreamEvent::Reasoning(_) => {}
             StreamEvent::Token(text) => {
-                self.subagent_states[index].streaming_buffer.push_str(&text);
-                self.messages
-                    .push(ChatEntry::SubagentOutput { index, text });
+                let state = &mut self.subagent_states[index];
+                let started = !state.streaming_buffer.is_empty();
+                state.streaming_buffer.push_str(&text);
+                match self.messages.last_mut() {
+                    Some(ChatEntry::SubagentOutput {
+                        index: i,
+                        text: shown,
+                    }) if started && *i == index => shown.push_str(&text),
+                    _ => self
+                        .messages
+                        .push(ChatEntry::SubagentOutput { index, text }),
+                }
             }
             StreamEvent::ToolCallDelta(delta) => {
                 let state = &mut self.subagent_states[index];
@@ -1849,17 +2073,11 @@ impl App {
 
     fn finalize_subagent(&mut self, index: usize) {
         let state = &mut self.subagent_states[index];
-        if !state.streaming_buffer.is_empty() {
-            let text = std::mem::take(&mut state.streaming_buffer);
+        let text = std::mem::take(&mut state.streaming_buffer);
+        if !text.is_empty() {
             state.result_parts.push(text.clone());
-            state.conversation.push(Message {
-                role: "assistant".into(),
-                content: Some(text),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            });
         }
+        let content = (!text.is_empty()).then_some(text);
 
         if !state.assembling_tool_calls.is_empty() {
             let mut calls: Vec<(u32, ToolCall)> = state.assembling_tool_calls.drain().collect();
@@ -1867,7 +2085,7 @@ impl App {
             let tool_calls: Vec<ToolCall> = calls.into_iter().map(|(_, tc)| tc).collect();
             state.conversation.push(Message {
                 role: "assistant".into(),
-                content: None,
+                content,
                 tool_calls: Some(tool_calls.clone()),
                 tool_call_id: None,
                 reasoning_content: None,
@@ -1875,10 +2093,40 @@ impl App {
             state.pending_tool_calls = tool_calls;
             self.process_subagent_tool_call(index);
         } else {
-            self.subagent_states[index].done = true;
-            self.subagents_pending = self.subagents_pending.saturating_sub(1);
-            self.check_all_subagents_done();
+            if content.is_some() {
+                state.conversation.push(Message {
+                    role: "assistant".into(),
+                    content,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+            }
+            self.subagent_done(index);
         }
+    }
+
+    fn subagent_done(&mut self, index: usize) {
+        self.subagent_states[index].done = true;
+        self.subagents_pending = self.subagents_pending.saturating_sub(1);
+        self.check_all_subagents_done();
+    }
+
+    /// A subagent's request failed: that agent ends with the error.
+    pub fn handle_subagent_failed(&mut self, index: usize, error: String) {
+        let Some(state) = self.subagent_states.get_mut(index).filter(|s| !s.done) else {
+            return;
+        };
+        let text = std::mem::take(&mut state.streaming_buffer);
+        if !text.is_empty() {
+            state.result_parts.push(text);
+        }
+        state.assembling_tool_calls.clear();
+        let error = format!("[agent failed: {error}]");
+        state.result_parts.push(error.clone());
+        self.messages
+            .push(ChatEntry::SubagentOutput { index, text: error });
+        self.subagent_done(index);
     }
 
     fn check_all_subagents_done(&mut self) {
@@ -1893,7 +2141,7 @@ impl App {
         }
         let combined = combined.trim().to_string();
         if let Some(call_id) = self.subagent_call_id.take() {
-            let _ = self.event_tx.send(AppEvent::ToolResult {
+            self.turn_tx().send(AppEvent::ToolResult {
                 tool_call_id: call_id,
                 result: combined,
                 success: true,
@@ -1923,7 +2171,7 @@ impl App {
             Ok(None) => {}
             Err(e) => {
                 self.subagent_states[index].pending_tool_calls.remove(0);
-                let _ = self.event_tx.send(AppEvent::SubagentToolResult {
+                self.turn_tx().send(AppEvent::SubagentToolResult {
                     index,
                     tool_call_id: tc.id,
                     result: e,
@@ -1946,7 +2194,7 @@ impl App {
                     command: display.clone(),
                     status: "pending".into(),
                 });
-                self.pending_permission = Some(PendingPermission {
+                self.ask_permission(PendingPermission {
                     tool_name,
                     command: display,
                     tool_call_id: tc.id.clone(),
@@ -1957,7 +2205,7 @@ impl App {
             }
             Decision::Deny(reason) => {
                 self.subagent_states[index].pending_tool_calls.remove(0);
-                let _ = self.event_tx.send(AppEvent::SubagentToolResult {
+                self.turn_tx().send(AppEvent::SubagentToolResult {
                     index,
                     tool_call_id: tc.id,
                     result: reason,
@@ -1974,12 +2222,12 @@ impl App {
         let tool_name = tc.function.name.clone();
         let arguments = tc.function.arguments.clone();
         let call_id = tc.id.clone();
-        let tx = self.event_tx.clone();
+        let tx = self.turn_tx();
 
         if let Some((result, success)) =
             self.run_state_tool(&tool_name, &arguments, Scope::Subagent)
         {
-            let _ = tx.send(AppEvent::SubagentToolResult {
+            tx.send(AppEvent::SubagentToolResult {
                 index,
                 tool_call_id: call_id,
                 result,
@@ -1988,7 +2236,7 @@ impl App {
             return;
         }
         if !crate::tools::exec::is_stateless(&tool_name) {
-            let _ = tx.send(AppEvent::SubagentToolResult {
+            tx.send(AppEvent::SubagentToolResult {
                 index,
                 tool_call_id: call_id,
                 result: format!("{tool_name} is not available to subagents"),
@@ -1997,10 +2245,10 @@ impl App {
             return;
         }
         let env = self.exec_env();
-        tokio::spawn(async move {
+        self.turn_tasks.spawn(async move {
             let (result, success) =
                 crate::tools::exec::run(&tool_name, &arguments, &env, None).await;
-            let _ = tx.send(AppEvent::SubagentToolResult {
+            tx.send(AppEvent::SubagentToolResult {
                 index,
                 tool_call_id: call_id,
                 result,
@@ -2069,44 +2317,133 @@ impl App {
             reasoning_budget_tokens: None,
         };
 
-        let tx = self.event_tx.clone();
-        let server = self.api_client.server().clone();
-        tokio::spawn(async move {
-            let client = ApiClient::new(server);
+        let tx = self.turn_tx();
+        let client = ApiClient::new(self.api_client.server().clone());
+        self.turn_tasks.spawn(async move {
             let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
-            let tx2 = tx.clone();
-            tokio::spawn(async move {
-                if let Err(e) = client.chat_stream(request, stream_tx).await {
-                    let _ = tx2.send(AppEvent::Error(format!("[agent-{index}] {e}")));
+            let forward = async {
+                while let Some(event) = stream_rx.recv().await {
+                    tx.send(AppEvent::SubagentStream { index, event });
                 }
-            });
-            while let Some(event) = stream_rx.recv().await {
-                let _ = tx.send(AppEvent::SubagentStream { index, event });
+            };
+            let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
+            if let Err(e) = sent {
+                tx.send(AppEvent::SubagentFailed {
+                    index,
+                    error: format!("{e:#}"),
+                });
             }
         });
     }
 
+    /// Ask the user now, or after the prompts already waiting.
+    fn ask_permission(&mut self, p: PendingPermission) {
+        if self.pending_permission.is_some() {
+            self.permission_queue.push_back(p);
+        } else {
+            self.permission_since = std::time::Instant::now();
+            self.pending_permission = Some(p);
+        }
+    }
+
+    /// Show the next waiting prompt. One that a rule saved meanwhile covers
+    /// is answered without asking.
+    fn next_permission(&mut self) {
+        while self.pending_permission.is_none()
+            && let Some(p) = self.permission_queue.pop_front()
+        {
+            let (tool, args) = App::gate_target(&p.tool_name, &p.arguments);
+            let allowed = matches!(self.decide(&tool, &args), Decision::Allow);
+            self.ask_permission(p);
+            if allowed {
+                self.answer_permission(true, false);
+            }
+        }
+    }
+
+    /// A key while a permission prompt is open. Someone in the middle of
+    /// typing must not answer it by accident: letters right after other text
+    /// go on into the input line.
+    pub fn handle_permission_key(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        const TYPING: std::time::Duration = std::time::Duration::from_millis(1000);
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => return self.abort_streaming(),
+            KeyCode::Esc => return self.handle_permission_response(false, false),
+            KeyCode::Backspace => return self.edit_input(crate::line_edit::EditOp::Backspace),
+            _ => {}
+        }
+        let KeyCode::Char(c) = key.code else {
+            return;
+        };
+        if ctrl || key.modifiers.contains(KeyModifiers::ALT) {
+            return;
+        }
+        let answer = c.to_ascii_lowercase();
+        let typing = self.last_typed.is_some_and(|t| t.elapsed() < TYPING);
+        if typing || !matches!(answer, 'a' | 'd' | 's' | 'p') {
+            self.edit_input(crate::line_edit::EditOp::Insert(c));
+            return;
+        }
+        if self.permission_since.elapsed() < SETTLE {
+            return; // pressed before the prompt could be read
+        }
+        match answer {
+            'a' => self.handle_permission_response(true, false),
+            'd' => self.handle_permission_response(false, false),
+            's' => self.handle_permission_response(true, true),
+            _ => self.pattern_input = Some(String::new()),
+        }
+    }
+
+    fn report_rule_error(&mut self, r: Result<()>) {
+        if let Err(e) = r {
+            self.messages.push(ChatEntry::System(format!(
+                "The rule counts for this session but was not saved: {e:#}"
+            )));
+        }
+    }
+
     pub fn handle_pattern_submit(&mut self) {
         if let Some(pattern) = self.pattern_input.take() {
-            if !pattern.is_empty() {
-                let _ = self.permissions.add_pattern(&pattern);
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                return; // back to the prompt
             }
+            let r = self.permissions.add_pattern(pattern);
             self.handle_permission_response(true, false);
+            self.report_rule_error(r);
         }
     }
 
     pub fn handle_permission_response(&mut self, allow: bool, save: bool) {
+        self.answer_permission(allow, save);
+        self.next_permission();
+    }
+
+    fn answer_permission(&mut self, allow: bool, save: bool) {
         let perm = match self.pending_permission.take() {
             Some(p) => p,
             None => return,
         };
-        if let Some(ChatEntry::ToolCall { status, .. }) = self.messages.last_mut() {
-            *status = if allow { "allowed" } else { "denied" }.into();
+        for m in &mut self.messages {
+            if let ChatEntry::ToolCall {
+                status, command, ..
+            } = m
+                && status == "pending"
+                && *command == perm.command
+            {
+                *status = if allow { "allowed" } else { "denied" }.into();
+                break;
+            }
         }
         if allow && save {
             // Save the key the policy matches against (the command for
             // shell, "<tool> <args>" otherwise).
-            let _ = self.permissions.add_exact(&perm.key);
+            let r = self.permissions.add_exact(&perm.key);
+            self.report_rule_error(r);
         }
         let tc = ToolCall {
             id: perm.tool_call_id.clone(),
@@ -2537,7 +2874,7 @@ mod app_tests {
         let mut app = test_app();
         app.skills.skills.insert(
             "review".into(),
-crate::skills::Skill::inline("review", "Review code", "Review content"),
+            crate::skills::Skill::inline("review", "Review code", "Review content"),
         );
         app.handle_slash_command("/skills");
         match &app.messages[0] {
@@ -2563,7 +2900,7 @@ crate::skills::Skill::inline("review", "Review code", "Review content"),
         let mut app = test_app();
         app.skills.skills.insert(
             "review".into(),
-crate::skills::Skill::inline("review", "Review code", "Review the code carefully."),
+            crate::skills::Skill::inline("review", "Review code", "Review the code carefully."),
         );
         app.handle_slash_command("/review");
 
@@ -2814,7 +3151,7 @@ crate::skills::Skill::inline("review", "Review code", "Review the code carefully
         app.input_buffer = "ultrathink: why is this slow?".into();
         app.submit_message();
         assert_eq!(app.effective_thinking(), Level::Max);
-        app.waiting_for_response = false;
+        app.stop_turn();
         app.input_buffer = "thanks".into();
         app.submit_message();
         assert_eq!(app.effective_thinking(), Level::Low);
@@ -3502,6 +3839,219 @@ crate::skills::Skill::inline("review", "Review code", "Review the code carefully
         app.handle_subagent_stream(0, StreamEvent::Done);
         assert!(app.subagent_states[0].done);
         assert_eq!(app.subagents_pending, 0);
+    }
+
+    // --- turn state ---
+
+    fn call(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        }
+    }
+
+    fn submit(app: &mut App, text: &str) {
+        app.set_input(text.into());
+        app.submit_message();
+    }
+
+    fn press(app: &mut App, c: char, m: crossterm::event::KeyModifiers) {
+        app.handle_permission_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char(c),
+            m,
+        ));
+    }
+
+    /// An app whose model just asked for a shell command that needs approval.
+    fn app_at_prompt() -> App {
+        let mut app = test_app();
+        app.assembling_tool_calls
+            .insert(0, call("c1", "shell", r#"{"command":"echo hi"}"#));
+        app.finalize_response();
+        assert!(app.pending_permission.is_some());
+        app.permission_since -= std::time::Duration::from_secs(5);
+        app
+    }
+
+    #[tokio::test]
+    async fn message_while_busy_is_queued_then_sent() {
+        let mut app = test_app();
+        submit(&mut app, "one");
+        let len = app.conversation.len();
+        // The reply has started: still busy.
+        app.handle_stream_event(StreamEvent::Token("answer".into()));
+        assert!(app.busy());
+        submit(&mut app, "two");
+        app.on_idle();
+        assert_eq!(app.conversation.len(), len);
+        app.handle_stream_event(StreamEvent::Done);
+        app.on_idle();
+        let roles: Vec<&str> = app.conversation[len - 1..]
+            .iter()
+            .map(|m| m.role.as_str())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert!(app.queued_input.is_empty() && app.busy());
+    }
+
+    #[tokio::test]
+    async fn stop_discards_half_a_tool_call_and_returns_queued_text() {
+        let mut app = test_app();
+        submit(&mut app, "one");
+        app.handle_stream_event(StreamEvent::Token("partial".into()));
+        app.assembling_tool_calls
+            .insert(0, call("c1", "write_file", r#"{"path":"x"#));
+        submit(&mut app, "two");
+        let turn = app.turn;
+        app.abort_streaming();
+        assert!(app.idle() && app.pending_tool_calls.is_empty());
+        assert_ne!(app.turn, turn);
+        assert_eq!(app.input_buffer, "two");
+        let last = app.conversation.last().unwrap();
+        assert_eq!(last.content.as_deref(), Some("partial"));
+        assert!(last.tool_calls.is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_during_tools_answers_every_call() {
+        let mut app = test_app();
+        app.assembling_tool_calls
+            .insert(0, call("c1", "shell", r#"{"command":"echo hi"}"#));
+        app.assembling_tool_calls
+            .insert(1, call("c2", "shell", r#"{"command":"echo ho"}"#));
+        app.finalize_response();
+        app.abort_streaming();
+        assert!(app.idle());
+        let ids: Vec<_> = app
+            .conversation
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(ids, ["c1", "c2"]);
+        // Nothing is added for calls that have a result.
+        let len = app.conversation.len();
+        app.stop_turn();
+        assert_eq!(app.conversation.len(), len);
+    }
+
+    #[tokio::test]
+    async fn failed_request_leaves_the_app_usable() {
+        let mut app = test_app();
+        submit(&mut app, "one");
+        app.handle_stream_failed("500".into());
+        assert!(app.idle());
+        assert!(matches!(app.messages.last(), Some(ChatEntry::System(s)) if s == "Error: 500"));
+        submit(&mut app, "two");
+        assert!(app.busy() && app.queued_input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_drops_work_in_progress() {
+        let mut app = app_at_prompt();
+        app.conversation.push(Message {
+            role: "system".into(),
+            content: Some("[Background task]".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+        let turn = app.turn;
+        submit(&mut app, "/clear");
+        assert!(app.idle());
+        assert_ne!(app.turn, turn);
+        assert!(
+            app.conversation
+                .iter()
+                .all(|m| m.role == "system" && m.content.as_deref() != Some("[Background task]"))
+        );
+        // Nothing to say: no request.
+        app.on_idle();
+        assert!(app.idle());
+    }
+
+    // --- permission prompt ---
+
+    #[tokio::test]
+    async fn typing_does_not_answer_the_prompt() {
+        use crossterm::event::KeyModifiers;
+        let mut app = app_at_prompt();
+        app.edit_input(crate::line_edit::EditOp::Insert('i'));
+        for c in "s as ".chars() {
+            press(&mut app, c, KeyModifiers::NONE);
+        }
+        press(&mut app, 'a', KeyModifiers::CONTROL);
+        assert!(app.pending_permission.is_some());
+        assert_eq!(app.input_buffer, "is as ");
+        // After a pause it is an answer.
+        app.last_typed = None;
+        press(&mut app, 'd', KeyModifiers::NONE);
+        assert!(app.pending_permission.is_none());
+    }
+
+    #[tokio::test]
+    async fn prompt_that_just_appeared_takes_no_answer() {
+        let mut app = app_at_prompt();
+        app.permission_since = std::time::Instant::now();
+        press(&mut app, 'a', crossterm::event::KeyModifiers::NONE);
+        assert!(app.pending_permission.is_some() && app.input_buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_pattern_goes_back_to_the_prompt() {
+        let mut app = app_at_prompt();
+        app.pattern_input = Some(" ".into());
+        app.handle_pattern_submit();
+        assert!(app.pending_permission.is_some() && app.pattern_input.is_none());
+    }
+
+    // --- subagents ---
+
+    fn app_with_agents(n: usize) -> App {
+        let mut app = test_app();
+        for i in 0..n {
+            app.subagent_states
+                .push(crate::subagent::SubagentState::new(i, None, "x"));
+        }
+        app.subagents_pending = n;
+        app.subagent_call_id = Some("parent".into());
+        app
+    }
+
+    #[tokio::test]
+    async fn two_agents_asking_at_once_are_both_asked() {
+        let mut app = app_with_agents(2);
+        for i in 0..2 {
+            let args = format!(r#"{{"command":"echo {i}"}}"#);
+            app.subagent_states[i]
+                .assembling_tool_calls
+                .insert(0, call(&format!("c{i}"), "shell", &args));
+            app.handle_subagent_stream(i, StreamEvent::Done);
+        }
+        assert_eq!(app.pending_permission.as_ref().unwrap().tool_call_id, "c0");
+        app.handle_permission_response(false, false);
+        assert_eq!(app.pending_permission.as_ref().unwrap().tool_call_id, "c1");
+        app.handle_permission_response(false, false);
+        assert!(app.pending_permission.is_none());
+        for s in &app.subagent_states {
+            assert_eq!(s.conversation.last().unwrap().role, "tool");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_agent_finishes() {
+        let mut app = app_with_agents(1);
+        app.handle_subagent_failed(0, "boom".into());
+        assert_eq!(app.subagents_pending, 0);
+        assert!(app.subagent_states[0].result_parts[0].contains("boom"));
+    }
+
+    #[test]
+    fn no_agents_is_an_error() {
+        assert!(crate::subagent::parse_args(r#"{"agents":[]}"#).is_err());
     }
 }
 
