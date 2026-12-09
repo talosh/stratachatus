@@ -193,7 +193,12 @@ impl App {
             thinking_level: self.thinking_level,
             thinking_budget: self.thinking_budget,
             todo_items: self.todo_items.clone(),
-            queued_input: self.queued_input.clone(),
+            queued_input: self
+                .steer_input
+                .iter()
+                .chain(&self.queued_input)
+                .cloned()
+                .collect(),
             background: self.bg_tasks.running_labels(),
             memory_session: self.memory_session_id.or(self.resume_session),
             context_used: self.context_used,

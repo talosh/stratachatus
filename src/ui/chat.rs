@@ -191,6 +191,36 @@ fn parse_streaming_think_tags(buffer: &str) -> (Vec<(String, bool)>, String) {
     (thinking_parts, text)
 }
 
+/// Messages not sent yet, pinned under everything else: Alt+Enter ones go
+/// into the next request, queued ones after the model is done.
+fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
+    if app.steer_input.is_empty() && app.queued_input.is_empty() {
+        return;
+    }
+    if lines.last().is_some_and(|l| l.width() > 0) {
+        lines.push(Line::raw(""));
+    }
+    let label = Style::default()
+        .fg(theme.queued)
+        .add_modifier(Modifier::BOLD);
+    let text = Style::default().fg(theme.queued);
+    let groups = [
+        (&app.steer_input, "next request: "),
+        (&app.queued_input, "queued: "),
+    ];
+    for (items, tag) in groups {
+        for item in items.iter() {
+            for (i, l) in item.lines().enumerate() {
+                let head = if i == 0 { tag } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{head:>14}"), label),
+                    Span::styled(l.to_string(), text),
+                ]));
+            }
+        }
+    }
+}
+
 /// "Reading prompt 12.3k / 48.0k (25%, 2k cached) · ~1m 20s left".
 fn progress_label(pp: &crate::api::types::PromptProgress) -> String {
     use crate::api::context::short;
@@ -507,6 +537,8 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             }
         }
     }
+
+    pending_lines(&mut lines, app, theme);
 
     let visible_height = area.height.saturating_sub(2) as usize;
 

@@ -105,7 +105,14 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         String::new()
     };
     visual_lines.push(Line::from(Span::styled(
-        format!("/ commands · Alt+Enter newline{more}"),
+        format!(
+            "/ commands · {}{more}",
+            if app.busy() {
+                "Enter queue · Alt+Enter send now · Ctrl+J newline"
+            } else {
+                "Alt+Enter newline"
+            }
+        ),
         Style::default().fg(theme.border),
     )));
 

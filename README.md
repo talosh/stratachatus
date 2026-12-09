@@ -125,6 +125,7 @@ tool_ok = "#34d399"
 thinking_header = "#fbbf24"  # thinking block header color
 thinking_text = "#b4b4b4"     # thinking block text color
 thinking_border = "#fbbf24"   # thinking block border color
+queued = "#7dd3fc"            # messages waiting to be sent (queued / Alt+Enter)
 ```
 
 ### Tools
@@ -261,7 +262,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | Key | Action |
 |-----|--------|
 | `Enter` | Send message |
-| `Alt+Enter` / `Shift+Enter` | Insert a newline |
+| `Alt+Enter` / `Shift+Enter` / `Ctrl+J` | Insert a newline (Alt+Enter only while the model is idle) |
 | `↑` / `↓` | Previous/next line of a multi-line input, else input history (`<config>/llama-chat/history.jsonl`) |
 | `←` `→`, `Ctrl/Alt+←→`, `Home` `End` | Move by character, word, line start/end (also `Ctrl+B/F/A/E`, `Alt+B/F`) |
 | `Backspace` `Delete`, `Ctrl+W`, `Alt+D`, `Ctrl+U` `Ctrl+K` | Delete char, word back/forward, to line start/end |
@@ -275,6 +276,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `Ctrl+T` | Toggle thinking display |
 | `Esc` `Esc` `Esc` (quickly) | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
 | `Enter` while the model works | Queues the message; it is sent when the model is done |
+| `Alt+Enter` while the model works | Sends the message now: it goes into the very next request, right after the current tool results, and the model carries on with it in mind |
 | `Enter` on an empty line, at a permission prompt | Always allow this command (not within a second of the prompt appearing, or of typing) |
 | `/` | List of commands: type to filter, `↑` `↓` choose, `Tab` fills in, `Enter` runs |
 

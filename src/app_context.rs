@@ -307,6 +307,7 @@ impl App {
             self.start_compaction(CompactReason::Threshold, None, true);
         } else {
             self.inject_scheduled();
+            self.inject_steer();
             self.start_streaming();
         }
     }

@@ -470,10 +470,25 @@ async fn main() -> Result<()> {
                             {
                                 app.toggle_thinking();
                             }
+                            // Alt+Enter while the model works: send now (into its
+                            // next request); otherwise a newline, like Shift+Enter.
+                            KeyCode::Enter
+                                if key.modifiers.contains(KeyModifiers::ALT)
+                                    && app.busy()
+                                    && !app.input_buffer.trim().is_empty() =>
+                            {
+                                app.send_now();
+                            }
                             KeyCode::Enter
                                 if key
                                     .modifiers
                                     .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                            {
+                                app.edit_input(line_edit::EditOp::Insert('\n'));
+                            }
+                            // Ctrl+J (a raw line feed): newline in every terminal.
+                            KeyCode::Char('j' | 'J')
+                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
                             {
                                 app.edit_input(line_edit::EditOp::Insert('\n'));
                             }

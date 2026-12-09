@@ -17,6 +17,8 @@ pub struct Theme {
     pub thinking_header: Color,
     pub thinking_text: Color,
     pub thinking_border: Color,
+    /// Messages waiting to be sent (queued or "send now").
+    pub queued: Color,
 }
 
 impl Theme {
@@ -36,6 +38,7 @@ impl Theme {
             thinking_header: Color::Rgb(251, 191, 36),
             thinking_text: Color::Rgb(180, 180, 180),
             thinking_border: Color::Rgb(251, 191, 36),
+            queued: Color::Rgb(125, 211, 252),
         }
     }
 
@@ -55,6 +58,7 @@ impl Theme {
             thinking_header: Color::Rgb(217, 119, 6),
             thinking_text: Color::Rgb(87, 87, 87),
             thinking_border: Color::Rgb(217, 119, 6),
+            queued: Color::Rgb(2, 132, 199),
         }
     }
 
@@ -80,6 +84,7 @@ impl Theme {
                     "thinking_header" => theme.thinking_header = color,
                     "thinking_text" => theme.thinking_text = color,
                     "thinking_border" => theme.thinking_border = color,
+                    "queued" => theme.queued = color,
                     _ => {}
                 }
             }

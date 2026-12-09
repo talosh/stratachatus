@@ -120,6 +120,9 @@ pub struct App {
     pub turn_tasks: tokio::task::JoinSet<()>,
     /// Messages entered while busy, sent when the turn ends.
     pub queued_input: Vec<String>,
+    /// Typed with Alt+Enter while the model works: goes into the very next
+    /// request (after the current tool results) instead of waiting.
+    pub steer_input: Vec<String>,
     /// Prompts waiting behind `pending_permission` (parallel subagents).
     pub permission_queue: std::collections::VecDeque<PendingPermission>,
     /// When the current permission prompt appeared, and the last text typed.
@@ -417,6 +420,7 @@ impl App {
             turn: 0,
             turn_tasks: tokio::task::JoinSet::new(),
             queued_input: Vec::new(),
+            steer_input: Vec::new(),
             permission_queue: std::collections::VecDeque::new(),
             permission_since: std::time::Instant::now(),
             last_typed: None,
@@ -638,9 +642,7 @@ impl App {
             return;
         }
         if self.busy() {
-            self.messages.push(ChatEntry::System(format!(
-                "Queued until the model is done: {input}"
-            )));
+            // Shown pinned below the chat until sent (ui::chat).
             self.queued_input.push(input);
             return;
         }
@@ -1335,12 +1337,43 @@ impl App {
             .push(ChatEntry::System(format!("Error: {error}")));
     }
 
-    /// Put queued messages back in the input line.
-    pub fn unqueue_input(&mut self) {
-        if self.queued_input.is_empty() {
+    /// Alt+Enter: while the model works, the message goes into its very next
+    /// request; otherwise the same as Enter.
+    pub fn send_now(&mut self) {
+        let input = self.input_buffer.trim().to_string();
+        if input.is_empty() || input.starts_with('/') || !self.busy() || self.compaction.is_some() {
+            self.submit_message();
             return;
         }
-        let mut parts = std::mem::take(&mut self.queued_input);
+        self.input_buffer.clear();
+        self.input_cursor = 0;
+        self.scroll_top = None;
+        self.history.push(&input);
+        self.steer_input.push(input);
+    }
+
+    /// Before a request goes out (all tool results are in): add the
+    /// Alt+Enter messages as user turns.
+    pub fn inject_steer(&mut self) {
+        for text in std::mem::take(&mut self.steer_input) {
+            self.messages.push(ChatEntry::User(text.clone()));
+            self.conversation.push(Message {
+                role: "user".into(),
+                content: Some(text),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
+    }
+
+    /// Put queued messages back in the input line.
+    pub fn unqueue_input(&mut self) {
+        if self.queued_input.is_empty() && self.steer_input.is_empty() {
+            return;
+        }
+        let mut parts = std::mem::take(&mut self.steer_input);
+        parts.append(&mut self.queued_input);
         if !self.input_buffer.trim().is_empty() {
             parts.push(std::mem::take(&mut self.input_buffer));
         }
@@ -1352,7 +1385,11 @@ impl App {
         if !self.idle() || self.should_quit {
             return;
         }
-        if !self.queued_input.is_empty() {
+        if !self.steer_input.is_empty() {
+            // The reply ended before a next request: send them now.
+            let text = std::mem::take(&mut self.steer_input).join("\n\n");
+            self.send_user_text(text.clone(), ChatEntry::User(text));
+        } else if !self.queued_input.is_empty() {
             let text = std::mem::take(&mut self.queued_input).join("\n\n");
             self.send_user_text(text.clone(), ChatEntry::User(text));
         } else if self.push_background_results() {
@@ -3811,6 +3848,59 @@ mod app_tests {
             .collect();
         assert_eq!(roles, ["user", "assistant", "user"]);
         assert!(app.queued_input.is_empty() && app.busy());
+    }
+
+    #[tokio::test]
+    async fn send_now_goes_into_the_next_request_before_queued_text() {
+        let mut app = test_app();
+        submit(&mut app, "one");
+        app.handle_stream_event(StreamEvent::Token("working".into()));
+        submit(&mut app, "later");
+        app.set_input("also check X".into());
+        app.send_now();
+        assert!(app.input_buffer.is_empty());
+        assert_eq!(app.steer_input, ["also check X"]);
+        // Before the next request (e.g. after tool results) it is added.
+        let len = app.conversation.len();
+        app.inject_steer();
+        assert_eq!(app.conversation.len(), len + 1);
+        assert_eq!(
+            app.conversation[len].content.as_deref(),
+            Some("also check X")
+        );
+        assert!(app.steer_input.is_empty());
+        assert_eq!(app.queued_input, ["later"]);
+    }
+
+    #[tokio::test]
+    async fn send_now_when_the_reply_ends_goes_before_the_queue() {
+        let mut app = test_app();
+        submit(&mut app, "one");
+        app.handle_stream_event(StreamEvent::Token("answer".into()));
+        submit(&mut app, "queued");
+        app.set_input("now".into());
+        app.send_now();
+        app.handle_stream_event(StreamEvent::Done);
+        app.on_idle();
+        assert_eq!(
+            app.conversation.last().unwrap().content.as_deref(),
+            Some("now")
+        );
+        assert_eq!(app.queued_input, ["queued"]);
+    }
+
+    #[tokio::test]
+    async fn send_now_when_idle_is_a_normal_send_and_stop_returns_both() {
+        let mut app = test_app();
+        app.set_input("hi".into());
+        app.send_now();
+        assert!(app.steer_input.is_empty() && app.busy());
+        app.handle_stream_event(StreamEvent::Token("x".into()));
+        submit(&mut app, "q");
+        app.set_input("s".into());
+        app.send_now();
+        app.abort_streaming();
+        assert_eq!(app.input_buffer, "s\nq");
     }
 
     #[tokio::test]
