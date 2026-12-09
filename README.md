@@ -137,7 +137,7 @@ queued = "#7dd3fc"            # messages waiting to be sent (queued / Alt+Enter)
 | `write_file`, `edit_file` | `edit_file` needs a unique match or `replace_all`; on a miss it says why (line-number prefixes, whitespace) |
 | `list_files`, `grep` | glob patterns incl. `**`; `grep` uses `rg` if installed, else `grep -rnIE`; `.git`, `target`, `node_modules` skipped; results capped |
 | `web_search`, `web_fetch`, `research` | see Web tools |
-| `todo` | the task list panel |
+| `todo` | the task list: a strip above the input, `✓ 1 done → ▸ 2 current → 3 next` |
 | `subagent`, `bg_run`, `bg_status`, `bg_cancel` | parallel agents, background jobs |
 
 **Permissions** (the same rules for the main conversation, subagents and
@@ -303,8 +303,8 @@ The mouse wheel scrolls the log (`[defaults] mouse_scroll = true`, the
 default). While the mouse is captured, select text with Fn+drag in macOS
 Terminal, Option+drag in iTerm2, or Shift+drag in most Linux terminals; or turn
 capture off with `/mouse` (or `mouse_scroll = false`) to select with a plain drag.
-The todo sidebar only appears while there are tasks, so a selection does not
-pick up sidebar text otherwise.
+The task list sits in a strip above the input, so a selection in the chat
+never picks it up.
 
 ### Context compaction
 
