@@ -83,7 +83,7 @@ The embedding server must support OpenAI-compatible `/embeddings` endpoint. All 
 1. **Automatic archival**: Each conversation turn is chunked (500 tokens, 50-token overlap), embedded, and stored in the project database
 2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
 3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block
-4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories. After `/clear` this runs in the background
+4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories (thinking off, at most 2048 tokens, no strata conversation checkpoint). After `/clear` it runs in the background; `/exit` returns at once and leaves it to a detached `llama-chat --extract-session` process that survives closing the terminal or ssh, logging to `~/.cache/llama-chat/extract.log`
 5. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
 
 Memories are scoped: global memories appear in all projects, project memories only in their project.

@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-09
+
+### Changed
+- `/exit` no longer waits for memory extraction: a detached process does it
+  (its own session, so closing the terminal or ssh does not stop it) and logs
+  to `~/.cache/llama-chat/extract.log`. An extraction still running from
+  `/clear` goes along with it.
+
+### Fixed
+- Memory extraction asked for no thinking limit, so strata thought with its
+  default budget (~190k tokens at ~9 tok/s) and quitting took minutes. It now
+  sends thinking off, at most 2048 reply tokens, and no conversation
+  checkpoint (the user's cached chats stay).
+
 ## [0.5.3] - 2026-12-09
 
 ### Added

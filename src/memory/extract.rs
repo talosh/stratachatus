@@ -160,6 +160,9 @@ pub fn upsert_extracted(
     Ok(())
 }
 
+/// Longest extraction reply, in tokens.
+const EXTRACTION_MAX_TOKENS: u32 = 2048;
+
 /// High-level driver: load transcript, ask the model, parse, dedup, write.
 /// Returns the extracted title (if any). Errors if the server failed (`Http`)
 /// or its reply was not the JSON asked for (`BadExtraction`).
@@ -202,9 +205,11 @@ pub async fn run(
         stream: true, // we buffer tokens below
         tools: None,
         think: false,
-        max_tokens: None,
+        // A few memories as JSON. Without a cap and with thinking left to
+        // the server's default, strata thought for up to ~190k tokens.
+        max_tokens: Some(EXTRACTION_MAX_TOKENS),
         chat_template_kwargs: None,
-        reasoning_effort: None,
+        reasoning_effort: Some("none".into()),
         reasoning_budget_tokens: None,
     };
 
@@ -220,7 +225,10 @@ pub async fn run(
         }
         buf
     };
-    let (sent, buf) = tokio::join!(api.chat_stream(req, tx), collect);
+    // One-off: strata keeps no conversation checkpoint for it, so the
+    // user's cached chats stay.
+    let extra = serde_json::json!({"strata_checkpoint": false});
+    let (sent, buf) = tokio::join!(api.chat_stream_with(req, extra, tx), collect);
     sent.map_err(|e| MemoryError::Http(format!("{e:#}")))?;
 
     let payload = parse_payload(&buf).ok_or(MemoryError::BadExtraction)?;

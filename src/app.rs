@@ -60,11 +60,14 @@ pub struct App {
     pub menu_sel: usize,
     pub yolo: bool,
     pub should_quit: bool,
-    /// End-of-session memory extraction started by /exit or /quit; main()
-    /// waits for it (up to `memory.extraction_timeout_secs`) before exiting.
-    pub exit_task: Option<ExtractTask>,
+    /// Sessions whose memories /exit or /quit left to extract: main() hands
+    /// them to a detached `llama-chat --extract-session` process and exits.
+    pub exit_extract: Vec<i64>,
     /// Extraction started by /clear, running in the background.
     pub clear_task: Option<ExtractTask>,
+    /// Sessions handed to `clear_task` (chained): at quit, unfinished ones
+    /// go to the background process instead.
+    pub clearing: Vec<i64>,
     pub show_thinking: bool,
     /// Prompt view: system messages, tools and hidden message parts in the log.
     pub show_prompt: bool,
@@ -391,8 +394,9 @@ impl App {
             menu_sel: 0,
             yolo: false,
             should_quit: false,
-            exit_task: None,
+            exit_extract: Vec::new(),
             clear_task: None,
+            clearing: Vec::new(),
             show_thinking: config.defaults.show_thinking,
             show_prompt: config.defaults.show_prompt,
             scroll_top: None,
@@ -805,24 +809,18 @@ impl App {
 
         match cmd {
             "/exit" | "/quit" => {
-                // an extraction from an earlier /clear may still be running
-                let pending = self.clear_task.take();
-                if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
-                    let svc = svc.clone();
-                    let api = self.api_client.clone();
-                    let model = self.active_model.clone();
-                    // Kept (not detached): the runtime shuts down as soon as main()
-                    // returns, which used to cancel this before it ever ran.
-                    self.exit_task = Some(tokio::spawn(async move {
-                        if let Some(t) = pending {
-                            let _ = t.await;
-                        }
-                        svc.extract_session(&api, sid, model)
-                            .await
-                            .map_err(|e| e.to_string())
-                    }));
-                } else {
-                    self.exit_task = pending.filter(|t| !t.is_finished());
+                // An extraction from an earlier /clear may still be running:
+                // it ends with this process, so its sessions go along too.
+                if let Some(t) = self.clear_task.take()
+                    && !t.is_finished()
+                {
+                    t.abort();
+                    self.exit_extract.append(&mut self.clearing);
+                }
+                if self.memory.is_some()
+                    && let Some(sid) = self.memory_session_id
+                {
+                    self.exit_extract.push(sid);
                 }
                 self.should_quit = true;
             }
@@ -844,6 +842,10 @@ impl App {
                     let tx = self.event_tx.clone();
                     let secs = self.config.memory.extraction_timeout_secs.max(30);
                     let pending = self.clear_task.take();
+                    if pending.as_ref().is_none_or(|t| t.is_finished()) {
+                        self.clearing.clear();
+                    }
+                    self.clearing.push(sid);
                     self.clear_task = Some(tokio::spawn(async move {
                         if let Some(t) = pending {
                             let _ = t.await;

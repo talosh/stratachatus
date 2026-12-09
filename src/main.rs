@@ -7,6 +7,7 @@ mod app_prompt_view;
 mod app_schedule;
 mod app_skills;
 mod app_tools;
+mod background_extract;
 mod compact;
 mod config;
 mod event;
@@ -59,10 +60,26 @@ Type / in the chat for its commands.";
 #[tokio::main]
 async fn main() -> Result<()> {
     let (mut yolo, mut continue_chat) = (false, false);
-    for arg in std::env::args_os().skip(1) {
+    // Internal: `--extract-session ID [--server NAME] [--model M]`, the
+    // detached memory extraction /exit leaves behind (see background_extract).
+    let mut extract = background_extract::Job::default();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .and_then(|v| v.into_string().ok())
+                .unwrap_or_default()
+        };
         match arg.to_str() {
             Some("--yolo") => yolo = true,
             Some("--continue" | "-c") => continue_chat = true,
+            Some("--extract-session") => {
+                if let Ok(id) = value().parse() {
+                    extract.sessions.push(id);
+                }
+            }
+            Some("--server") => extract.server = Some(value()),
+            Some("--model") => extract.model = Some(value()),
             Some("--help" | "-h") => {
                 println!("{USAGE}");
                 return Ok(());
@@ -89,6 +106,9 @@ async fn main() -> Result<()> {
     );
 
     let project_dir = std::env::current_dir()?;
+    if !extract.sessions.is_empty() {
+        return background_extract::run(extract, &config, &project_dir).await;
+    }
     let mut chat_store =
         resume::ChatStore::default_root().map(|root| resume::ChatStore::new(&root, &project_dir));
     let mut saved_chat = None;
@@ -691,17 +711,23 @@ async fn main() -> Result<()> {
     )?;
     terminal.show_cursor()?;
 
-    // /exit or /quit started end-of-session memory extraction: give it a
-    // chance to finish (it is an LLM call, so it can take a while on a slow
-    // local model). Ctrl+C here skips it; the next start recovers the session.
-    if let Some(task) = app.exit_task.take() {
-        let secs = app.config.memory.extraction_timeout_secs;
-        println!("Saving memories from this session (up to {secs}s, Ctrl+C to skip)...");
-        match tokio::time::timeout(std::time::Duration::from_secs(secs), task).await {
-            Ok(Ok(Ok(()))) => println!("Memories saved."),
-            Ok(Ok(Err(e))) => println!("Memories not saved: {e}."),
-            Ok(Err(e)) => println!("Memories not saved: {e}."),
-            Err(_) => println!("Timed out; the session will be extracted on a later start."),
+    // /exit or /quit: this session's memories are extracted by a detached
+    // process (a model call, so it can take a while), not while you wait.
+    if !app.exit_extract.is_empty() {
+        let job = background_extract::Job {
+            sessions: std::mem::take(&mut app.exit_extract),
+            server: Some(app.active_server_name.clone()),
+            model: Some(app.active_model.clone()),
+        };
+        match background_extract::spawn(&job, &project_dir) {
+            Ok(log) => println!(
+                "Saving memories from this session in the background (log: {}).",
+                log.display()
+            ),
+            Err(e) => println!(
+                "Could not start the memory extraction ({e}); the next start in this \
+                 folder picks the session up."
+            ),
         }
     }
 
