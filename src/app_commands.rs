@@ -193,6 +193,11 @@ impl App {
                 && self.permission_since.elapsed() >= SETTLE
             {
                 self.handle_permission_response(true, true);
+            } else if self.pending_permission.is_none() && !typing {
+                // Enter on an empty line sends queued messages now: Alt+Enter
+                // does not reach us from every terminal (macOS Terminal sends
+                // Option+Enter as plain Enter unless Option is Meta).
+                self.promote_queued();
             }
             return;
         }

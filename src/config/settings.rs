@@ -47,6 +47,10 @@ pub struct DefaultsConfig {
     /// Shift+drag (Option+drag in iTerm2); /mouse toggles it.
     #[serde(default = "default_true")]
     pub mouse_scroll: bool,
+    /// Put the current time ("[Wed 2026-12-09 10:51 UTC]") in front of each
+    /// user message, so the model always knows it. Off by default.
+    #[serde(default)]
+    pub timestamp_messages: bool,
     /// Thinking level at start: default, off, low, medium, high, max.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
@@ -76,6 +80,7 @@ impl Default for DefaultsConfig {
             show_thinking: default_show_thinking(),
             show_prompt: false,
             mouse_scroll: true,
+            timestamp_messages: false,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
         }

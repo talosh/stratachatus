@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-09
+
+### Added
+- **Enter on an empty line sends queued messages now** (like Alt+Enter), for
+  terminals where Option+Enter arrives as plain Enter.
+- `{{time}}` placeholder in SYSTEM.md (UTC, session start).
+- `[defaults] timestamp_messages` (off by default): the current UTC time on a
+  line before each user message.
+
 ## [0.5.2] - 2026-12-09
 
 ### Changed

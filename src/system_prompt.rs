@@ -8,8 +8,13 @@
 //! Project rules (CLAUDE.md, AGENTS.md, .llama-chat/context.md, .cursor/rules)
 //! are added separately as system messages either way.
 //!
-//! Placeholders: `{{cwd}}`, `{{date}}` (YYYY-MM-DD, UTC), `{{os}}`,
-//! `{{shell}}`. Unknown placeholders are left as written.
+//! Placeholders: `{{cwd}}`, `{{date}}` (YYYY-MM-DD, UTC), `{{time}}`
+//! (HH:MM UTC), `{{os}}`, `{{shell}}`. Unknown placeholders are left as written.
+//!
+//! `{{time}}` is when the file was loaded (the session start), not "now":
+//! for the current time, `[defaults] timestamp_messages = true` puts it in
+//! front of each user message (`stamped`), which keeps the prompt's cached
+//! start valid.
 
 use std::path::{Path, PathBuf};
 
@@ -50,17 +55,45 @@ pub fn render(template: &str, project: &Path) -> String {
     template
         .replace("{{cwd}}", &project.display().to_string())
         .replace("{{date}}", &today())
+        .replace("{{time}}", &clock_of(now_secs()))
         .replace("{{os}}", std::env::consts::OS)
         .replace("{{shell}}", &shell)
         .trim()
         .to_string()
 }
 
-fn today() -> String {
-    let secs = std::time::SystemTime::now()
+/// `text` as a user turn: the current time on a line before it.
+pub fn stamped(text: &str) -> String {
+    format!("[{}]\n{text}", stamp_of(now_secs()))
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()) as i64;
-    date_of(secs)
+        .map_or(0, |d| d.as_secs()) as i64
+}
+
+/// Unix seconds -> "10:51 UTC".
+fn clock_of(secs: i64) -> String {
+    let t = secs.rem_euclid(86_400);
+    format!("{:02}:{:02} UTC", t / 3600, t % 3600 / 60)
+}
+
+/// Unix seconds -> "Wed 2026-12-09 10:51 UTC".
+pub fn stamp_of(secs: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let day = DAYS[secs.div_euclid(86_400).rem_euclid(7) as usize];
+    let t = secs.rem_euclid(86_400);
+    format!(
+        "{day} {} {:02}:{:02} UTC",
+        date_of(secs),
+        t / 3600,
+        t % 3600 / 60
+    )
+}
+
+fn today() -> String {
+    date_of(now_secs())
 }
 
 /// Unix seconds -> "YYYY-MM-DD" (UTC), Howard Hinnant's civil-from-days.
@@ -118,6 +151,19 @@ mod tests {
         assert!(load(&project, &config).is_none());
         std::fs::write(config.join("llama-chat").join(FILE_NAME), "g").unwrap();
         assert_eq!(load(&project, &config).unwrap().text, "g");
+    }
+
+    #[test]
+    fn stamps_and_time() {
+        assert_eq!(stamp_of(0), "Thu 1970-01-01 00:00 UTC");
+        assert_eq!(stamp_of(1_796_812_260), "Wed 2026-12-09 10:31 UTC");
+        let s = stamped("hi");
+        assert!(s.starts_with('[') && s.ends_with(" UTC]\nhi"), "{s}");
+        let r = render("at {{date}} {{time}}", Path::new("/p"));
+        assert!(
+            r.len() == "at 2026-12-09 10:31 UTC".len() && r.ends_with(" UTC"),
+            "{r}"
+        );
     }
 
     #[test]

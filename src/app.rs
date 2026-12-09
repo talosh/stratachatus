@@ -751,6 +751,7 @@ impl App {
                 extra.trim_end()
             )));
         }
+        let content = self.stamp(content);
         self.conversation.push(Message {
             role: "user".into(),
             content: Some(content),
@@ -1364,6 +1365,24 @@ impl App {
         self.steer_input.push(input);
     }
 
+    /// A user turn's text: with the current time in front when
+    /// `[defaults] timestamp_messages` is on.
+    pub fn stamp(&self, text: String) -> String {
+        if self.config.defaults.timestamp_messages {
+            crate::system_prompt::stamped(&text)
+        } else {
+            text
+        }
+    }
+
+    /// Queued messages go into the model's next request instead of waiting
+    /// for the turn to end, as if sent with Alt+Enter.
+    pub fn promote_queued(&mut self) {
+        if self.busy() && self.compaction.is_none() {
+            self.steer_input.append(&mut self.queued_input);
+        }
+    }
+
     /// Before a request goes out (all tool results are in): add the
     /// Alt+Enter messages as user turns.
     pub fn inject_steer(&mut self) {
@@ -1371,7 +1390,7 @@ impl App {
             self.messages.push(ChatEntry::User(text.clone()));
             self.conversation.push(Message {
                 role: "user".into(),
-                content: Some(text),
+                content: Some(self.stamp(text)),
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
@@ -3916,6 +3935,29 @@ mod app_tests {
         );
         assert!(app.steer_input.is_empty());
         assert_eq!(app.queued_input, ["later"]);
+    }
+
+    #[tokio::test]
+    async fn enter_on_an_empty_line_sends_the_queue_now() {
+        let mut app = test_app();
+        submit(&mut app, "one");
+        app.handle_stream_event(StreamEvent::Token("working".into()));
+        submit(&mut app, "later");
+        assert_eq!(app.queued_input, ["later"]);
+        // Right after typing it is taken for a double press: nothing moves.
+        app.last_typed = Some(std::time::Instant::now());
+        app.press_enter();
+        assert_eq!(app.queued_input, ["later"]);
+        app.last_typed = None;
+        app.press_enter();
+        assert!(app.queued_input.is_empty());
+        assert_eq!(app.steer_input, ["later"]);
+        let len = app.conversation.len();
+        app.inject_steer();
+        // No time stamp unless [defaults] timestamp_messages is on.
+        assert_eq!(app.conversation[len].content.as_deref(), Some("later"));
+        app.config.defaults.timestamp_messages = true;
+        assert!(app.stamp("x".into()).ends_with(" UTC]\nx"));
     }
 
     #[tokio::test]

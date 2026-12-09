@@ -155,7 +155,7 @@ impl App {
         let [project_file, global_file] = sp::candidates(&self.project_dir, &config_root);
         let lookup = format!(
             "Lookup (first found is used, none = no system prompt):\n  1. {}\n  2. {}\n  \
-             Placeholders: {{{{cwd}}}} {{{{date}}}} {{{{os}}}} {{{{shell}}}}\n  \
+             Placeholders: {{{{cwd}}}} {{{{date}}}} {{{{time}}}} {{{{os}}}} {{{{shell}}}}\n  \
              /system show · /system reload",
             project_file.display(),
             global_file.display(),

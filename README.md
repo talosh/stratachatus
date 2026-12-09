@@ -115,6 +115,7 @@ api_key = "sk-your-token-here"
 server = "local"
 model = "llama3:8b"
 show_thinking = true  # show/hide thinking blocks (default: true)
+timestamp_messages = false  # put the current UTC time before each user message
 
 [theme]
 preset = "dark"  # or "light"
@@ -278,6 +279,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `Esc` `Esc` `Esc` (quickly) | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
 | `Enter` while the model works | Queues the message; it is sent when the model is done |
 | `Alt+Enter` while the model works | Sends the message now: it goes into the very next request, right after the current tool results, and the model carries on with it in mind |
+| `Enter` on an empty line while messages are queued | Sends them now, like Alt+Enter — for terminals where Option+Enter arrives as plain Enter (macOS Terminal unless "Use Option as Meta key" is on; Cmd+Enter never reaches the terminal) |
 | `Enter` on an empty line, at a permission prompt | Always allow this command (not within a second of the prompt appearing, or of typing) |
 | `/` | List of commands: type to filter, `↑` `↓` choose, `Tab` fills in, `Enter` runs |
 
@@ -508,7 +510,14 @@ With neither, no system prompt is sent and the model starts clean. Project
 rules (`CLAUDE.md`, `AGENTS.md`, `.llama-chat/context.md`, `.cursor/rules`)
 are still added as separate system messages.
 
-Placeholders: `{{cwd}}`, `{{date}}`, `{{os}}`, `{{shell}}`.
+Placeholders: `{{cwd}}`, `{{date}}` and `{{time}}` (UTC, when the session
+started), `{{os}}`, `{{shell}}`. Nothing else about the environment is sent
+unless the file asks for it.
+
+For the current time on every turn, `[defaults] timestamp_messages = true`
+puts `[Wed 2026-12-09 10:51 UTC]` on a line before each user message (off by
+default). It goes into the message, not the system prompt, so the prompt
+cache stays valid.
 
 `/system` shows which file is in use, `/system show` prints it, and
 `/system reload` re-reads it into the running session. The server's prompt

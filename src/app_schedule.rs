@@ -96,7 +96,7 @@ impl App {
             self.messages.push(Self::scheduled_shown(&e));
             self.conversation.push(Message {
                 role: "user".into(),
-                content: Some(Self::scheduled_text(&e)),
+                content: Some(self.stamp(Self::scheduled_text(&e))),
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
