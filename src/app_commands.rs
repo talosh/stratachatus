@@ -36,6 +36,11 @@ const COMMANDS: &[Command] = &[
     c("/server", "[name]", "list servers or switch"),
     c("/context", "[summary]", "what fills the context window"),
     c("/compact", "[focus]", "summarise older messages now"),
+    c(
+        "/btw",
+        "<question>",
+        "side question; answered below, not kept",
+    ),
     c("/clear", "", "start a new conversation"),
     c(
         "/think",
@@ -220,6 +225,7 @@ impl App {
                 self.handle_permission_response(cmd == "/allow", false);
                 None
             }
+            "/btw" => self.start_btw(arg),
             "/stop" if self.compaction.is_some() => {
                 self.cancel_compaction();
                 None

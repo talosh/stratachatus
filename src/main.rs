@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod app_btw;
 mod app_commands;
 mod app_context;
 mod app_prompt_view;
@@ -384,7 +385,17 @@ async fn main() -> Result<()> {
         // (up to a batch) before redrawing: a command printing 200k lines
         // sends one event per line, and one full redraw per line made
         // the UI fall minutes behind.
-        let mut pending = event_rx.recv().await;
+        // While something runs, redraw at least once a second so elapsed
+        // times move even when the server is quiet (e.g. a queued request).
+        let ticking = app.busy() || app.btw.as_ref().is_some_and(|b| !b.finished());
+        let mut pending = if ticking {
+            match tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv()).await {
+                Ok(ev) => ev,
+                Err(_) => continue,
+            }
+        } else {
+            event_rx.recv().await
+        };
         let mut batch = 0;
         while let Some(event) = pending.take() {
             let event = match event {
@@ -433,6 +444,12 @@ async fn main() -> Result<()> {
                         _ => false,
                     };
                     if handled {
+                    } else if key.code == KeyCode::Esc
+                        && app.pending_permission.is_none()
+                        && app.close_btw()
+                    {
+                        // Esc closes the /btw panel first.
+                        triple_esc.reset();
                     } else if key.code == KeyCode::Esc {
                         use triple_esc::Target;
                         let target = if app.pending_permission.is_some() {
@@ -599,6 +616,8 @@ async fn main() -> Result<()> {
                 AppEvent::SubagentStream { index, event } => {
                     app.handle_subagent_stream(index, event);
                 }
+                AppEvent::Btw { id, event } => app.handle_btw_event(id, event),
+                AppEvent::BtwFailed { id, error } => app.handle_btw_failed(id, error),
                 AppEvent::SubagentToolResult {
                     index,
                     tool_call_id,

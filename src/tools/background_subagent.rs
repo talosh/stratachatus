@@ -26,6 +26,9 @@ pub struct Context {
     pub decide: UnattendedPolicy,
     /// (token budget, save directory) for tool outputs.
     pub output_limits: (u64, Option<std::path::PathBuf>),
+    /// The main chat's thinking level and budget.
+    pub reasoning_effort: Option<String>,
+    pub reasoning_budget: Option<u32>,
 }
 
 /// Run one or more subagents to completion inside a background task.
@@ -152,8 +155,8 @@ async fn run_single_agent(
             think: true,
             max_tokens: None,
             chat_template_kwargs: None,
-            reasoning_effort: None,
-            reasoning_budget_tokens: None,
+            reasoning_effort: ctx.reasoning_effort.clone(),
+            reasoning_budget_tokens: ctx.reasoning_budget,
         };
         let mut streaming_buffer = String::new();
         let mut assembling_tool_calls: HashMap<u32, ToolCall> = HashMap::new();
@@ -296,6 +299,8 @@ mod tests {
             env: ExecEnv::default(),
             decide,
             output_limits: (0, None),
+            reasoning_effort: None,
+            reasoning_budget: None,
         }
     }
 

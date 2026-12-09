@@ -44,6 +44,15 @@ pub enum AppEvent {
         index: usize,
         event: StreamEvent,
     },
+    /// The /btw side request (`id` drops events of a replaced one).
+    Btw {
+        id: u64,
+        event: StreamEvent,
+    },
+    BtwFailed {
+        id: u64,
+        error: String,
+    },
     SubagentToolResult {
         index: usize,
         tool_call_id: String,

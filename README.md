@@ -244,6 +244,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/clear` | Clear conversation (runs extraction if enabled) |
 | `/context` | Context window breakdown (grid by category, auto-compact threshold) |
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
+| `/btw <question>` | Side question about the conversation, answered in a panel below the chat while the model keeps working; not added to the conversation (Esc closes it) |
 | `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
@@ -352,6 +353,26 @@ always the system-prompt slot (empty when there is no SYSTEM.md, so the model
 still gets no instructions), and recalled memories are placed in the user
 turn, labelled as notes from earlier sessions, instead of as a system message
 that could end up above the tool list.
+
+### Side questions (/btw)
+
+`/btw <question>` asks about the conversation without interrupting the work.
+The request is the conversation as it stands (complete tool rounds only) plus
+the question, built like a normal turn so the prompt cache is reused; the
+answer streams into a panel at the bottom and is not kept. Thinking is capped
+at 1024 tokens. On strata it is sent with `strata_checkpoint: false`, so it
+does not take a conversation-cache slot from the main chat. A server that runs
+one request at a time (strata) answers it between the main work's requests,
+and the main work waits for it meanwhile. Esc closes the panel (cancels it if
+still running); a new `/btw` replaces it.
+
+### Subagents on screen
+
+Each subagent's reasoning streams into the log as `[agent-N] Reasoning` (hidden
+with the rest of the thinking by `/thinking`), and while they run a status line
+per agent stays at the bottom: waiting for the server, reading the prompt (with
+progress), thinking (time and ~tokens), writing, or running tools. Subagents
+use the main chat's thinking level and budget.
 
 ### Prompt reading progress
 

@@ -2,6 +2,18 @@ use std::collections::HashMap;
 
 use crate::api::types::*;
 
+/// What a subagent is doing, for the status line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Phase {
+    /// Request sent; the server is busy with other work (one at a time).
+    Waiting,
+    Reading(PromptProgress),
+    Thinking,
+    Writing,
+    Tools,
+    Done,
+}
+
 #[derive(Debug, Clone)]
 pub struct SubagentState {
     pub index: usize,
@@ -11,6 +23,10 @@ pub struct SubagentState {
     pub pending_tool_calls: Vec<ToolCall>,
     pub result_parts: Vec<String>,
     pub done: bool,
+    pub phase: Phase,
+    pub phase_since: std::time::Instant,
+    /// Reasoning characters in the current request.
+    pub think_chars: usize,
 }
 
 impl SubagentState {
@@ -40,7 +56,18 @@ impl SubagentState {
             pending_tool_calls: Vec::new(),
             result_parts: Vec::new(),
             done: false,
+            phase: Phase::Waiting,
+            phase_since: std::time::Instant::now(),
+            think_chars: 0,
         }
+    }
+
+    /// Move to `phase`; the timer restarts only when the kind changes.
+    pub fn set_phase(&mut self, phase: Phase) {
+        if std::mem::discriminant(&self.phase) != std::mem::discriminant(&phase) {
+            self.phase_since = std::time::Instant::now();
+        }
+        self.phase = phase;
     }
 }
 

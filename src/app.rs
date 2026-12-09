@@ -123,6 +123,9 @@ pub struct App {
     /// Typed with Alt+Enter while the model works: goes into the very next
     /// request (after the current tool results) instead of waiting.
     pub steer_input: Vec<String>,
+    /// The /btw panel, if open.
+    pub btw: Option<crate::app_btw::Btw>,
+    pub btw_seq: u64,
     /// Prompts waiting behind `pending_permission` (parallel subagents).
     pub permission_queue: std::collections::VecDeque<PendingPermission>,
     /// When the current permission prompt appeared, and the last text typed.
@@ -207,6 +210,11 @@ pub enum ChatEntry {
     Thinking {
         content: String,
         collapsed: bool,
+    },
+    /// A subagent's reasoning, streamed as it arrives.
+    SubagentThinking {
+        index: usize,
+        content: String,
     },
     ToolCall {
         name: String,
@@ -421,6 +429,8 @@ impl App {
             turn_tasks: tokio::task::JoinSet::new(),
             queued_input: Vec::new(),
             steer_input: Vec::new(),
+            btw: None,
+            btw_seq: 0,
             permission_queue: std::collections::VecDeque::new(),
             permission_since: std::time::Instant::now(),
             last_typed: None,
@@ -818,6 +828,8 @@ impl App {
             "/clear" => {
                 self.stop_turn();
                 self.queued_input.clear();
+                self.steer_input.clear();
+                self.btw = None; // it was about the old conversation
                 let mut extracting = false;
                 if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id)
                     && self.config.memory.extraction_on_clear
@@ -1962,6 +1974,8 @@ impl App {
                         env: self.exec_env(),
                         decide: self.unattended_policy(),
                         output_limits: self.tool_output_limits(),
+                        reasoning_effort: self.effective_thinking().wire().map(str::to_string),
+                        reasoning_budget: self.thinking_budget,
                     };
                     tokio::spawn(crate::tools::background_subagent::run_background_subagents(
                         args.agents,
@@ -2091,10 +2105,28 @@ impl App {
         if index >= self.subagent_states.len() || self.subagent_states[index].done {
             return;
         }
+        use crate::subagent::Phase;
         match event {
-            StreamEvent::Reasoning(_) => {}
-            StreamEvent::Token(text) => {
+            StreamEvent::Reasoning(text) => {
                 let state = &mut self.subagent_states[index];
+                state.set_phase(Phase::Thinking);
+                state.think_chars += text.len();
+                match self.messages.last_mut() {
+                    Some(ChatEntry::SubagentThinking { index: i, content }) if *i == index => {
+                        content.push_str(&text)
+                    }
+                    _ => self.messages.push(ChatEntry::SubagentThinking {
+                        index,
+                        content: text,
+                    }),
+                }
+            }
+            StreamEvent::Token(text) => {
+                if text.is_empty() {
+                    return; // a server's opening chunk: no empty agent line
+                }
+                let state = &mut self.subagent_states[index];
+                state.set_phase(Phase::Writing);
                 let started = !state.streaming_buffer.is_empty();
                 state.streaming_buffer.push_str(&text);
                 match self.messages.last_mut() {
@@ -2109,6 +2141,7 @@ impl App {
             }
             StreamEvent::ToolCallDelta(delta) => {
                 let state = &mut self.subagent_states[index];
+                state.set_phase(Phase::Writing);
                 let entry = state
                     .assembling_tool_calls
                     .entry(delta.index)
@@ -2132,7 +2165,13 @@ impl App {
                     }
                 }
             }
-            StreamEvent::Usage(_) | StreamEvent::PromptProgress(_) => {}
+            StreamEvent::PromptProgress(pp) => {
+                let state = &mut self.subagent_states[index];
+                if matches!(state.phase, Phase::Waiting | Phase::Reading(_)) {
+                    state.set_phase(Phase::Reading(pp));
+                }
+            }
+            StreamEvent::Usage(_) => {}
             StreamEvent::Done => {
                 self.finalize_subagent(index);
             }
@@ -2159,6 +2198,7 @@ impl App {
                 reasoning_content: None,
             });
             state.pending_tool_calls = tool_calls;
+            state.set_phase(crate::subagent::Phase::Tools);
             self.process_subagent_tool_call(index);
         } else {
             if content.is_some() {
@@ -2176,6 +2216,7 @@ impl App {
 
     fn subagent_done(&mut self, index: usize) {
         self.subagent_states[index].done = true;
+        self.subagent_states[index].set_phase(crate::subagent::Phase::Done);
         self.subagents_pending = self.subagents_pending.saturating_sub(1);
         self.check_all_subagents_done();
     }
@@ -2367,6 +2408,9 @@ impl App {
     #[cfg(not(tarpaulin_include))]
     fn start_subagent_streaming(&mut self, index: usize) {
         let tool_defs = self.catalog(Scope::Subagent).request_tools();
+        let state = &mut self.subagent_states[index];
+        state.set_phase(crate::subagent::Phase::Waiting);
+        state.think_chars = 0;
         let state = &self.subagent_states[index];
 
         let request = ChatRequest {
@@ -2381,8 +2425,10 @@ impl App {
             think: true,
             max_tokens: None,
             chat_template_kwargs: None,
-            reasoning_effort: None,
-            reasoning_budget_tokens: None,
+            // Same thinking as the main chat: without it the server's own
+            // default applies (strata: most of the context window).
+            reasoning_effort: self.effective_thinking().wire().map(str::to_string),
+            reasoning_budget_tokens: self.thinking_budget,
         };
 
         let tx = self.turn_tx();
@@ -3901,6 +3947,52 @@ mod app_tests {
         app.send_now();
         app.abort_streaming();
         assert_eq!(app.input_buffer, "s\nq");
+    }
+
+    #[tokio::test]
+    async fn subagent_phases_follow_a_tool_round() {
+        use crate::subagent::{Phase, SubagentState};
+        let mut app = test_app();
+        app.subagent_states = vec![SubagentState::new(0, None, "a")];
+        app.subagents_pending = 1;
+        app.subagent_call_id = Some("call".into());
+        app.handle_subagent_stream(
+            0,
+            StreamEvent::PromptProgress(crate::api::types::PromptProgress {
+                total: 100,
+                cache: 0,
+                processed: 50,
+                time_ms: 10,
+            }),
+        );
+        assert!(matches!(app.subagent_states[0].phase, Phase::Reading(_)));
+        app.handle_subagent_stream(0, StreamEvent::Reasoning("hm".into()));
+        // Progress after the reply started does not move it back.
+        app.handle_subagent_stream(
+            0,
+            StreamEvent::PromptProgress(crate::api::types::PromptProgress {
+                total: 100,
+                cache: 0,
+                processed: 60,
+                time_ms: 10,
+            }),
+        );
+        assert_eq!(app.subagent_states[0].phase, Phase::Thinking);
+        app.handle_subagent_stream(0, StreamEvent::Token("done".into()));
+        app.handle_subagent_stream(0, StreamEvent::Done);
+        assert_eq!(app.subagent_states[0].phase, Phase::Done);
+        assert_eq!(app.subagents_pending, 0);
+    }
+
+    #[test]
+    fn stop_and_clear_drop_pending_side_work() {
+        let mut app = test_app();
+        app.subagent_states = vec![crate::subagent::SubagentState::new(0, None, "a")];
+        app.stop_turn();
+        assert!(
+            app.subagent_states.is_empty(),
+            "no status lines after a stop"
+        );
     }
 
     #[tokio::test]

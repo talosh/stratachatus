@@ -84,11 +84,21 @@ impl ApiClient {
         request: ChatRequest,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
+        self.chat_stream_with(request, serde_json::Value::Null, tx)
+            .await
+    }
+
+    /// `chat_stream` with server-specific fields (an object) added to the
+    /// body; left out for servers that reject unknown fields.
+    #[cfg(not(tarpaulin_include))]
+    pub async fn chat_stream_with(
+        &self,
+        request: ChatRequest,
+        extra: serde_json::Value,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<()> {
         let url = format!("{}/chat/completions", self.server.url);
-        let mut body = request_body(&request)?;
-        if request.stream && wants_progress(&self.server.url) {
-            body["return_progress"] = serde_json::Value::Bool(true);
-        }
+        let body = full_body(&self.server.url, &request, extra)?;
         let mut req = self.http.post(&url).json(&body);
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
@@ -193,6 +203,27 @@ impl SseReader {
         }
         Ok(())
     }
+}
+
+/// The body sent to `url`: the request, `return_progress` for streaming,
+/// and `extra` fields, the last two only where unknown fields are accepted.
+fn full_body(
+    url: &str,
+    request: &ChatRequest,
+    extra: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut body = request_body(request)?;
+    if wants_progress(url) {
+        if request.stream {
+            body["return_progress"] = serde_json::Value::Bool(true);
+        }
+        if let serde_json::Value::Object(fields) = extra {
+            for (k, v) in fields {
+                body[k] = v;
+            }
+        }
+    }
+    Ok(body)
 }
 
 /// Ask for prompt reading progress (`return_progress`, llama.cpp and strata;
@@ -354,5 +385,30 @@ mod tests {
     fn progress_is_not_asked_of_openai() {
         assert!(super::wants_progress("http://127.0.0.1:8080/v1"));
         assert!(!super::wants_progress("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn body_carries_progress_and_extra_fields_except_to_openai() {
+        let r = crate::api::types::ChatRequest {
+            model: "m".into(),
+            messages: vec![],
+            stream: true,
+            tools: None,
+            think: false,
+            max_tokens: None,
+            chat_template_kwargs: None,
+            reasoning_effort: None,
+            reasoning_budget_tokens: Some(1024),
+        };
+        let extra = serde_json::json!({"strata_checkpoint": false});
+        let b = super::full_body("http://127.0.0.1:8080/v1", &r, extra.clone()).unwrap();
+        assert_eq!(b["return_progress"], true);
+        assert_eq!(b["strata_checkpoint"], false);
+        assert_eq!(b["reasoning_budget_tokens"], 1024);
+        assert_eq!(b["stream_options"]["include_usage"], true);
+        let b = super::full_body("https://api.openai.com/v1", &r, extra).unwrap();
+        assert!(b.get("return_progress").is_none() && b.get("strata_checkpoint").is_none());
+        let b = super::full_body("http://x/v1", &r, serde_json::Value::Null).unwrap();
+        assert!(b.get("strata_checkpoint").is_none());
     }
 }

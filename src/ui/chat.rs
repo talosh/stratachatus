@@ -25,13 +25,14 @@ enum ThinkState {
 fn thinking_block<'a>(
     lines: &mut Vec<Line<'a>>,
     theme: &Theme,
+    title: &str,
     content: &str,
     state: ThinkState,
     width: u16,
 ) {
     let header = match state {
-        ThinkState::Streaming => format!("{THINKING_HEADER} \u{2026}"),
-        ThinkState::Done(_) => THINKING_HEADER.to_string(),
+        ThinkState::Streaming => format!("{title} \u{2026}"),
+        ThinkState::Done(_) => title.to_string(),
     };
     lines.push(Line::from(Span::styled(
         header,
@@ -191,9 +192,118 @@ fn parse_streaming_think_tags(buffer: &str) -> (Vec<(String, bool)>, String) {
     (thinking_parts, text)
 }
 
-/// Messages not sent yet, pinned under everything else: Alt+Enter ones go
-/// into the next request, queued ones after the model is done.
+/// "1m 05s" / "42s".
+fn elapsed(since: std::time::Instant) -> String {
+    let s = since.elapsed().as_secs();
+    if s >= 60 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// One line per running subagent: what it is doing and for how long.
+fn subagent_status_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
+    use crate::subagent::Phase;
+    let running: Vec<_> = app.subagent_states.iter().filter(|s| !s.done).collect();
+    if running.is_empty() {
+        return;
+    }
+    if lines.last().is_some_and(|l| l.width() > 0) {
+        lines.push(Line::raw(""));
+    }
+    for s in running {
+        let t = elapsed(s.phase_since);
+        let (dot, what) = match s.phase {
+            Phase::Waiting => ("\u{25cb}", format!("waiting for the server · {t}")),
+            Phase::Reading(pp) => ("\u{25d0}", progress_label(&pp)),
+            Phase::Thinking => (
+                "\u{25cf}",
+                format!(
+                    "thinking · {t} · ~{} tokens",
+                    crate::api::context::short((s.think_chars / 4) as u64)
+                ),
+            ),
+            Phase::Writing => ("\u{25cf}", format!("writing · {t}")),
+            Phase::Tools => ("\u{2699}", format!("running tools · {t}")),
+            Phase::Done => continue,
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {dot} agent-{} ", s.index),
+                Style::default()
+                    .fg(theme.thinking_header)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(what, Style::default().fg(theme.muted)),
+        ]));
+    }
+}
+
+/// The /btw panel: question, progress, answer.
+fn btw_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
+    use crate::app_btw::Phase;
+    let Some(b) = &app.btw else {
+        return;
+    };
+    if lines.last().is_some_and(|l| l.width() > 0) {
+        lines.push(Line::raw(""));
+    }
+    let accent = Style::default().fg(theme.accent);
+    lines.push(Line::from(vec![
+        Span::styled("\u{2500}\u{2500} btw ", accent.add_modifier(Modifier::BOLD)),
+        Span::styled(b.question.clone(), Style::default().fg(theme.fg)),
+    ]));
+    let t = elapsed(b.started);
+    let status = match &b.phase {
+        Phase::Waiting => Some(format!("waiting for the server · {t}")),
+        Phase::Reading(pp) => Some(progress_label(pp)),
+        Phase::Thinking => Some(format!(
+            "thinking · {t} · ~{} tokens",
+            crate::api::context::short((b.thinking_chars / 4) as u64)
+        )),
+        Phase::Failed(e) => Some(format!("failed: {e}")),
+        Phase::Writing | Phase::Done => None,
+    };
+    if let Some(s) = status {
+        lines.push(Line::from(Span::styled(
+            format!("   {s}"),
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::ITALIC),
+        )));
+    }
+    for l in b.answer.trim().lines() {
+        lines.push(Line::from(Span::styled(
+            format!("   {l}"),
+            Style::default().fg(theme.fg),
+        )));
+    }
+    if b.phase == Phase::Done && b.answer.trim().is_empty() {
+        let why = if b.wanted_tool {
+            "(no answer: the model wanted to use a tool)"
+        } else {
+            "(no answer)"
+        };
+        lines.push(Line::from(Span::styled(
+            format!("   {why}"),
+            Style::default().fg(theme.muted),
+        )));
+    }
+    let foot = if b.finished() {
+        "\u{2500}\u{2500} Esc to close"
+    } else {
+        "\u{2500}\u{2500} Esc to cancel"
+    };
+    lines.push(Line::from(Span::styled(foot, accent)));
+}
+
+/// Pinned under everything else: running subagents, the /btw panel, then
+/// messages not sent yet (Alt+Enter ones go into the next request, queued
+/// ones after the model is done).
 fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
+    subagent_status_lines(lines, app, theme);
+    btw_lines(lines, app, theme);
     if app.steer_input.is_empty() && app.queued_input.is_empty() {
         return;
     }
@@ -292,7 +402,17 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         lines.push(Line::raw(""));
     }
 
-    for entry in &app.messages {
+    // Last log entry of each subagent: its reasoning block there is live.
+    let mut last_agent_entry = std::collections::HashMap::new();
+    for (pos, entry) in app.messages.iter().enumerate() {
+        if let ChatEntry::SubagentThinking { index, .. } | ChatEntry::SubagentOutput { index, .. } =
+            entry
+        {
+            last_agent_entry.insert(*index, pos);
+        }
+    }
+
+    for (pos, entry) in app.messages.iter().enumerate() {
         match entry {
             ChatEntry::Hidden(text) => {
                 if !app.show_prompt {
@@ -407,10 +527,28 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 thinking_block(
                     &mut lines,
                     theme,
+                    THINKING_HEADER,
                     content,
                     ThinkState::Done(*collapsed),
                     area.width,
                 );
+            }
+            ChatEntry::SubagentThinking { index, content } => {
+                if !app.show_thinking {
+                    continue;
+                }
+                let live = last_agent_entry.get(index) == Some(&pos)
+                    && app
+                        .subagent_states
+                        .get(*index)
+                        .is_some_and(|s| !s.done && s.phase == crate::subagent::Phase::Thinking);
+                let state = if live {
+                    ThinkState::Streaming
+                } else {
+                    ThinkState::Done(false)
+                };
+                let title = format!("[agent-{index}] {THINKING_HEADER}");
+                thinking_block(&mut lines, theme, &title, content, state, area.width);
             }
             ChatEntry::Styled(rows) => {
                 for row in rows {
@@ -514,7 +652,14 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 } else {
                     ThinkState::Streaming
                 };
-                thinking_block(&mut lines, theme, content, state, area.width);
+                thinking_block(
+                    &mut lines,
+                    theme,
+                    THINKING_HEADER,
+                    content,
+                    state,
+                    area.width,
+                );
             }
         }
 
@@ -589,6 +734,100 @@ mod tests {
             }
         }
         assert_eq!(truncate_display("short", 120), "short");
+    }
+
+    fn render(app: &App, width: u16, height: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::from_config("dark", &Default::default());
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+        t.draw(|f| draw(f, app, &theme, f.area())).unwrap();
+        let b = t.backend().buffer().clone();
+        (0..b.area.height)
+            .map(|y| {
+                let row: String = (0..b.area.width).map(|x| b[(x, y)].symbol()).collect();
+                row.trim_end().to_string() + "\n"
+            })
+            .collect()
+    }
+
+    fn test_app() -> App {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        App::new(Default::default(), Default::default(), tx, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn subagent_reasoning_streams_live_with_a_status_line() {
+        use crate::api::client::StreamEvent;
+        use crate::subagent::{Phase, SubagentState};
+        let mut app = test_app();
+        app.show_thinking = true;
+        app.subagent_states = vec![
+            SubagentState::new(0, None, "a"),
+            SubagentState::new(1, None, "b"),
+        ];
+        app.subagents_pending = 2;
+        app.handle_subagent_stream(0, StreamEvent::Token(String::new()));
+        assert!(app.messages.is_empty(), "no empty agent line");
+        app.handle_subagent_stream(0, StreamEvent::Reasoning("Let me look ".into()));
+        app.handle_subagent_stream(0, StreamEvent::Reasoning("at the files.".into()));
+        assert_eq!(app.messages.len(), 1, "one growing block");
+        assert_eq!(app.subagent_states[0].phase, Phase::Thinking);
+        let out = render(&app, 90, 20);
+        assert!(out.contains("[agent-0] Reasoning …"), "{out}");
+        assert!(out.contains("│ Let me look at the files."), "{out}");
+        assert!(out.contains("● agent-0 thinking"), "{out}");
+        assert!(out.contains("○ agent-1 waiting for the server"), "{out}");
+
+        app.handle_subagent_stream(0, StreamEvent::Token("Found it.".into()));
+        assert_eq!(app.subagent_states[0].phase, Phase::Writing);
+        let out = render(&app, 90, 20);
+        assert!(
+            out.contains("[agent-0] Reasoning\n"),
+            "finished block: {out}"
+        );
+        assert!(out.contains("[agent-0] Found it."), "{out}");
+        app.handle_subagent_stream(0, StreamEvent::Done);
+        assert!(app.subagent_states[0].done);
+        let out = render(&app, 90, 20);
+        assert!(
+            !out.contains("agent-0 writing") && !out.contains("agent-0 thinking"),
+            "{out}"
+        );
+
+        app.show_thinking = false;
+        assert!(!render(&app, 90, 20).contains("[agent-0] Reasoning"));
+    }
+
+    #[tokio::test]
+    async fn btw_panel_and_queue_are_pinned_at_the_bottom_in_order() {
+        use crate::api::client::StreamEvent;
+        let mut app = test_app();
+        app.messages.push(ChatEntry::User("hello".into()));
+        app.queued_input.push("later please".into());
+        app.steer_input.push("also this".into());
+        // No real server: port 9 refuses connections.
+        app.api_client
+            .set_server(crate::config::settings::ServerConfig {
+                name: "none".into(),
+                url: "http://127.0.0.1:9/v1".into(),
+                api_key: None,
+            });
+        app.start_btw(Some("which file?"));
+        let id = app.btw.as_ref().unwrap().id;
+        let out = render(&app, 90, 20);
+        assert!(out.contains("── btw which file?"), "{out}");
+        assert!(out.contains("waiting for the server"), "{out}");
+        app.handle_btw_event(id, StreamEvent::Token("src/main.rs".into()));
+        app.handle_btw_event(id, StreamEvent::Done);
+        let out = render(&app, 90, 20);
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s} missing: {out}"));
+        assert!(at("you: hello") < at("── btw"));
+        assert!(at("── btw") < at("src/main.rs"));
+        assert!(at("src/main.rs") < at("Esc to close"));
+        assert!(at("Esc to close") < at("next request: also this"));
+        assert!(at("next request: also this") < at("queued: later please"));
+        app.close_btw();
+        assert!(!render(&app, 90, 20).contains("btw"));
     }
 
     #[test]
