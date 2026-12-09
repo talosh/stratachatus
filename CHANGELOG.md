@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-09
+
+### Added
+- **`/btw <question>`**: a side question about the conversation, answered in a
+  panel at the bottom while the main work carries on; never added to the
+  conversation. Esc closes it.
+- **Alt+Enter sends now** while the model works: the message goes into the next
+  request instead of waiting for the turn to end. Ctrl+J inserts a newline.
+- **Subagents on screen**: each agent's reasoning streams live as an
+  `[agent-N] Reasoning` block, with a status line per running agent (waiting,
+  reading the prompt, thinking, writing, tools). Agents use the chat's thinking
+  level and budget.
+
+### Changed
+- Messages from the model, you and subagents keep one text column: wrapped rows
+  are indented under the text instead of starting at column 0, and wrapped list
+  items hang under the item's text.
+- Queued and send-now messages are shown in their own colour, pinned below the
+  chat.
+
+### Fixed
+- `/clear` also drops send-now messages and an open `/btw` panel.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

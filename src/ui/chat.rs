@@ -77,14 +77,16 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split('\n') {
         let line: String = raw.replace('\t', "    ").replace('\r', "");
-        let indent: String = line.chars().take_while(|c| *c == ' ').collect();
-        let indent = if indent.len() * 2 > width {
+        let lead = line.chars().take_while(|c| *c == ' ').count();
+        // Continuation rows of a list item hang under its text, not its marker.
+        let hang = lead + list_marker_width(&line[lead..]);
+        let indent = if hang * 2 > width {
             String::new()
         } else {
-            indent
+            " ".repeat(hang)
         };
-        let mut row = indent.clone();
-        let mut row_w = indent.len();
+        let mut row = " ".repeat(lead.min(width / 2));
+        let mut row_w = row.len();
         let mut fresh = true; // nothing but indentation in `row` yet
         for word in line.trim_start_matches(' ').split(' ') {
             let word_w: usize = word.chars().map(w).sum();
@@ -99,7 +101,7 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
                 row_w += 1;
             }
             for c in word.chars() {
-                if row_w + w(c) > width && row_w > indent.len() {
+                if row_w + w(c) > width && !fresh_row(&row) {
                     out.push(std::mem::replace(&mut row, indent.clone()));
                     row_w = indent.len();
                 }
@@ -111,6 +113,66 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
         out.push(row.trim_end().to_string());
     }
     out
+}
+
+/// True while `row` holds only indentation.
+fn fresh_row(row: &str) -> bool {
+    row.chars().all(|c| c == ' ')
+}
+
+/// Width of a Markdown list marker ("- ", "* ", "+ ", "12. ", "3) ") that
+/// starts `s`, or 0.
+fn list_marker_width(s: &str) -> usize {
+    let b = s.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'-' | b'*' | b'+') && b[1] == b' ' {
+        return 2;
+    }
+    let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=3).contains(&digits)
+        && b.len() > digits + 1
+        && matches!(b[digits], b'.' | b')')
+        && b[digits + 1] == b' '
+    {
+        return digits + 2;
+    }
+    0
+}
+
+/// A message under a speaker label ("you: ", "model: ", "[agent-1] "):
+/// the label on the first row, every other row, wrapped ones included,
+/// indented to the label's width so the text forms one column.
+fn labelled_block<'a>(
+    lines: &mut Vec<Line<'a>>,
+    label: Span<'a>,
+    text: &str,
+    style: Style,
+    width: u16,
+) {
+    use unicode_width::UnicodeWidthStr;
+    let width = width as usize;
+    let label_w = label.content.width();
+    // A label too wide for the screen gives up its column.
+    let pad = if label_w * 2 > width { 2 } else { label_w };
+    let mut label = Some(label);
+    for row in wrap_text(
+        text.trim_end_matches('\n'),
+        width.saturating_sub(pad).max(10),
+    ) {
+        match label.take() {
+            Some(l) if pad == label_w => lines.push(Line::from(vec![l, Span::styled(row, style)])),
+            Some(l) => {
+                lines.push(Line::from(l));
+                lines.push(Line::from(Span::styled(
+                    format!("{}{row}", " ".repeat(pad)),
+                    style,
+                )));
+            }
+            None => lines.push(Line::from(Span::styled(
+                format!("{}{row}", " ".repeat(pad)),
+                style,
+            ))),
+        }
+    }
 }
 
 /// Format tool command for display — extract the most useful information
@@ -427,37 +489,26 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 lines.push(Line::raw(""));
             }
             ChatEntry::User(text) => {
-                for (i, line) in text.lines().enumerate() {
-                    if i == 0 {
-                        lines.push(Line::from(vec![
-                            Span::styled("you: ", Style::default().fg(theme.user_text)),
-                            Span::styled(line, Style::default().fg(theme.fg)),
-                        ]));
-                    } else {
-                        lines.push(Line::from(Span::styled(
-                            format!("      {line}"),
-                            Style::default().fg(theme.fg),
-                        )));
-                    }
-                }
+                labelled_block(
+                    &mut lines,
+                    Span::styled("you: ", Style::default().fg(theme.user_text)),
+                    text,
+                    Style::default().fg(theme.fg),
+                    area.width,
+                );
                 lines.push(Line::raw(""));
             }
             ChatEntry::Assistant(text) => {
-                let prefix = format!("{}: ", app.active_model);
-                let indent: String = " ".repeat(prefix.len());
-                for (i, line) in text.lines().enumerate() {
-                    if i == 0 {
-                        lines.push(Line::from(vec![
-                            Span::styled(prefix.clone(), Style::default().fg(theme.assistant_text)),
-                            Span::styled(line, Style::default().fg(theme.fg)),
-                        ]));
-                    } else {
-                        lines.push(Line::from(Span::styled(
-                            format!("{indent}{line}"),
-                            Style::default().fg(theme.fg),
-                        )));
-                    }
-                }
+                labelled_block(
+                    &mut lines,
+                    Span::styled(
+                        format!("{}: ", app.active_model),
+                        Style::default().fg(theme.assistant_text),
+                    ),
+                    text,
+                    Style::default().fg(theme.fg),
+                    area.width,
+                );
                 lines.push(Line::raw(""));
             }
             ChatEntry::ToolCall {
@@ -585,15 +636,16 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 lines.push(Line::raw(""));
             }
             ChatEntry::SubagentOutput { index, text } => {
-                for line in text.lines() {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("[agent-{index}] "),
-                            Style::default().fg(theme.muted),
-                        ),
-                        Span::styled(line, Style::default().fg(theme.fg)),
-                    ]));
-                }
+                labelled_block(
+                    &mut lines,
+                    Span::styled(
+                        format!("[agent-{index}] "),
+                        Style::default().fg(theme.muted),
+                    ),
+                    text,
+                    Style::default().fg(theme.fg),
+                    area.width,
+                );
             }
         }
     }
@@ -665,21 +717,16 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
         // Render assistant text (combined non-think content)
         if !combined_text.trim().is_empty() {
-            let prefix = format!("{}: ", app.active_model);
-            let indent: String = " ".repeat(prefix.len());
-            for (i, line) in combined_text.lines().enumerate() {
-                if i == 0 {
-                    lines.push(Line::from(vec![
-                        Span::styled(prefix.clone(), Style::default().fg(theme.assistant_text)),
-                        Span::styled(line.to_string(), Style::default().fg(theme.fg)),
-                    ]));
-                } else {
-                    lines.push(Line::from(Span::styled(
-                        format!("{indent}{line}"),
-                        Style::default().fg(theme.fg),
-                    )));
-                }
-            }
+            labelled_block(
+                &mut lines,
+                Span::styled(
+                    format!("{}: ", app.active_model),
+                    Style::default().fg(theme.assistant_text),
+                ),
+                &combined_text,
+                Style::default().fg(theme.fg),
+                area.width,
+            );
         }
     }
 
@@ -872,5 +919,65 @@ mod tests {
             wrap_text("  indented line here", 10),
             ["  indented", "  line", "  here"]
         );
+    }
+
+    #[test]
+    fn list_items_hang_under_their_text() {
+        assert_eq!(
+            wrap_text("- **Blocker**: every call failed", 16),
+            ["- **Blocker**:", "  every call", "  failed"]
+        );
+        assert_eq!(
+            wrap_text("12. one two three", 9),
+            ["12. one", "    two", "    three"]
+        );
+        // Not list markers: no hang.
+        assert_eq!(wrap_text("-x y z", 4), ["-x y", "z"]);
+        assert_eq!(wrap_text("2026. was a year", 8), ["2026.", "was a", "year"]);
+        assert_eq!(list_marker_width("1234. x"), 0);
+    }
+
+    #[test]
+    fn long_reply_lines_stay_in_the_text_column() {
+        let mut app = test_app();
+        app.active_model = "m".into();
+        app.messages
+            .push(ChatEntry::User("short\nalso short".into()));
+        app.messages.push(ChatEntry::Assistant(
+            "## Title\n- first point that is long enough to wrap twice on a narrow screen\nend"
+                .into(),
+        ));
+        app.messages.push(ChatEntry::SubagentOutput {
+            index: 2,
+            text: "agent words wrap here too ok".into(),
+        });
+        let screen = render(&app, 30, 20);
+        let rows: Vec<&str> = screen.lines().collect();
+        let col = |needle: &str| {
+            let r = rows
+                .iter()
+                .find(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("{needle}: {screen}"));
+            r.find(needle).unwrap()
+        };
+        assert_eq!(col("also short"), "you: ".len(), "{screen}");
+        assert_eq!(col("## Title"), "m: ".len(), "{screen}");
+        assert_eq!(col("- first"), "m: ".len(), "{screen}");
+        // the list item's continuation rows hang under its text
+        assert_eq!(col("enough"), "m: - ".len(), "{screen}");
+        assert_eq!(col("end"), "m: ".len(), "{screen}");
+        assert_eq!(col("here too"), "[agent-2] ".len(), "{screen}");
+        for r in &rows {
+            let t = r.trim_start();
+            assert!(
+                t.is_empty()
+                    || r.len() - t.len() >= 3
+                    || t.starts_with("m: ")
+                    || t.starts_with("you: ")
+                    || t.starts_with("[agent-")
+                    || t.starts_with('─'),
+                "row at column 0: {r:?}\n{screen}"
+            );
+        }
     }
 }
