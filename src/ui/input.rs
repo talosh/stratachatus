@@ -105,7 +105,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         String::new()
     };
     visual_lines.push(Line::from(Span::styled(
-        format!("/help · /model · /server · Alt+Enter newline{more}"),
+        format!("/ commands · Alt+Enter newline{more}"),
         Style::default().fg(theme.border),
     )));
 

@@ -151,8 +151,10 @@ background jobs):
 
 Saved rules live in `<config>/llama-chat/permissions.json`, per project path. A
 `.llama-chat/permissions.json` inside a project is ignored: a project must not
-approve its own commands. `S` saves exactly this command (for other tools
-`<tool> <arguments>`); in a pattern (`P`), `*` is a wildcard that, for shell
+approve its own commands. At a prompt, `Enter` on an empty line or
+`/always` allows and saves exactly this command (for other tools
+`<tool> <arguments>`), `/allow` allows it once, `/deny` refuses, and
+`/always <pattern>` saves a pattern. In a pattern, `*` is a wildcard that, for shell
 commands, does not match `; & | < > $`, backticks or newlines, so `echo *` does
 not allow `echo hi; rm x`.
 
@@ -213,8 +215,15 @@ global file.
 
 ```sh
 llama-chat          # normal mode
+llama-chat --continue   # (-c) go on with the last chat in this folder
 llama-chat --yolo   # skip all permission prompts
 ```
+
+Chats are saved as they go, in `~/.local/state/llama-chat/chats/<folder>/` (the
+last 20 per folder, readable by you only). `--continue` reopens the last one
+with everything the model had: messages, tool calls and results, model,
+thinking level and to-do list. Commands still running when it closed are not
+restarted. After `/clear` the next message starts a new saved chat.
 
 ### Slash Commands
 
@@ -230,7 +239,7 @@ llama-chat --yolo   # skip all permission prompts
 | `/init` | Generate AGENTS.md for the project |
 | `/remember <text>` | Save a memory (if memory enabled) |
 | `/forget <id>` | Delete a memory by ID |
-| `/memory [limit]` | List recent memories |
+| `/memory` | List recent memories |
 | `/clear` | Clear conversation (runs extraction if enabled) |
 | `/context` | Context window breakdown (grid by category, auto-compact threshold) |
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
@@ -239,7 +248,10 @@ llama-chat --yolo   # skip all permission prompts
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
 | `/schedule [run NAME\|pause\|resume\|reload]` | Scheduled messages from `SCHEDULE.md` |
 | `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens |
-| `/help` | Show commands |
+| `/stop` | Stop the model and its tools (or a compaction) |
+| `/always [pattern]`, `/allow`, `/deny` | Answer a permission prompt (see Tools) |
+| `/rules [remove N]` | What is always allowed in this folder; remove a rule |
+| `/help [command]` | Show all commands, or one |
 | `/exit` | Quit (runs extraction if enabled) |
 
 Skills are invoked by name: `/review`, `/explain`, etc.
@@ -263,13 +275,8 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `Ctrl+T` | Toggle thinking display |
 | `Esc` `Esc` `Esc` (quickly) | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
 | `Enter` while the model works | Queues the message; it is sent when the model is done |
-| `A` | Allow tool call |
-| `D` | Deny tool call |
-| `S` | Save always (exactly this command) |
-| `P` | Save a glob pattern |
-
-Letters typed within a second of other typing do not answer a permission prompt;
-they go on into your draft.
+| `Enter` on an empty line, at a permission prompt | Always allow this command (not within a second of the prompt appearing, or of typing) |
+| `/` | List of commands: type to filter, `↑` `↓` choose, `Tab` fills in, `Enter` runs |
 
 ### Prompt view
 

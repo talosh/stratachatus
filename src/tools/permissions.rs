@@ -86,25 +86,55 @@ impl PermissionManager {
         self.add(|c| &mut c.allow, pattern)
     }
 
+    /// The rules in the order /rules numbers them; true for a pattern.
+    pub fn rules(&self) -> Vec<(&str, bool)> {
+        let c = &self.config;
+        let patterns = c.allow.iter().map(|r| (r.as_str(), true));
+        let exact = c.allow_exact.iter().map(|r| (r.as_str(), false));
+        patterns.chain(exact).collect()
+    }
+
+    /// Remove rule `n` (from 1). Returns it, or None if there is none.
+    pub fn remove(&mut self, n: usize) -> Result<Option<String>> {
+        let Some((rule, pattern)) = n.checked_sub(1).and_then(|i| self.rules().get(i).copied())
+        else {
+            return Ok(None);
+        };
+        let rule = rule.to_string();
+        self.update(|c| {
+            let list = if pattern {
+                &mut c.allow
+            } else {
+                &mut c.allow_exact
+            };
+            list.retain(|r| *r != rule);
+        })?;
+        Ok(Some(rule))
+    }
+
     fn add(
         &mut self,
         list: fn(&mut PermissionsConfig) -> &mut Vec<String>,
         rule: &str,
     ) -> Result<()> {
-        let push = |c: &mut PermissionsConfig| {
+        self.update(|c| {
             let l = list(c);
             if !l.iter().any(|r| r == rule) {
                 l.push(rule.to_string());
             }
-        };
-        push(&mut self.config);
+        })
+    }
+
+    /// Change the rules here and in the file.
+    fn update(&mut self, change: impl Fn(&mut PermissionsConfig)) -> Result<()> {
+        change(&mut self.config);
         let Some(file) = &self.file else {
             return Ok(());
         };
         // Re-read: another llama-chat may have saved rules meanwhile. A file
         // we cannot parse is an error, not something to overwrite.
         let mut all = read_rules(file)?;
-        push(all.entry(self.project.clone()).or_default());
+        change(all.entry(self.project.clone()).or_default());
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }

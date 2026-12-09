@@ -239,6 +239,33 @@ impl MemoryService {
         .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
     }
 
+    /// Reopen the session of a continued chat (so that what is added to it is
+    /// extracted too), or start a new one.
+    pub async fn resume_or_begin_session(
+        &self,
+        resumed: Option<i64>,
+        server: Option<String>,
+        model: Option<String>,
+    ) -> Result<i64, MemoryError> {
+        if let Some(id) = resumed {
+            let store = Arc::clone(&self.project);
+            let found = tokio::task::spawn_blocking(move || {
+                let conn = store.conn();
+                let guard = conn.lock().expect("poisoned");
+                guard.execute(
+                    "UPDATE sessions SET ended_at = NULL WHERE id = ?",
+                    params![id],
+                )
+            })
+            .await
+            .map_err(|e| MemoryError::Http(format!("join error: {e}")))??;
+            if found > 0 {
+                return Ok(id);
+            }
+        }
+        self.begin_session(server, model).await
+    }
+
     /// Archive one user or assistant message. Chunks the content, embeds each
     /// chunk, writes all rows in a single transaction. Fire-and-forget caller
     /// convention: errors log and are swallowed at the App level.
@@ -502,11 +529,13 @@ impl MemoryService {
     }
 
     /// Find sessions with ended_at IS NULL and started_at > 1h ago, and run
-    /// extraction against each. Invoked once at startup.
+    /// extraction against each, except `skip` (a chat being continued). Invoked
+    /// once at startup.
     pub async fn recover_orphans(
         &self,
         api: &crate::api::client::ApiClient,
         model_name: String,
+        skip: Option<i64>,
     ) -> Result<usize, MemoryError> {
         let store = Arc::clone(&self.project);
         let cutoff = now() - 3600;
@@ -525,7 +554,7 @@ impl MemoryService {
             .map_err(|e| MemoryError::Http(format!("join: {e}")))??;
 
         let mut count = 0;
-        for id in orphans {
+        for id in orphans.into_iter().filter(|id| Some(*id) != skip) {
             if self
                 .extract_session(api, id, model_name.clone())
                 .await

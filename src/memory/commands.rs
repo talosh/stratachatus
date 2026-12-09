@@ -99,7 +99,7 @@ fn parse_memory_sub(rest: &str) -> Result<Command, String> {
         None => (rest, ""),
     };
     match sub {
-        "list" => {
+        "" | "list" => {
             let mut scope: Option<Scope> = None;
             for tok in tail.split_whitespace() {
                 if let Some(v) = tok.strip_prefix("--scope=") {

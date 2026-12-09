@@ -54,7 +54,10 @@ pub struct App {
     pub active_server_name: String,
     pub tool_count: usize,
     pub pending_permission: Option<PendingPermission>,
-    pub pattern_input: Option<String>,
+    /// The command menu (see `menu`): put away while going through earlier
+    /// messages; the highlighted line.
+    pub menu_closed: bool,
+    pub menu_sel: usize,
     pub yolo: bool,
     pub should_quit: bool,
     /// End-of-session memory extraction started by /exit or /quit; main()
@@ -168,11 +171,15 @@ pub struct App {
     pub(crate) project_dir: PathBuf,
     pub memory: Option<Arc<crate::memory::MemoryService>>,
     pub memory_session_id: Option<i64>,
+    /// The session of a continued chat, taken up with its next message.
+    pub resume_session: Option<i64>,
+    /// Where the chat is saved for --continue; main() sets it (None in tests).
+    pub chat_store: Option<crate::resume::ChatStore>,
     pub memory_disabled_reason: Option<String>,
 }
 
 /// Theme color roles for `ChatEntry::Styled`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tint {
     Fg,
     Muted,
@@ -185,7 +192,7 @@ pub enum Tint {
     Border,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ChatEntry {
     /// Pre-styled lines of (text, color) spans, e.g. the /context grid.
     Styled(Vec<Vec<(String, Tint)>>),
@@ -223,7 +230,7 @@ pub struct PendingPermission {
     pub caller: Caller,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TodoItem {
     pub text: String,
     pub done: bool,
@@ -366,7 +373,8 @@ impl App {
             active_server_name: server_name,
             tool_count,
             pending_permission: None,
-            pattern_input: None,
+            menu_closed: false,
+            menu_sel: 0,
             yolo: false,
             should_quit: false,
             exit_task: None,
@@ -437,6 +445,8 @@ impl App {
             project_dir,
             memory,
             memory_session_id: None,
+            resume_session: None,
+            chat_store: None,
             memory_disabled_reason: None,
         })
     }
@@ -472,6 +482,7 @@ impl App {
     /// Up arrow: replace the input with the previous history entry.
     pub fn history_prev(&mut self) {
         if let Some(e) = self.history.prev(&self.input_buffer) {
+            self.menu_closed = true;
             let e = e.to_string();
             self.set_input(e);
         }
@@ -480,6 +491,7 @@ impl App {
     /// Down arrow: next history entry, or back to what was being typed.
     pub fn history_next(&mut self) {
         if let Some(e) = self.history.next() {
+            self.menu_closed = true;
             let e = e.to_string();
             self.set_input(e);
         }
@@ -499,17 +511,13 @@ impl App {
         }
     }
 
-    /// Bracketed paste: insert at the cursor, newlines kept. While a pattern
-    /// prompt is open it goes there (one line); during a permission prompt it
-    /// is ignored so a paste cannot answer it.
+    /// Bracketed paste: insert at the cursor, newlines kept.
     pub fn paste(&mut self, text: &str) {
         let text = crate::line_edit::clean_paste(text);
-        if let Some(ref mut buf) = self.pattern_input {
-            buf.push_str(&text.replace('\n', " "));
-        } else {
-            self.last_typed = Some(std::time::Instant::now());
-            crate::line_edit::insert_str(&mut self.input_buffer, &mut self.input_cursor, &text);
-        }
+        self.last_typed = Some(std::time::Instant::now());
+        self.menu_closed = false;
+        self.menu_sel = 0;
+        crate::line_edit::insert_str(&mut self.input_buffer, &mut self.input_cursor, &text);
     }
 
     /// Look up the active model's context window in the background; the
@@ -592,6 +600,8 @@ impl App {
 
     pub fn edit_input(&mut self, op: crate::line_edit::EditOp) {
         self.last_typed = Some(std::time::Instant::now());
+        self.menu_closed = false;
+        self.menu_sel = 0;
         crate::line_edit::apply(&mut self.input_buffer, &mut self.input_cursor, op);
     }
 
@@ -618,7 +628,7 @@ impl App {
             self.set_input(input);
             self.messages.push(ChatEntry::System(
                 "Context compaction in progress — your message is kept in the input line. \
-                 Wait for it to finish or press Ctrl+C to cancel it."
+                 Wait for it to finish or /stop it."
                     .into(),
             ));
             return;
@@ -648,10 +658,11 @@ impl App {
             let svc = svc.clone();
             let server = Some(self.active_server_name.clone());
             let model = Some(self.active_model.clone());
+            let resumed = self.resume_session.take();
             let begun = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(tokio::time::timeout(
                     std::time::Duration::from_secs(3),
-                    svc.begin_session(server, model),
+                    svc.resume_or_begin_session(resumed, server, model),
                 ))
             });
             match begun {
@@ -761,12 +772,16 @@ impl App {
         let cmd = parts[0];
         let arg = parts.get(1).map(|s| s.trim());
 
+        if self.run_app_command(cmd, arg) {
+            return;
+        }
+
         // These add to the conversation, which must not change in the middle
         // of a reply or between a tool call and its result.
         let is_skill = self.skills.skills.contains_key(cmd.trim_start_matches('/'));
         if (cmd == "/init" || is_skill) && !self.idle() {
             self.messages.push(ChatEntry::System(format!(
-                "Busy: wait for the model to finish (or stop it with Ctrl+C), then {cmd}."
+                "Busy: wait for the model to finish (or /stop it), then {cmd}."
             )));
             return;
         }
@@ -833,6 +848,10 @@ impl App {
                     extracting = true;
                 }
                 self.memory_session_id = None;
+                self.resume_session = None;
+                if let Some(s) = &mut self.chat_store {
+                    s.new_chat();
+                }
                 self.bg_tasks.clear_all();
                 self.messages.clear();
                 // Back to the leading system messages; later ones (background
@@ -1048,11 +1067,6 @@ impl App {
                 self.messages
                     .push(ChatEntry::System(format!("Thinking display: {status}")));
             }
-            "/help" => {
-                self.messages.push(ChatEntry::System(
-                    "Commands:\n  /model [name]  — switch model\n  /server [name] — switch server\n  /tools         — list tools\n  /skills        — list skills\n  /init          — generate AGENTS.md\n  /clear         — clear chat\n  /thinking      — toggle thinking display\n  /prompt        — toggle prompt view: system messages, tools, hidden parts\n  /mouse         — toggle mouse-wheel scrolling (off: plain text selection)\n  /think [level|budget N] — show/set thinking: default, off, low, medium, high, max\n  /usage         — token usage numbers\n  /system [show|reload] — system prompt (SYSTEM.md)\n  /schedule [run NAME|pause|resume|reload] — scheduled messages (SCHEDULE.md)\n  /context [summary] — context breakdown / last compaction summary\n  /compact [focus] — summarise older context now\n  /remember <text> — save a memory\n  /forget <id>     — delete a memory\n  /memory list     — list memories\n  /exit          — quit\n\nKeybindings:\n  Ctrl+C          — stop the model and its tools; quit when idle\n  Esc Esc Esc     — (quickly) the same; at a permission prompt: deny\n  Ctrl+T          — toggle thinking display\n  Alt+T           — cycle thinking level\n  Alt+P           — toggle prompt view · wheel or PgUp/PgDn/Home/End scroll the log\n  ultrathink      — in a message: max thinking for that turn\n  Alt+Enter       — newline · ↑/↓ history · Ctrl+A/E/U/K/W line editing".into()
-                ));
-            }
             other => {
                 let skill_name = other.strip_prefix('/').unwrap_or(other);
                 if let Some(skill) = self
@@ -1078,7 +1092,9 @@ impl App {
                     )));
                 } else {
                     self.messages
-                        .push(ChatEntry::System(format!("Unknown command: {other}")));
+                        .push(ChatEntry::System(format!(
+                            "Unknown command: {other}. Type / for a list."
+                        )));
                 }
             }
         }
@@ -1253,7 +1269,6 @@ impl App {
         self.pending_tool_calls.clear();
         self.pending_permission = None;
         self.permission_queue.clear();
-        self.pattern_input = None;
         self.tool_output_buffer.clear();
         self.tool_output_lines = 0;
         self.subagent_states.clear();
@@ -1266,11 +1281,11 @@ impl App {
                 *status = "denied".into();
             }
         }
-        self.answer_open_tool_calls();
+        self.answer_open_tool_calls("Stopped by the user; no result.");
     }
 
     /// Every tool call in the conversation needs a result.
-    fn answer_open_tool_calls(&mut self) {
+    pub(crate) fn answer_open_tool_calls(&mut self, text: &str) {
         let Some(at) = self
             .conversation
             .iter()
@@ -1292,7 +1307,7 @@ impl App {
                     end,
                     Message {
                         role: "tool".into(),
-                        content: Some("Stopped by the user; no result.".into()),
+                        content: Some(text.into()),
                         tool_calls: None,
                         tool_call_id: Some(tc.id),
                         reasoning_content: None,
@@ -2368,59 +2383,19 @@ impl App {
         }
     }
 
-    /// A key while a permission prompt is open. Someone in the middle of
-    /// typing must not answer it by accident: letters right after other text
-    /// go on into the input line.
-    pub fn handle_permission_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::{KeyCode, KeyModifiers};
-        const TYPING: std::time::Duration = std::time::Duration::from_millis(1000);
-        const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char('c') if ctrl => return self.abort_streaming(),
-            KeyCode::Backspace => return self.edit_input(crate::line_edit::EditOp::Backspace),
-            _ => {}
-        }
-        let KeyCode::Char(c) = key.code else {
-            return;
-        };
-        if ctrl || key.modifiers.contains(KeyModifiers::ALT) {
-            return;
-        }
-        let answer = c.to_ascii_lowercase();
-        let typing = self.last_typed.is_some_and(|t| t.elapsed() < TYPING);
-        if typing || !matches!(answer, 'a' | 'd' | 's' | 'p') {
-            self.edit_input(crate::line_edit::EditOp::Insert(c));
-            return;
-        }
-        if self.permission_since.elapsed() < SETTLE {
-            return; // pressed before the prompt could be read
-        }
-        match answer {
-            'a' => self.handle_permission_response(true, false),
-            'd' => self.handle_permission_response(false, false),
-            's' => self.handle_permission_response(true, true),
-            _ => self.pattern_input = Some(String::new()),
-        }
+    /// A saved rule allows what the prompt asks about.
+    pub fn prompt_is_covered(&self) -> bool {
+        self.pending_permission.as_ref().is_some_and(|p| {
+            let (tool, args) = App::gate_target(&p.tool_name, &p.arguments);
+            matches!(self.decide(&tool, &args), Decision::Allow)
+        })
     }
 
-    fn report_rule_error(&mut self, r: Result<()>) {
+    pub fn report_rule_error(&mut self, r: Result<()>) {
         if let Err(e) = r {
             self.messages.push(ChatEntry::System(format!(
                 "The rule counts for this session but was not saved: {e:#}"
             )));
-        }
-    }
-
-    pub fn handle_pattern_submit(&mut self) {
-        if let Some(pattern) = self.pattern_input.take() {
-            let pattern = pattern.trim();
-            if pattern.is_empty() {
-                return; // back to the prompt
-            }
-            let r = self.permissions.add_pattern(pattern);
-            self.handle_permission_response(true, false);
-            self.report_rule_error(r);
         }
     }
 
@@ -3361,73 +3336,6 @@ mod app_tests {
         assert_eq!(app.messages.len(), msg_count);
     }
 
-    // --- handle_pattern_submit ---
-
-    #[tokio::test]
-    async fn pattern_submit_empty_pattern() {
-        let mut app = test_app();
-        app.pattern_input = Some(String::new());
-        app.messages.push(ChatEntry::ToolCall {
-            name: "shell".into(),
-            command: "echo hi".into(),
-            status: "pending".into(),
-        });
-        // The tool call needs to be in pending_tool_calls because
-        // handle_permission_response(allow=true) calls execute_tool_call
-        // which removes from pending_tool_calls.
-        app.pending_tool_calls.push(ToolCall {
-            id: "call_p".into(),
-            call_type: "function".into(),
-            function: FunctionCall {
-                name: "shell".into(),
-                arguments: r#"{"command":"echo hi"}"#.into(),
-            },
-        });
-        app.pending_permission = Some(PendingPermission {
-            tool_name: "shell".into(),
-            command: "echo hi".into(),
-            tool_call_id: "call_p".into(),
-            arguments: r#"{"command":"echo hi"}"#.into(),
-            key: "echo hi".into(),
-            caller: Caller::Main,
-        });
-
-        app.handle_pattern_submit();
-        assert!(app.pattern_input.is_none());
-    }
-
-    #[tokio::test]
-    async fn pattern_submit_with_pattern() {
-        let mut app = test_app();
-        app.pattern_input = Some("echo *".into());
-        app.messages.push(ChatEntry::ToolCall {
-            name: "shell".into(),
-            command: "echo hi".into(),
-            status: "pending".into(),
-        });
-        app.pending_tool_calls.push(ToolCall {
-            id: "call_pp".into(),
-            call_type: "function".into(),
-            function: FunctionCall {
-                name: "shell".into(),
-                arguments: r#"{"command":"echo hi"}"#.into(),
-            },
-        });
-        app.pending_permission = Some(PendingPermission {
-            tool_name: "shell".into(),
-            command: "echo hi".into(),
-            tool_call_id: "call_pp".into(),
-            arguments: r#"{"command":"echo hi"}"#.into(),
-            key: "echo hi".into(),
-            caller: Caller::Main,
-        });
-
-        app.handle_pattern_submit();
-        assert!(app.pattern_input.is_none());
-        // The pattern should have been saved to permissions
-        assert!(app.permissions.is_allowed("echo hello"));
-    }
-
     // --- init command ---
 
     #[tokio::test]
@@ -3673,7 +3581,6 @@ mod app_tests {
         assert!(!app.should_quit);
         assert!(!app.yolo);
         assert!(app.pending_permission.is_none());
-        assert!(app.pattern_input.is_none());
         assert!(app.pending_tool_calls.is_empty());
     }
 
@@ -3865,13 +3772,6 @@ mod app_tests {
         app.submit_message();
     }
 
-    fn press(app: &mut App, c: char, m: crossterm::event::KeyModifiers) {
-        app.handle_permission_key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char(c),
-            m,
-        ));
-    }
-
     /// An app whose model just asked for a shell command that needs approval.
     fn app_at_prompt() -> App {
         let mut app = test_app();
@@ -3982,36 +3882,69 @@ mod app_tests {
     // --- permission prompt ---
 
     #[tokio::test]
-    async fn typing_does_not_answer_the_prompt() {
-        use crossterm::event::KeyModifiers;
+    async fn enter_on_an_empty_line_always_allows() {
         let mut app = app_at_prompt();
-        app.edit_input(crate::line_edit::EditOp::Insert('i'));
-        for c in "s as ".chars() {
-            press(&mut app, c, KeyModifiers::NONE);
-        }
-        press(&mut app, 'a', KeyModifiers::CONTROL);
-        assert!(app.pending_permission.is_some());
-        assert_eq!(app.input_buffer, "is as ");
-        // After a pause it is an answer.
-        app.last_typed = None;
-        press(&mut app, 'd', KeyModifiers::NONE);
+        app.press_enter();
         assert!(app.pending_permission.is_none());
+        assert!(app.permissions.is_allowed("echo hi"));
+        assert!(!app.permissions.is_allowed("echo ho"));
+    }
+
+    #[tokio::test]
+    async fn typing_does_not_answer_the_prompt() {
+        use crate::line_edit::EditOp;
+        let mut app = app_at_prompt();
+        for c in "a s d".chars() {
+            app.edit_input(EditOp::Insert(c));
+        }
+        app.press_enter(); // a message: queued
+        app.press_enter(); // one Enter too many
+        assert!(app.pending_permission.is_some());
+        assert_eq!(app.queued_input, ["a s d"]);
+        app.edit_input(EditOp::Insert('x'));
+        app.edit_input(EditOp::Backspace);
+        app.press_enter();
+        app.paste("\n");
+        assert!(app.pending_permission.is_some());
     }
 
     #[tokio::test]
     async fn prompt_that_just_appeared_takes_no_answer() {
         let mut app = app_at_prompt();
         app.permission_since = std::time::Instant::now();
-        press(&mut app, 'a', crossterm::event::KeyModifiers::NONE);
-        assert!(app.pending_permission.is_some() && app.input_buffer.is_empty());
+        app.press_enter();
+        assert!(app.pending_permission.is_some());
     }
 
     #[tokio::test]
-    async fn empty_pattern_goes_back_to_the_prompt() {
+    async fn prompt_is_answered_by_commands() {
+        for (cmd, allowed, saved) in [
+            ("/always", true, true),
+            ("/allow", true, false),
+            ("/deny", false, false),
+            ("/always echo *", true, true),
+            ("/stop", false, false),
+        ] {
+            let mut app = app_at_prompt();
+            submit(&mut app, cmd);
+            assert!(app.pending_permission.is_none(), "{cmd}");
+            let denied = app.conversation.iter().any(|m| m.role == "tool");
+            assert_eq!(!denied, allowed, "{cmd}");
+            assert_eq!(app.permissions.is_allowed("echo hi"), saved, "{cmd}");
+        }
+        // a pattern for something else does not let this one through
         let mut app = app_at_prompt();
-        app.pattern_input = Some(" ".into());
-        app.handle_pattern_submit();
-        assert!(app.pending_permission.is_some() && app.pattern_input.is_none());
+        submit(&mut app, "/always git *");
+        assert!(app.pending_permission.is_some());
+        submit(&mut test_app(), "/allow");
+    }
+
+    #[tokio::test]
+    async fn slash_at_a_prompt_offers_the_answers_first() {
+        let mut app = app_at_prompt();
+        app.edit_input(crate::line_edit::EditOp::Insert('/'));
+        let names: Vec<String> = app.menu().into_iter().map(|m| m.name).collect();
+        assert_eq!(names[..3], ["/always", "/allow", "/deny"]);
     }
 
     // --- subagents ---

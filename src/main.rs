@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod app_commands;
 mod app_context;
 mod app_prompt_view;
 mod app_schedule;
@@ -12,6 +13,7 @@ mod history;
 mod line_edit;
 mod mcp;
 mod memory;
+mod resume;
 mod schedule;
 mod skills;
 mod subagent;
@@ -43,10 +45,33 @@ use crate::config::mcp_config::McpConfig;
 use crate::config::settings::AppConfig;
 use crate::event::AppEvent;
 
+const USAGE: &str = "\
+Usage: llama-chat [options]
+
+  -c, --continue   go on with the last chat in this folder
+      --yolo       run every tool without asking
+  -h, --help       show this
+
+Type / in the chat for its commands.";
+
 #[cfg(not(tarpaulin_include))]
 #[tokio::main]
 async fn main() -> Result<()> {
-    let yolo = std::env::args().any(|a| a == "--yolo");
+    let (mut yolo, mut continue_chat) = (false, false);
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--yolo") => yolo = true,
+            Some("--continue" | "-c") => continue_chat = true,
+            Some("--help" | "-h") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            _ => {
+                eprintln!("llama-chat: unknown option {}\n\n{USAGE}", arg.display());
+                std::process::exit(2);
+            }
+        }
+    }
 
     let config_dir = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("~/.config"))
@@ -63,6 +88,18 @@ async fn main() -> Result<()> {
     );
 
     let project_dir = std::env::current_dir()?;
+    let mut chat_store =
+        resume::ChatStore::default_root().map(|root| resume::ChatStore::new(&root, &project_dir));
+    let mut saved_chat = None;
+    if continue_chat && let Some(s) = &mut chat_store {
+        match s.load_last() {
+            Ok(chat) => saved_chat = chat,
+            Err(e) => {
+                eprintln!("llama-chat: cannot continue: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let (memory, memory_disabled_reason) = if config.memory.enabled {
         match crate::memory::MemoryService::open(&config, &project_dir).await {
             Ok(svc) => (Some(std::sync::Arc::new(svc)), None),
@@ -78,6 +115,14 @@ async fn main() -> Result<()> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
 
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
+    app.chat_store = chat_store;
+    if let Some(chat) = saved_chat {
+        app.restore_chat(chat);
+    } else if continue_chat {
+        app.messages.push(app::ChatEntry::System(
+            "No saved chat in this folder yet; this is a new one.".into(),
+        ));
+    }
     app.refresh_context_limit();
     app.tool_output_dir = dirs::cache_dir().map(|d| d.join("llama-chat/tool-output"));
     app.history = history::InputHistory::with_file(
@@ -98,9 +143,10 @@ async fn main() -> Result<()> {
         let svc = svc.clone();
         let api = app.api_client.clone();
         let model = app.active_model.clone();
+        let resumed = app.resume_session;
         tokio::spawn(async move {
             let _ = svc.embed_missing().await;
-            if let Ok(n) = svc.recover_orphans(&api, model).await
+            if let Ok(n) = svc.recover_orphans(&api, model, resumed).await
                 && n > 0
             {
                 eprintln!("[memory] recovered {n} orphan session(s)");
@@ -387,35 +433,6 @@ async fn main() -> Result<()> {
                         _ => false,
                     };
                     if handled {
-                    } else if app.pattern_input.is_some() {
-                        match key.code {
-                            KeyCode::Enter => {
-                                app.handle_pattern_submit();
-                            }
-                            KeyCode::Esc => {
-                                app.pattern_input = None;
-                            }
-                            KeyCode::Char(c)
-                                if key
-                                    .modifiers
-                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                            {
-                                if c == 'c' && key.modifiers.contains(KeyModifiers::CONTROL) {
-                                    app.abort_streaming();
-                                }
-                            }
-                            KeyCode::Char(c) => {
-                                if let Some(ref mut buf) = app.pattern_input {
-                                    buf.push(c);
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                if let Some(ref mut buf) = app.pattern_input {
-                                    buf.pop();
-                                }
-                            }
-                            _ => {}
-                        }
                     } else if key.code == KeyCode::Esc {
                         use triple_esc::Target;
                         let target = if app.pending_permission.is_some() {
@@ -432,8 +449,6 @@ async fn main() -> Result<()> {
                                 Target::Quit => app.should_quit = true,
                             }
                         }
-                    } else if app.pending_permission.is_some() {
-                        app.handle_permission_key(key);
                     } else {
                         match key.code {
                             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -463,14 +478,19 @@ async fn main() -> Result<()> {
                                 app.edit_input(line_edit::EditOp::Insert('\n'));
                             }
                             KeyCode::Enter => {
-                                app.submit_message();
+                                app.press_enter();
                             }
                             KeyCode::Up => {
-                                app.arrow_up();
+                                if !app.menu_move(true) {
+                                    app.arrow_up();
+                                }
                             }
                             KeyCode::Down => {
-                                app.arrow_down();
+                                if !app.menu_move(false) {
+                                    app.arrow_down();
+                                }
                             }
+                            KeyCode::Tab => app.menu_complete(),
                             _ => {
                                 if let Some(op) = line_edit::op_for_key(&key) {
                                     app.edit_input(op);
@@ -622,8 +642,10 @@ async fn main() -> Result<()> {
         }
 
         if app.should_quit {
+            app.save_chat_on_quit();
             break;
         }
+        app.save_chat();
     }
 
     disable_raw_mode()?;

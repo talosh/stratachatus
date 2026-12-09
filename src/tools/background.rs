@@ -374,6 +374,18 @@ impl BackgroundTaskManager {
         out
     }
 
+    pub fn running_labels(&self) -> Vec<String> {
+        let running = |t: &&BackgroundTask| t.status == BackgroundTaskStatus::Running;
+        let mut v: Vec<String> = self
+            .tasks
+            .values()
+            .filter(running)
+            .map(|t| t.label.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
     /// Like `summary` but only for running tasks.
     pub fn running_summary(&self) -> String {
         let mut out = String::new();
