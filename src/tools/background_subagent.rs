@@ -160,7 +160,10 @@ async fn run_single_agent(
         let collect = async {
             while let Some(event) = stream_rx.recv().await {
                 match event {
-                    StreamEvent::Reasoning(_) | StreamEvent::Usage(_) | StreamEvent::Done => {}
+                    StreamEvent::Reasoning(_)
+                    | StreamEvent::Usage(_)
+                    | StreamEvent::PromptProgress(_)
+                    | StreamEvent::Done => {}
                     StreamEvent::Token(text) => {
                         streaming_buffer.push_str(&text);
                         let _ = tx.send(AppEvent::BackgroundTaskOutput {

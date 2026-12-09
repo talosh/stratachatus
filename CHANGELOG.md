@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-09
+
+### Added
+- **Prompt reading progress**: while the server reads the prompt, the chat shows
+  `Reading prompt 13.5k / 48.0k (25%, 2.0k cached) · ~4m 36s left` instead of
+  "Thinking". Requested with llama.cpp's `return_progress` (strata supports it);
+  not sent to api.openai.com.
+
+### Changed
+- The todo sidebar appears only while there are tasks, and not below 90 columns.
+- Reasoning blocks are word-wrapped inside their `│` gutter, so wrapped lines no
+  longer run into the reply; streaming and finished blocks look the same.
+- README: text selection keys while the mouse is captured (Fn+drag in macOS
+  Terminal, Option+drag in iTerm2).
+
+### Fixed
+- A server error chunk is still reported now that progress-only chunks without
+  `id`/`choices` are accepted.
+
 ## [0.4.0] - 2026-04-14
 
 ### Added

@@ -8,8 +8,109 @@ use crate::app::{App, ChatEntry};
 use crate::config::theme::Theme;
 
 const THINKING_HEADER: &str = "Reasoning";
-const COLLAPSE_ICON: &str = "[-]";
-const EXPAND_ICON: &str = "[+]";
+/// Left gutter of a reasoning line; every wrapped row gets it.
+const THINK_GUTTER: &str = "  \u{2502} ";
+
+#[derive(Clone, Copy)]
+enum ThinkState {
+    /// Still arriving.
+    Streaming,
+    /// Finished; `true` shows a one-line preview.
+    Done(bool),
+}
+
+/// A reasoning block: header, the text wrapped inside a gutter, footer.
+/// Wrapped here rather than by the Paragraph so continuation rows keep the
+/// gutter instead of starting at column 0 among the reply text.
+fn thinking_block<'a>(
+    lines: &mut Vec<Line<'a>>,
+    theme: &Theme,
+    content: &str,
+    state: ThinkState,
+    width: u16,
+) {
+    let header = match state {
+        ThinkState::Streaming => format!("{THINKING_HEADER} \u{2026}"),
+        ThinkState::Done(_) => THINKING_HEADER.to_string(),
+    };
+    lines.push(Line::from(Span::styled(
+        header,
+        Style::default()
+            .fg(theme.thinking_header)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let border = Style::default().fg(theme.thinking_border);
+    let text = Style::default()
+        .fg(theme.thinking_text)
+        .add_modifier(Modifier::ITALIC);
+    let body_width = (width as usize).saturating_sub(THINK_GUTTER.len()).max(10);
+    if let ThinkState::Done(true) = state {
+        let preview = get_collapsed_preview(content.trim(), body_width.saturating_sub(16));
+        lines.push(Line::from(vec![
+            Span::styled(THINK_GUTTER, border),
+            Span::styled(format!("\u{2026} {preview}"), text.fg(theme.muted)),
+        ]));
+    } else {
+        for row in wrap_text(content.trim_matches('\n'), body_width) {
+            lines.push(Line::from(vec![
+                Span::styled(THINK_GUTTER, border),
+                Span::styled(row, text),
+            ]));
+        }
+    }
+    if let ThinkState::Done(_) = state {
+        lines.push(Line::from(Span::styled(
+            "  \u{2514}\u{2500}\u{2500}",
+            border,
+        )));
+    }
+    lines.push(Line::raw(""));
+}
+
+/// Word-wrap `text` to `width` display columns. Tabs become spaces, `\r` is
+/// dropped, a word longer than the line is split, leading indentation kept.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let w = |c: char| UnicodeWidthChar::width(c).unwrap_or(0);
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        let line: String = raw.replace('\t', "    ").replace('\r', "");
+        let indent: String = line.chars().take_while(|c| *c == ' ').collect();
+        let indent = if indent.len() * 2 > width {
+            String::new()
+        } else {
+            indent
+        };
+        let mut row = indent.clone();
+        let mut row_w = indent.len();
+        let mut fresh = true; // nothing but indentation in `row` yet
+        for word in line.trim_start_matches(' ').split(' ') {
+            let word_w: usize = word.chars().map(w).sum();
+            let sep = usize::from(!fresh);
+            if !fresh && row_w + sep + word_w > width {
+                out.push(std::mem::replace(&mut row, indent.clone()));
+                row_w = indent.len();
+                fresh = true;
+            }
+            if !fresh {
+                row.push(' ');
+                row_w += 1;
+            }
+            for c in word.chars() {
+                if row_w + w(c) > width && row_w > indent.len() {
+                    out.push(std::mem::replace(&mut row, indent.clone()));
+                    row_w = indent.len();
+                }
+                row.push(c);
+                row_w += w(c);
+            }
+            fresh = false;
+        }
+        out.push(row.trim_end().to_string());
+    }
+    out
+}
 
 /// Format tool command for display — extract the most useful information
 /// from tool call arguments rather than showing raw JSON.
@@ -90,6 +191,28 @@ fn parse_streaming_think_tags(buffer: &str) -> (Vec<(String, bool)>, String) {
     (thinking_parts, text)
 }
 
+/// "Reading prompt 12.3k / 48.0k (25%, 2k cached) · ~1m 20s left".
+fn progress_label(pp: &crate::api::types::PromptProgress) -> String {
+    use crate::api::context::short;
+    let mut s = format!(
+        "Reading prompt {} / {} ({:.0}%",
+        short(pp.processed),
+        short(pp.total),
+        pp.fraction() * 100.0
+    );
+    if pp.cache > 0 {
+        s += &format!(", {} cached", short(pp.cache));
+    }
+    s.push(')');
+    if let Some(secs) = pp.eta_secs().filter(|s| *s > 0) {
+        s += &match secs {
+            0..60 => format!(" · ~{secs}s left"),
+            _ => format!(" · ~{}m {:02}s left", secs / 60, secs % 60),
+        };
+    }
+    s
+}
+
 fn get_collapsed_preview(content: &str, max_len: usize) -> String {
     let first_line = content.lines().next().unwrap_or(content);
     let preview = truncate_display(first_line, max_len);
@@ -115,7 +238,9 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         for sec in app.prompt_sections() {
             lines.push(Line::from(Span::styled(
                 format!("── {} ──", sec.title),
-                Style::default().fg(theme.tool_name).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.tool_name)
+                    .add_modifier(Modifier::BOLD),
             )));
             if sec.body.trim().is_empty() {
                 lines.push(Line::from(Span::styled(
@@ -249,51 +374,13 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 if !app.show_thinking {
                     continue;
                 }
-
-                let indicator = if *collapsed {
-                    EXPAND_ICON
-                } else {
-                    COLLAPSE_ICON
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{} {} ", THINKING_HEADER, indicator),
-                        Style::default()
-                            .fg(theme.thinking_header)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "\u{2500}".to_string(),
-                        Style::default()
-                            .fg(theme.thinking_border)
-                            .add_modifier(Modifier::REVERSED),
-                    ),
-                ]));
-
-                if *collapsed {
-                    let preview = get_collapsed_preview(content, 60);
-                    lines.push(Line::from(Span::styled(
-                        format!("  \u{2026} {preview}"),
-                        Style::default()
-                            .fg(theme.muted)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                } else {
-                    for think_line in content.lines() {
-                        lines.push(Line::from(Span::styled(
-                            format!("  \u{2502} {}", think_line),
-                            Style::default()
-                                .fg(theme.thinking_text)
-                                .add_modifier(Modifier::ITALIC),
-                        )));
-                    }
-                }
-
-                lines.push(Line::from(Span::styled(
-                    "  \u{2514}\u{2500}\u{2500}".to_string(),
-                    Style::default().fg(theme.thinking_border),
-                )));
-                lines.push(Line::raw(""));
+                thinking_block(
+                    &mut lines,
+                    theme,
+                    content,
+                    ThinkState::Done(*collapsed),
+                    area.width,
+                );
             }
             ChatEntry::Styled(rows) => {
                 for row in rows {
@@ -373,8 +460,12 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             2 => "\u{2022}\u{2022}\u{2022}",
             _ => "\u{2022}\u{2022}",
         };
+        let label = match app.prompt_progress {
+            Some(pp) => progress_label(&pp),
+            None => "Thinking".to_string(),
+        };
         lines.push(Line::from(Span::styled(
-            format!("Thinking {dots}"),
+            format!("{label} {dots}"),
             Style::default()
                 .fg(theme.thinking_header)
                 .add_modifier(Modifier::ITALIC),
@@ -388,30 +479,12 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         // Render thinking blocks
         if app.show_thinking {
             for (content, closed) in &thinking_parts {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "{} {} \u{2500}",
-                        THINKING_HEADER,
-                        if *closed { COLLAPSE_ICON } else { "..." }
-                    ),
-                    Style::default()
-                        .fg(theme.thinking_header)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                for think_line in content.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  \u{2502} {}", think_line),
-                        Style::default()
-                            .fg(theme.thinking_text)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                }
-                if *closed {
-                    lines.push(Line::from(Span::styled(
-                        "  \u{2514}\u{2500}\u{2500}".to_string(),
-                        Style::default().fg(theme.thinking_border),
-                    )));
-                }
+                let state = if *closed {
+                    ThinkState::Done(false)
+                } else {
+                    ThinkState::Streaming
+                };
+                thinking_block(&mut lines, theme, content, state, area.width);
             }
         }
 
@@ -484,5 +557,49 @@ mod tests {
             }
         }
         assert_eq!(truncate_display("short", 120), "short");
+    }
+
+    #[test]
+    fn progress_label_reads_well() {
+        use crate::api::types::PromptProgress;
+        let pp = PromptProgress {
+            total: 48_000,
+            cache: 2_000,
+            processed: 13_500,
+            time_ms: 92_000,
+        };
+        assert_eq!(
+            progress_label(&pp),
+            "Reading prompt 13.5k / 48.0k (25%, 2.0k cached) · ~4m 36s left"
+        );
+        let pp = PromptProgress {
+            total: 900,
+            cache: 0,
+            processed: 0,
+            time_ms: 0,
+        };
+        assert_eq!(progress_label(&pp), "Reading prompt 0 / 900 (0%)");
+    }
+
+    #[test]
+    fn wrap_keeps_rows_within_width() {
+        use unicode_width::UnicodeWidthStr;
+        let text = "Let me check the   status first.\n\n\tthen Привіт🦀 a supercalifragilisticexpialidocious word\r";
+        for width in [1, 5, 12, 40] {
+            let rows = wrap_text(text, width);
+            assert!(
+                rows.iter().all(|r| r.width() <= width.max(2)),
+                "{width}: {rows:?}"
+            );
+            let joined: String = rows.concat().split_whitespace().collect();
+            let want: String = text.split_whitespace().collect();
+            assert_eq!(joined, want);
+        }
+        assert_eq!(wrap_text("a b c", 3), ["a b", "c"]);
+        assert_eq!(wrap_text("x\n\ny", 10), ["x", "", "y"]);
+        assert_eq!(
+            wrap_text("  indented line here", 10),
+            ["  indented", "  line", "  here"]
+        );
     }
 }

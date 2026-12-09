@@ -96,9 +96,47 @@ impl Usage {
 #[allow(dead_code)]
 #[derive(Debug, Deserialize, Clone)]
 pub struct ChatResponse {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub choices: Vec<Choice>,
     pub usage: Option<Usage>,
+    /// Prompt reading progress (llama.cpp / strata, with `return_progress`).
+    #[serde(default)]
+    pub prompt_progress: Option<PromptProgress>,
+}
+
+/// llama.cpp's `prompt_progress`: `processed` counts from token 0, `cache` of
+/// them came from the prompt cache, `time_ms` since reading started.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct PromptProgress {
+    pub total: u64,
+    #[serde(default)]
+    pub cache: u64,
+    pub processed: u64,
+    #[serde(default)]
+    pub time_ms: u64,
+}
+
+impl PromptProgress {
+    /// Share of the uncached part read so far, 0.0..=1.0.
+    pub fn fraction(&self) -> f64 {
+        let work = self.total.saturating_sub(self.cache);
+        if work == 0 {
+            return 1.0;
+        }
+        (self.processed.saturating_sub(self.cache) as f64 / work as f64).min(1.0)
+    }
+
+    /// Seconds left at the rate so far; None until there is a rate.
+    pub fn eta_secs(&self) -> Option<u64> {
+        let done = self.processed.saturating_sub(self.cache);
+        if done == 0 || self.time_ms == 0 {
+            return None;
+        }
+        let left = self.total.saturating_sub(self.processed);
+        Some((left as f64 * self.time_ms as f64 / done as f64 / 1000.0).round() as u64)
+    }
 }
 
 #[allow(dead_code)]

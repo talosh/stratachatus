@@ -8,6 +8,15 @@ use unicode_width::UnicodeWidthChar;
 use crate::app::App;
 use crate::config::theme::Theme;
 
+/// Columns the sidebar takes: none without tasks or below 90 columns.
+pub fn width(app: &App, term_width: u16) -> u16 {
+    if app.todo_items.is_empty() || term_width < 90 {
+        0
+    } else {
+        30
+    }
+}
+
 #[cfg(not(tarpaulin_include))]
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();

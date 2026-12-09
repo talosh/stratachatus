@@ -853,7 +853,10 @@ async fn run_summary(client: ApiClient, request: ChatRequest) -> CompactOutcome 
             match ev {
                 StreamEvent::Token(t) => text.push_str(&t),
                 StreamEvent::Usage(u) => usage = Some(u),
-                StreamEvent::Reasoning(_) | StreamEvent::ToolCallDelta(_) | StreamEvent::Done => {}
+                StreamEvent::Reasoning(_)
+                | StreamEvent::ToolCallDelta(_)
+                | StreamEvent::PromptProgress(_)
+                | StreamEvent::Done => {}
             }
         }
         (text, usage)

@@ -297,8 +297,11 @@ show_prompt = true
 ```
 
 The mouse wheel scrolls the log (`[defaults] mouse_scroll = true`, the
-default). While the mouse is captured, select text with Shift+drag (Option+drag
-in iTerm2), or turn capture off with `/mouse`.
+default). While the mouse is captured, select text with Fn+drag in macOS
+Terminal, Option+drag in iTerm2, or Shift+drag in most Linux terminals; or turn
+capture off with `/mouse` (or `mouse_scroll = false`) to select with a plain drag.
+The todo sidebar only appears while there are tasks, so a selection does not
+pick up sidebar text otherwise.
 
 ### Context compaction
 
@@ -347,6 +350,14 @@ always the system-prompt slot (empty when there is no SYSTEM.md, so the model
 still gets no instructions), and recalled memories are placed in the user
 turn, labelled as notes from earlier sessions, instead of as a system message
 that could end up above the tool list.
+
+### Prompt reading progress
+
+While the server reads the prompt, llama-chat shows how far it is instead of
+"Thinking": `Reading prompt 13.5k / 48.0k (25%, 2.0k cached) · ~4m 36s left`.
+It asks for this with llama.cpp's `return_progress` (strata supports it too);
+servers without it ignore the field and the plain indicator stays. It is not
+sent to api.openai.com, which rejects unknown fields.
 
 ### Thinking
 

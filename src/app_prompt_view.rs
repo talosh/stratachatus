@@ -53,7 +53,8 @@ impl App {
             });
         }
         let tools = self.all_tool_definitions();
-        let tokens = serde_json::to_string(&tools).map_or(0, |j| crate::compact::est_text_tokens(&j));
+        let tokens =
+            serde_json::to_string(&tools).map_or(0, |j| crate::compact::est_text_tokens(&j));
         let body = tools
             .iter()
             .map(|t| {

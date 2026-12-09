@@ -13,11 +13,14 @@ use crate::config::theme::Theme;
 
 #[cfg(not(tarpaulin_include))]
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
-    // Horizontal split: main area | sidebar
+    // Horizontal split: main area | todo sidebar. The sidebar only takes
+    // room while there are tasks, and never on a narrow terminal.
+    let area = f.area();
+    let sidebar_width = sidebar::width(app, area.width);
     let h_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(1), Constraint::Length(30)])
-        .split(f.area());
+        .constraints([Constraint::Min(1), Constraint::Length(sidebar_width)])
+        .split(area);
 
     let main = h_chunks[0];
     let rows = main.height as usize;
@@ -44,5 +47,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     menu::draw(f, app, theme, v_chunks[3]);
     input::draw(f, app, theme, v_chunks[4]);
 
-    sidebar::draw(f, app, theme, h_chunks[1]);
+    if sidebar_width > 0 {
+        sidebar::draw(f, app, theme, h_chunks[1]);
+    }
 }

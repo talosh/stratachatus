@@ -194,9 +194,17 @@ mod tests {
         let head = crate::compact::head_len(&app.conversation);
         assert!(is_section(&app.conversation[head - 1]));
         assert!(section(&app).contains("No skills yet."));
-        write(&d, "deploy/SKILL.md", "---\ndescription: Ship it\n---\nsteps");
+        write(
+            &d,
+            "deploy/SKILL.md",
+            "---\ndescription: Ship it\n---\nsteps",
+        );
         app.skills_poll_with(false);
-        assert!(section(&app).contains("- deploy: Ship it"), "{}", section(&app));
+        assert!(
+            section(&app).contains("- deploy: Ship it"),
+            "{}",
+            section(&app)
+        );
         assert!(app.skills_notice.is_none(), "nothing to announce yet");
         assert_eq!(crate::compact::head_len(&app.conversation), head);
     }
@@ -221,7 +229,8 @@ mod tests {
         assert!(note.starts_with("[Skills updated]\nNew:\n- a: A"), "{note}");
         assert!(note.contains("- b: B"), "{note}");
         // /clear brings the list up to date.
-        app.conversation.truncate(crate::compact::head_len(&app.conversation));
+        app.conversation
+            .truncate(crate::compact::head_len(&app.conversation));
         app.refresh_skills_section();
         assert!(section(&app).contains("- a: A") && section(&app).contains("- b: B"));
         assert!(app.skills_notice.is_none());

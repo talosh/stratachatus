@@ -159,6 +159,9 @@ pub struct App {
     pub reasoning_open: bool,
     /// Reasoning text of the reply being streamed.
     pub reasoning_buffer: String,
+    /// The server's progress in reading the prompt of the request in flight;
+    /// shown instead of "Thinking" until the first token.
+    pub prompt_progress: Option<crate::api::types::PromptProgress>,
     /// Last key press or model/tool activity, for idle compaction.
     pub last_activity: std::time::Instant,
     pub streaming_token_count: u32,
@@ -435,6 +438,7 @@ impl App {
             tool_output_dir: None,
             reasoning_open: false,
             reasoning_buffer: String::new(),
+            prompt_progress: None,
             last_activity: std::time::Instant::now(),
             subagent_states: Vec::new(),
             subagents_pending: 0,
@@ -1091,10 +1095,9 @@ impl App {
                         skill.content
                     )));
                 } else {
-                    self.messages
-                        .push(ChatEntry::System(format!(
-                            "Unknown command: {other}. Type / for a list."
-                        )));
+                    self.messages.push(ChatEntry::System(format!(
+                        "Unknown command: {other}. Type / for a list."
+                    )));
                 }
             }
         }
@@ -1448,6 +1451,7 @@ impl App {
     #[cfg(not(tarpaulin_include))]
     pub(crate) fn start_streaming(&mut self) {
         self.waiting_for_response = true;
+        self.prompt_progress = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
         let request = self.build_request(self.conversation.clone(), None);
@@ -1512,6 +1516,11 @@ impl App {
                     if let Some(ref args) = fc.arguments {
                         entry.function.arguments.push_str(args);
                     }
+                }
+            }
+            StreamEvent::PromptProgress(pp) => {
+                if self.waiting_for_response {
+                    self.prompt_progress = Some(pp);
                 }
             }
             StreamEvent::Usage(usage) => {
@@ -2086,7 +2095,7 @@ impl App {
                     }
                 }
             }
-            StreamEvent::Usage(_) => {}
+            StreamEvent::Usage(_) | StreamEvent::PromptProgress(_) => {}
             StreamEvent::Done => {
                 self.finalize_subagent(index);
             }

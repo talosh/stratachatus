@@ -85,7 +85,11 @@ impl ApiClient {
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
         let url = format!("{}/chat/completions", self.server.url);
-        let mut req = self.http.post(&url).json(&request_body(&request)?);
+        let mut body = request_body(&request)?;
+        if request.stream && wants_progress(&self.server.url) {
+            body["return_progress"] = serde_json::Value::Bool(true);
+        }
+        let mut req = self.http.post(&url).json(&body);
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
@@ -148,19 +152,23 @@ impl SseReader {
     }
 
     fn line(&mut self, line: &str, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<()> {
-        let Some(resp) = parse_sse_line(line) else {
-            if let Some(data) = line.trim().strip_prefix("data:").map(str::trim) {
-                if data == "[DONE]" {
-                    self.done_line = true;
-                } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(data)
-                    && let Some(e) = v.get("error").filter(|e| !e.is_null())
-                {
-                    let msg = e.get("message").and_then(|m| m.as_str());
-                    anyhow::bail!("server error: {}", msg.map_or(e.to_string(), String::from));
-                }
+        if let Some(data) = line.trim().strip_prefix("data:").map(str::trim) {
+            if data == "[DONE]" {
+                self.done_line = true;
+            } else if data.contains("\"error\"")
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(data)
+                && let Some(e) = v.get("error").filter(|e| !e.is_null())
+            {
+                let msg = e.get("message").and_then(|m| m.as_str());
+                anyhow::bail!("server error: {}", msg.map_or(e.to_string(), String::from));
             }
+        }
+        let Some(resp) = parse_sse_line(line) else {
             return Ok(());
         };
+        if let Some(pp) = resp.prompt_progress {
+            let _ = tx.send(StreamEvent::PromptProgress(pp));
+        }
         for choice in &resp.choices {
             if let Some(ref delta) = choice.delta {
                 if let Some(ref r) = delta.reasoning_content
@@ -187,6 +195,12 @@ impl SseReader {
     }
 }
 
+/// Ask for prompt reading progress (`return_progress`, llama.cpp and strata;
+/// others ignore it) except where unknown fields are rejected.
+fn wants_progress(url: &str) -> bool {
+    !url.contains("api.openai.com")
+}
+
 /// The JSON body for a chat request. Streaming requests ask for the usage
 /// chunk explicitly (OpenAI `stream_options.include_usage`); strata usually
 /// sends it anyway, but once in a tool loop it did not and the context gauge
@@ -206,6 +220,8 @@ pub enum StreamEvent {
     Reasoning(String),
     ToolCallDelta(DeltaToolCall),
     Usage(crate::api::types::Usage),
+    /// How far the server is in reading the prompt (before the first token).
+    PromptProgress(PromptProgress),
     Done,
 }
 
@@ -313,5 +329,30 @@ mod tests {
     fn error_inside_the_stream_is_reported() {
         let (res, _) = read(&[b"data: {\"error\":{\"message\":\"out of memory\"}}\n\n"]);
         assert!(res.unwrap_err().to_string().contains("out of memory"));
+    }
+
+    #[test]
+    fn prompt_progress_chunks_become_events() {
+        let (res, evs) = read(&[
+            b"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"prompt_progress\":{\"total\":5000,\"cache\":1000,\"processed\":3000,\"time_ms\":4000}}\n",
+            b"data: {\"choices\":[],\"prompt_progress\":{\"total\":10,\"cache\":0,\"processed\":5,\"time_ms\":1}}\n",
+            b"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n",
+            b"data: [DONE]\n",
+        ]);
+        res.unwrap();
+        let pp = match &evs[0] {
+            StreamEvent::PromptProgress(p) => *p,
+            e => panic!("{e:?}"),
+        };
+        assert_eq!(pp.fraction(), 0.5);
+        assert_eq!(pp.eta_secs(), Some(4));
+        assert!(matches!(evs[1], StreamEvent::PromptProgress(_)));
+        assert!(matches!(&evs[2], StreamEvent::Token(t) if t == "Hi"));
+    }
+
+    #[test]
+    fn progress_is_not_asked_of_openai() {
+        assert!(super::wants_progress("http://127.0.0.1:8080/v1"));
+        assert!(!super::wants_progress("https://api.openai.com/v1"));
     }
 }
