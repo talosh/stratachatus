@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `chatus --version` prints the installed version.
 - Optional `contrib/agents-mcp.py` server for checking Claude Code and Codex
   usage and delegating tasks to Codex.
 

@@ -53,6 +53,7 @@ Usage: chatus [options]
 
   -c, --continue   go on with the last chat in this folder
       --yolo       run every tool without asking
+  -V, --version    show the installed version
   -h, --help       show this
 
 Type / in the chat for its commands.";
@@ -107,6 +108,10 @@ async fn main() -> Result<()> {
             }
             Some("--server") => extract.server = Some(value()),
             Some("--model") => extract.model = Some(value()),
+            Some("--version" | "-V") => {
+                println!("chatus {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             Some("--help" | "-h") => {
                 println!("{USAGE}");
                 return Ok(());
