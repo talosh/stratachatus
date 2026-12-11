@@ -3,6 +3,8 @@
 //! POSTs to `{server_url}/embeddings` with `{"model":"…","input":["…", …]}`
 //! and returns `Vec<Vec<f32>>` in the same order.
 
+use std::time::Duration;
+
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +52,26 @@ impl EmbeddingClient {
         &self.model
     }
 
+    /// Check the configured model with a short, real embedding request.
+    pub async fn check(&self, timeout: Duration) -> Result<(), MemoryError> {
+        let input = [self.cap("probe".into())];
+        let reason = match tokio::time::timeout(timeout, self.request_batch(&input)).await {
+            Ok(Ok(response)) => match response.data.as_slice() {
+                [item] if item.index == 0 && !item.embedding.is_empty() => return Ok(()),
+                _ => "response did not contain an embedding for the probe".into(),
+            },
+            Ok(Err(reason)) => reason,
+            Err(_) => "embedding request timed out".into(),
+        };
+        let address = reqwest::Url::parse(&self.server.url)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| self.server.name.clone());
+        Err(MemoryError::Http(format!(
+            "embedding endpoint at {address} failed for model '{}': {reason}",
+            self.model
+        )))
+    }
+
     /// Embed one or more inputs. Returns `None` on any non-fatal failure
     /// (network, HTTP error, malformed JSON) so callers can gracefully
     /// fall back to FTS-only retrieval.
@@ -84,7 +106,21 @@ impl EmbeddingClient {
         if inputs.is_empty() {
             return Ok(Some(vec![]));
         }
-        let url = format!("{}/embeddings", self.server.url);
+        let Ok(parsed) = self.request_batch(inputs).await else {
+            return Ok(None);
+        };
+
+        let mut out = vec![Vec::new(); parsed.data.len()];
+        for item in parsed.data {
+            if item.index < out.len() {
+                out[item.index] = item.embedding;
+            }
+        }
+        Ok(Some(out))
+    }
+
+    async fn request_batch(&self, inputs: &[String]) -> Result<EmbedResponse, String> {
+        let url = format!("{}/embeddings", self.server.url.trim_end_matches('/'));
         let body = EmbedRequest {
             model: &self.model,
             input: inputs,
@@ -94,28 +130,18 @@ impl EmbeddingClient {
             req = req.bearer_auth(key);
         }
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        };
-
-        if !resp.status().is_success() {
-            return Ok(None);
-        }
-
-        let parsed: EmbedResponse = match resp.json().await {
-            Ok(v) => v,
-            Err(_) => return Ok(None),
-        };
-
-        let mut out: Vec<Vec<f32>> = Vec::with_capacity(parsed.data.len());
-        out.resize(parsed.data.len(), Vec::new());
-        for item in parsed.data {
-            if item.index < out.len() {
-                out[item.index] = item.embedding;
+        let describe = |err: reqwest::Error| {
+            if err.is_connect() {
+                "could not connect".into()
+            } else {
+                err.without_url().to_string()
             }
+        };
+        let response = req.send().await.map_err(describe)?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status()));
         }
-        Ok(Some(out))
+        response.json().await.map_err(describe)
     }
 }
 

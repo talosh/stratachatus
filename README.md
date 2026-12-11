@@ -68,7 +68,7 @@ extraction_on_clear = true            # run extraction on /clear
 url = "http://localhost:11434/v1"
 ```
 
-The embedding server must support OpenAI-compatible `/embeddings` endpoint. All major local LLM servers (Ollama, llama.cpp, vLLM) support this.
+Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the configured address. llama-chat sends requests to that server and leaves its lifecycle to the operator. If the startup probe fails, the chat log shows an error with the server address and model. Memory still saves and archives text, and recall uses SQLite full-text search whenever embeddings are unavailable.
 
 ### Slash Commands
 

@@ -161,12 +161,21 @@ async fn main() -> Result<()> {
 
     // Recover orphan sessions on startup
     if let Some(svc) = memory {
-        let svc = svc.clone();
         let api = app.api_client.clone();
         let model = app.active_model.clone();
         let resumed = app.resume_session;
+        let tx = event_tx.clone();
         tokio::spawn(async move {
-            let _ = svc.embed_missing().await;
+            match svc.check_embeddings().await {
+                Ok(()) => {
+                    let _ = svc.embed_missing().await;
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!(
+                        "{e}. Memory remains available with keyword search."
+                    )));
+                }
+            }
             if let Ok(n) = svc.recover_orphans(&api, model, resumed).await
                 && n > 0
             {

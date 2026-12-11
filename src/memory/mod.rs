@@ -429,6 +429,11 @@ impl MemoryService {
         .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
     }
 
+    /// Probe the configured embedding endpoint without disabling text memory.
+    pub async fn check_embeddings(&self) -> Result<(), MemoryError> {
+        self.embed.check(std::time::Duration::from_secs(3)).await
+    }
+
     /// Make the vectors that are missing: texts saved while the embedding
     /// server was down, or embedded by another model. Returns how many.
     pub async fn embed_missing(&self) -> Result<usize, MemoryError> {
@@ -784,13 +789,26 @@ mod tests {
 
     #[tokio::test]
     async fn words_alone_decide_while_embeddings_are_down() {
-        let (_d, svc, _) = service().await;
+        let (_d, svc, session) = service().await;
+        let error = svc.check_embeddings().await.unwrap_err().to_string();
+        assert!(error.contains("embedding endpoint at http://127.0.0.1:1 failed for model 't'"));
+        svc.archive_turn(
+            session,
+            "user",
+            "The telescope uses a cooled sensor.".into(),
+        )
+        .await
+        .unwrap();
         for t in ["likes green tea", "collects old cars"] {
             svc.save(t.into(), Kind::User, Scope::Global).await.unwrap();
         }
         assert_eq!(
             recalled(&svc, "any green teas?", "").await,
             ["likes green tea"]
+        );
+        assert_eq!(
+            recalled(&svc, "telescope sensor", "").await,
+            ["The telescope uses a cooled sensor."]
         );
         assert!(recalled(&svc, "what is this?", "").await.is_empty());
     }
@@ -799,6 +817,7 @@ mod tests {
     async fn texts_without_a_vector_of_this_model_get_one() {
         let (_d, mut svc, _) = service().await; // its message has no vector
         svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
+        svc.check_embeddings().await.unwrap();
         svc.save("likes tea".into(), Kind::User, Scope::Global)
             .await
             .unwrap();
