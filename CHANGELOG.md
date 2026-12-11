@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.9] - 2026-12-11
+
+### Added
+
+- `/tasks` shows the full task list and each item's status in the chat.
+
+### Changed
+
+- Task progress shares the bottom row with the input hints and uses a compact
+  label such as `Task 2/5`.
+- The default theme follows the terminal's background when it can detect it.
+  The UI uses indexed colors on 256-color terminals and terminal defaults
+  where extended colors are unavailable.
+
 ## [0.5.8] - 2026-12-11
 
 ### Added

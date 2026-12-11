@@ -307,6 +307,8 @@ async fn main() -> Result<()> {
     if app.mouse_scroll {
         execute!(stdout, EnableMouseCapture)?;
     }
+    let (theme, mut startup_input) = ui::terminal_colors::resolve(&app.config.theme, &mut stdout);
+    app.theme = theme;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -322,9 +324,14 @@ async fn main() -> Result<()> {
         .name("chatus-input".into())
         .spawn(move || {
             loop {
-                if ct_event::poll(std::time::Duration::from_millis(50)).unwrap_or(false)
-                    && let Ok(event) = ct_event::read()
-                {
+                let event = startup_input.pop_front().or_else(|| {
+                    if ct_event::poll(std::time::Duration::from_millis(50)).unwrap_or(false) {
+                        ct_event::read().ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(event) = event {
                     let sent = match event {
                         Event::Key(key) => input_tx.send(AppEvent::Key(key)),
                         Event::Resize(_, _) => input_tx.send(AppEvent::Resize),
@@ -411,7 +418,7 @@ async fn main() -> Result<()> {
             changed
         });
         terminal.draw(|f| {
-            ui::draw(f, &app, &app.theme.clone());
+            ui::draw(f, &app, &app.theme);
         })?;
 
         app.anim_frame = app.anim_frame.wrapping_add(1);

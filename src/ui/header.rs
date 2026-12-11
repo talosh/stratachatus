@@ -88,9 +88,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border));
 
-    let header = Paragraph::new(vec![line1, line2])
-        .block(block)
-        .style(Style::default().bg(theme.bg));
+    let header = Paragraph::new(vec![line1, line2]).block(block);
 
     f.render_widget(header, area);
 }

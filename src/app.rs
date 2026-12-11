@@ -1476,6 +1476,10 @@ impl App {
         }]
     }
 
+    pub fn current_task(&self) -> Option<usize> {
+        self.todo_items.iter().position(|item| !item.done)
+    }
+
     pub fn handle_todo_tool(&mut self, arguments: &str) -> String {
         #[derive(serde::Deserialize)]
         struct TodoArgs {

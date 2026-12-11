@@ -143,16 +143,24 @@ show_thinking = true  # show/hide thinking blocks (default: true)
 timestamp_messages = false  # put the current UTC time before each user message
 
 [theme]
-preset = "dark"  # or "light"
+preset = "auto"  # or "dark" / "light"
 
 [theme.colors]  # optional overrides
-accent = "#818cf8"
-tool_ok = "#34d399"
-thinking_header = "#fbbf24"  # thinking block header color
-thinking_text = "#b4b4b4"     # thinking block text color
-thinking_border = "#fbbf24"   # thinking block border color
-queued = "#7dd3fc"            # messages waiting to be sent (queued / Alt+Enter)
+# accent = "#818cf8"
+# tool_ok = "#34d399"
+# thinking_header = "#fbbf24"
+# thinking_text = "#b4b4b4"
+# thinking_border = "#fbbf24"
+# queued = "#7dd3fc"  # messages waiting to be sent (queued / Alt+Enter)
 ```
+
+The default `auto` preset follows the terminal background when the terminal
+reports it. On 256-color terminals, chatus uses indexed colors. If a terminal
+doesn't report its background, chatus uses a dark background, or a light one
+when `COLORFGBG` indicates it. Terminals without advertised 256-color or truecolor
+support, and sessions with `NO_COLOR` set to a nonempty value, use the terminal's
+default text and background colors. Choose `dark` or `light` to set the appearance
+explicitly on color-capable terminals.
 
 ### Tools
 
@@ -163,7 +171,7 @@ queued = "#7dd3fc"            # messages waiting to be sent (queued / Alt+Enter)
 | `write_file`, `edit_file` | `edit_file` needs a unique match or `replace_all`; on a miss it says why (line-number prefixes, whitespace) |
 | `list_files`, `grep` | glob patterns incl. `**`; `grep` uses `rg` if installed, else `grep -rnIE`; `.git`, `target`, `node_modules` skipped; results capped |
 | `web_search`, `web_fetch`, `research` | see Web tools |
-| `todo` | the task list: a strip above the input, `✓ 1 done → ▸ 2 current → 3 next` |
+| `todo` | Updates the task list. The bottom row shows progress, and `/tasks` shows the full list. |
 | `subagent`, `bg_run`, `bg_status`, `bg_cancel` | parallel agents, background jobs |
 
 **Permissions** (the same rules for the main conversation, subagents and
@@ -260,6 +268,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/server [name]` | Switch server or list configured |
 | `/tools` | List active tools |
 | `/skills` | List skills |
+| `/tasks` | Show the full task list in the chat |
 | `/thinking` | Toggle thinking display |
 | `/prompt` | Toggle the prompt view (see below) |
 | `/mouse` | Toggle mouse-wheel scrolling |
@@ -331,8 +340,8 @@ The mouse wheel scrolls the log (`[defaults] mouse_scroll = true`, the
 default). While the mouse is captured, select text with Fn+drag in macOS
 Terminal, Option+drag in iTerm2, or Shift+drag in most Linux terminals; or turn
 capture off with `/mouse` (or `mouse_scroll = false`) to select with a plain drag.
-The task list sits in a strip above the input, so a selection in the chat
-never picks it up.
+When tasks are active, the bottom row shows progress such as `Task 2/5`.
+Run `/tasks` to see every task with its status in the chat.
 
 ### Context compaction
 

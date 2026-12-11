@@ -96,7 +96,7 @@ pub struct ThemeConfig {
 }
 
 fn default_preset() -> String {
-    "dark".into()
+    "auto".into()
 }
 
 impl Default for ThemeConfig {
@@ -560,9 +560,9 @@ preset = "light"
     }
 
     #[test]
-    fn default_config_theme_is_dark() {
+    fn default_config_theme_is_auto() {
         let config = AppConfig::default();
-        assert_eq!(config.theme.preset, "dark");
+        assert_eq!(config.theme.preset, "auto");
         assert!(config.theme.colors.is_empty());
     }
 

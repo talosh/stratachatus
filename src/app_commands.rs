@@ -60,6 +60,7 @@ const COMMANDS: &[Command] = &[
     c("/forget", "<id>", "delete a memory"),
     c("/skills", "", "list skills"),
     c("/tools", "", "list tools"),
+    c("/tasks", "", "show the full task list"),
     c("/usage", "", "token numbers"),
     c(
         "/prompt",
@@ -241,6 +242,7 @@ impl App {
             }
             "/stop" => Some("Nothing is running.".into()),
             "/rules" => Some(self.rules_command(arg)),
+            "/tasks" => Some(self.task_report()),
             "/help" => Some(self.help(arg)),
             _ => return false,
         };
@@ -248,6 +250,24 @@ impl App {
             self.messages.push(ChatEntry::System(text));
         }
         true
+    }
+
+    fn task_report(&self) -> String {
+        if self.todo_items.is_empty() {
+            return "No tasks yet.".into();
+        }
+        let current = self.current_task();
+        let done = self.todo_items.iter().filter(|task| task.done).count();
+        let mut report = format!("Tasks ({done}/{} done)", self.todo_items.len());
+        for (index, task) in self.todo_items.iter().enumerate() {
+            let marker = match (task.done, current == Some(index)) {
+                (true, _) => '✓',
+                (false, true) => '▸',
+                (false, false) => '·',
+            };
+            report.push_str(&format!("\n  {marker} {}. {}", index + 1, task.text));
+        }
+        report
     }
 
     /// Save a pattern, and allow the waiting command if the pattern covers it.
@@ -345,6 +365,23 @@ mod tests {
             Some(ChatEntry::System(s)) => s,
             _ => "",
         }
+    }
+
+    #[test]
+    fn tasks_command_lists_work_and_statuses_in_order() {
+        let mut app = app();
+        app.set_input("/tasks".into());
+        app.press_enter();
+        assert_eq!(last(&app), "No tasks yet.");
+
+        app.handle_todo_tool(r#"{"items":["Read config","Fix parser","Update docs"]}"#);
+        app.handle_todo_complete(r#"{"index":0}"#).unwrap();
+        app.set_input("/tasks".into());
+        app.press_enter();
+        assert_eq!(
+            last(&app),
+            "Tasks (1/3 done)\n  ✓ 1. Read config\n  ▸ 2. Fix parser\n  · 3. Update docs"
+        );
     }
 
     #[test]

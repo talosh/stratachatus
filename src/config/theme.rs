@@ -1,6 +1,36 @@
 use ratatui::style::Color;
 use std::collections::HashMap;
 
+pub type Rgb = (u8, u8, u8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDepth {
+    Default,
+    Indexed,
+    TrueColor,
+}
+
+impl ColorDepth {
+    pub fn detect(term: &str, colorterm: &str, no_color: bool) -> Self {
+        if no_color || term == "dumb" {
+            Self::Default
+        } else if matches!(
+            colorterm.to_ascii_lowercase().as_str(),
+            "truecolor" | "24bit"
+        ) || term.ends_with("-direct")
+            || term.ends_with("-truecolor")
+        {
+            Self::TrueColor
+        } else if term.ends_with("-256color")
+            || matches!(term, "xterm-kitty" | "alacritty" | "foot" | "foot-extra")
+        {
+            Self::Indexed
+        } else {
+            Self::Default
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Theme {
     pub accent: Color,
@@ -63,45 +93,159 @@ impl Theme {
     }
 
     pub fn from_config(preset: &str, overrides: &HashMap<String, String>) -> Self {
-        let mut theme = match preset {
-            "light" => Self::light(),
-            _ => Self::dark(),
-        };
-        for (key, hex) in overrides {
-            if let Some(color) = parse_hex(hex) {
-                match key.as_str() {
-                    "accent" => theme.accent = color,
-                    "user_text" => theme.user_text = color,
-                    "assistant_text" => theme.assistant_text = color,
-                    "tool_name" => theme.tool_name = color,
-                    "tool_ok" => theme.tool_ok = color,
-                    "tool_denied" => theme.tool_denied = color,
-                    "code_bg" => theme.code_bg = color,
-                    "border" => theme.border = color,
-                    "muted" => theme.muted = color,
-                    "bg" => theme.bg = color,
-                    "fg" => theme.fg = color,
-                    "thinking_header" => theme.thinking_header = color,
-                    "thinking_text" => theme.thinking_text = color,
-                    "thinking_border" => theme.thinking_border = color,
-                    "queued" => theme.queued = color,
-                    _ => {}
-                }
+        let mut theme = Self::preset(preset, false);
+        for (name, color) in theme.colors() {
+            if let Some(custom) = overrides.get(name).and_then(|value| parse_hex(value)) {
+                *color = custom;
             }
         }
         theme
+    }
+
+    pub fn for_terminal(
+        preset: &str,
+        overrides: &HashMap<String, String>,
+        depth: ColorDepth,
+        terminal_bg: Option<Rgb>,
+        light_hint: bool,
+    ) -> Self {
+        let light = terminal_bg.map_or(light_hint, |bg| luminance(bg) > 0.179);
+        let mut theme = Self::preset(preset, light);
+        if depth == ColorDepth::Default {
+            for (_, color) in theme.colors() {
+                *color = Color::Reset;
+            }
+            return theme;
+        }
+
+        let custom_bg = overrides.get("bg").and_then(|value| parse_hex(value));
+        let (background, rendered_bg) = match terminal_bg {
+            Some(bg) if preset == "auto" && custom_bg.is_none() => (Color::Reset, bg),
+            _ => render_color(as_rgb(custom_bg.unwrap_or(theme.bg)), depth, None),
+        };
+        for (name, color) in theme.colors() {
+            *color = if name == "bg" {
+                background
+            } else {
+                let custom = overrides.get(name).and_then(|value| parse_hex(value));
+                let contrast = match name {
+                    "code_bg" => None,
+                    _ if custom.is_some() => None,
+                    _ => Some(rendered_bg),
+                };
+                render_color(as_rgb(custom.unwrap_or(*color)), depth, contrast).0
+            };
+        }
+        theme
+    }
+
+    fn preset(preset: &str, light: bool) -> Self {
+        match preset {
+            "light" => Self::light(),
+            "auto" if light => Self::light(),
+            _ => Self::dark(),
+        }
+    }
+
+    fn colors(&mut self) -> [(&'static str, &mut Color); 15] {
+        [
+            ("accent", &mut self.accent),
+            ("user_text", &mut self.user_text),
+            ("assistant_text", &mut self.assistant_text),
+            ("tool_name", &mut self.tool_name),
+            ("tool_ok", &mut self.tool_ok),
+            ("tool_denied", &mut self.tool_denied),
+            ("code_bg", &mut self.code_bg),
+            ("border", &mut self.border),
+            ("muted", &mut self.muted),
+            ("bg", &mut self.bg),
+            ("fg", &mut self.fg),
+            ("thinking_header", &mut self.thinking_header),
+            ("thinking_text", &mut self.thinking_text),
+            ("thinking_border", &mut self.thinking_border),
+            ("queued", &mut self.queued),
+        ]
     }
 }
 
 fn parse_hex(hex: &str) -> Option<Color> {
     let hex = hex.strip_prefix('#').unwrap_or(hex);
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some(Color::Rgb(r, g, b))
+    let rgb = u32::from_str_radix(hex, 16).ok()?;
+    Some(Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+}
+
+fn as_rgb(color: Color) -> Rgb {
+    match color {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => unreachable!("theme preset and custom colors are RGB"),
+    }
+}
+
+fn luminance((r, g, b): Rgb) -> f64 {
+    fn linear(channel: u8) -> f64 {
+        let channel = f64::from(channel) / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+fn render_color(rgb: Rgb, depth: ColorDepth, background: Option<Rgb>) -> (Color, Rgb) {
+    let background = background.map(luminance);
+    let readable = |candidate| {
+        background.is_none_or(|bg| {
+            let fg = luminance(candidate);
+            (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5
+        })
+    };
+
+    if depth == ColorDepth::Indexed {
+        // The first 16 slots depend on the terminal profile. Use the xterm
+        // color cube and grayscale ramp for predictable foreground/background pairs.
+        let (index, rgb) = (16..=255)
+            .map(|index| (index, indexed_rgb(index)))
+            .filter(|&(_, candidate)| readable(candidate))
+            .min_by_key(|&(_, candidate)| {
+                let square = |a, b| (i32::from(a) - i32::from(b)).pow(2);
+                square(rgb.0, candidate.0) + square(rgb.1, candidate.1) + square(rgb.2, candidate.2)
+            })
+            .expect("black or white is readable against any background");
+        return (Color::Indexed(index), rgb);
+    }
+
+    if readable(rgb) {
+        return (Color::Rgb(rgb.0, rgb.1, rgb.2), rgb);
+    }
+    // Blend toward whichever of black and white can provide more contrast.
+    let target = if background.unwrap_or_default() > 0.179 {
+        0
+    } else {
+        255
+    };
+    for step in 1..=255 {
+        let blend = |channel| ((u16::from(channel) * (255 - step) + target * step) / 255) as u8;
+        let rgb = (blend(rgb.0), blend(rgb.1), blend(rgb.2));
+        if readable(rgb) {
+            return (Color::Rgb(rgb.0, rgb.1, rgb.2), rgb);
+        }
+    }
+    unreachable!("black or white is readable against any background")
+}
+
+fn indexed_rgb(index: u8) -> Rgb {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    if index >= 232 {
+        let gray = 8 + 10 * (index - 232);
+        return (gray, gray, gray);
+    }
+    let cube = usize::from(index - 16);
+    (LEVELS[cube / 36], LEVELS[cube / 6 % 6], LEVELS[cube % 6])
 }
 
 #[cfg(test)]
@@ -118,6 +262,80 @@ mod tests {
     fn parse_invalid_hex() {
         assert_eq!(parse_hex("#xyz"), None);
         assert_eq!(parse_hex(""), None);
+        assert_eq!(parse_hex("aéaé"), None);
+    }
+
+    #[test]
+    fn color_depth_uses_terminal_capabilities() {
+        assert_eq!(
+            ColorDepth::detect("xterm-256color", "", false),
+            ColorDepth::Indexed
+        );
+        assert_eq!(
+            ColorDepth::detect("xterm-256color", "truecolor", false),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            ColorDepth::detect("xterm-256color", "truecolor", true),
+            ColorDepth::Default
+        );
+        assert_eq!(
+            ColorDepth::detect("xterm-16color", "", false),
+            ColorDepth::Default
+        );
+    }
+
+    #[test]
+    fn terminal_theme_has_readable_text_after_color_conversion() {
+        let overrides = HashMap::new();
+        for background in [
+            None,
+            Some((0, 0, 0)),
+            Some((120, 120, 120)),
+            Some((255, 255, 255)),
+        ] {
+            for depth in [ColorDepth::Indexed, ColorDepth::TrueColor] {
+                let mut theme = Theme::for_terminal("auto", &overrides, depth, background, false);
+                let rgb = |color| match depth {
+                    ColorDepth::Indexed => match color {
+                        Color::Indexed(index @ 16..=255) => indexed_rgb(index),
+                        other => panic!("expected extended palette color, got {other:?}"),
+                    },
+                    _ => as_rgb(color),
+                };
+                if background.is_some() {
+                    assert_eq!(theme.bg, Color::Reset);
+                }
+                let bg = luminance(background.unwrap_or_else(|| rgb(theme.bg)));
+                for (name, color) in theme.colors() {
+                    if !matches!(name, "bg" | "code_bg") {
+                        let fg = luminance(rgb(*color));
+                        assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5, "{name}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_theme_honors_explicit_preset_and_custom_colors() {
+        let overrides = HashMap::from([("accent".into(), "#123456".into())]);
+        let theme = Theme::for_terminal(
+            "light",
+            &overrides,
+            ColorDepth::TrueColor,
+            Some((0, 0, 0)),
+            false,
+        );
+        assert_eq!(theme.bg, Theme::light().bg);
+        assert_eq!(theme.accent, Color::Rgb(0x12, 0x34, 0x56));
+        let mut theme = Theme::for_terminal("auto", &overrides, ColorDepth::Default, None, false);
+        assert!(
+            theme
+                .colors()
+                .into_iter()
+                .all(|(_, color)| *color == Color::Reset)
+        );
     }
 
     #[test]

@@ -104,7 +104,18 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     } else {
         String::new()
     };
-    visual_lines.push(Line::from(Span::styled(
+    let hint_style = Style::default().fg(theme.border);
+    let mut footer = Vec::new();
+    let total = app.todo_items.len();
+    if total > 0 {
+        let (progress, color) = match app.current_task() {
+            Some(index) => (format!("Task {}/{total}", index + 1), theme.accent),
+            None => (format!("Tasks {total}/{total} done"), theme.tool_ok),
+        };
+        footer.push(Span::styled(progress, Style::default().fg(color)));
+        footer.push(Span::styled(" · /tasks  ", hint_style));
+    }
+    footer.push(Span::styled(
         format!(
             "/ commands · {}{more}",
             if app.busy() {
@@ -113,8 +124,9 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 "Alt+Enter newline"
             }
         ),
-        Style::default().fg(theme.border),
-    )));
+        hint_style,
+    ));
+    visual_lines.push(Line::from(footer));
 
     f.render_widget(Paragraph::new(visual_lines), area);
 
@@ -126,6 +138,31 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_progress_shares_the_bottom_row_with_input_hints() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Default::default(), Default::default(), tx, None).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        let footer = |terminal: &mut Terminal<TestBackend>, app: &App| {
+            terminal
+                .draw(|f| crate::ui::draw(f, app, &app.theme))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, buffer.area.height - 1)].symbol())
+                .collect::<String>()
+        };
+
+        assert!(footer(&mut terminal, &app).starts_with("/ commands"));
+        app.handle_todo_tool(r#"{"items":["Read config","Fix parser"]}"#);
+        app.handle_todo_complete(r#"{"index":0}"#).unwrap();
+        assert!(footer(&mut terminal, &app).starts_with("Task 2/2 · /tasks  / commands"));
+        app.handle_todo_complete(r#"{"index":1}"#).unwrap();
+        assert!(footer(&mut terminal, &app).starts_with("Tasks 2/2 done · /tasks"));
+    }
 
     #[test]
     fn single_row_cursor_at_end() {
