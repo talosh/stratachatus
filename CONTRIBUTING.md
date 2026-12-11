@@ -1,22 +1,19 @@
-# Contributing to llama-chat
+# Contributing to stratachatus
 
 Thanks for your interest in contributing. This document covers the rules and workflow for the project.
 
 ## Getting Started
 
 1. Fork the repo and clone it
-2. Create a feature branch from `develop`: `git checkout -b feature/your-feature develop`
+2. Create a feature branch from `main`: `git checkout -b feature/your-feature main`
 3. Make your changes, write tests, run `cargo test` and `cargo clippy`
-4. Push and open a PR against `develop`
+4. Push and open a PR against `main`
 
 ## Branching Model
 
-This project uses git-flow:
-
-- **`main`** — stable releases only. Never commit directly.
-- **`develop`** — integration branch. Feature branches merge here.
-- **`feature/*`** — branch from `develop`, merge back to `develop`.
-- **`hotfix/*`** — branch from `main`, merge to both `main` and `develop`.
+- **`main`** is the only long-lived branch.
+- Branch from `main` (`feature/*`, `fix/*`) and merge back through a pull request.
+- Each change that lands bumps the patch version in `Cargo.toml` and adds a `CHANGELOG.md` entry.
 
 ## Commit Messages
 
@@ -79,7 +76,7 @@ This project was built with AI assistance and we're transparent about that. We e
 
 ## Pull Request Process
 
-1. Ensure your branch is up to date with `develop`
+1. Ensure your branch is up to date with `main`
 2. All tests pass, clippy is clean
 3. PR description explains what and why
 4. Include AI attribution if applicable
@@ -91,4 +88,4 @@ Open an issue with:
 - What you expected
 - What happened instead
 - Steps to reproduce
-- Your environment (OS, Rust version, Ollama version)
+- Your environment (OS, Rust version, server and its version)

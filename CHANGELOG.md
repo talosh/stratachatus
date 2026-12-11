@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] - 2026-12-11
+
+### Changed
+- The project is now **stratachatus** (<https://github.com/talosh/stratachatus>),
+  forked from [quinnjr/llama-chat](https://github.com/quinnjr/llama-chat), and
+  the command is **`chatus`**. Config, cache, state and `.llama-chat/` project
+  directories keep their names, so nothing needs moving.
+- The test variables `LLAMA_CHAT_EMBED_*` are now `CHATUS_EMBED_*`.
+- Development happens on `main`.
+
+### Fixed
+- Clippy warnings from current stable Rust, so CI passes.
+
 ## [0.5.5] - 2026-12-11
 
 ### Added

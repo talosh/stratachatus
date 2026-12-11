@@ -79,7 +79,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let line2 = context_line(app, theme);
 
     let block = Block::default()
-        .title(format!("llama-chat v{version}"))
+        .title(format!("chatus v{version}"))
         .title_style(
             Style::default()
                 .fg(theme.accent)

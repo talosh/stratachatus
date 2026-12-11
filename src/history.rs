@@ -93,7 +93,7 @@ impl InputHistory {
 
     /// Down: return the next (newer) entry, or the saved draft after the
     /// newest one. None when not navigating (input unchanged).
-    pub fn next(&mut self) -> Option<&str> {
+    pub fn newer(&mut self) -> Option<&str> {
         let i = self.pos?;
         if i + 1 < self.entries.len() {
             self.pos = Some(i + 1);
@@ -143,7 +143,7 @@ mod tests {
     fn empty_history_does_nothing() {
         let mut h = InputHistory::new(10);
         assert_eq!(h.prev("typing"), None);
-        assert_eq!(h.next(), None);
+        assert_eq!(h.newer(), None);
     }
 
     #[test]
@@ -160,9 +160,9 @@ mod tests {
         let mut h = hist(&["one", "two"]);
         assert_eq!(h.prev("half typed"), Some("two"));
         assert_eq!(h.prev("two"), Some("one"));
-        assert_eq!(h.next(), Some("two"));
-        assert_eq!(h.next(), Some("half typed"));
-        assert_eq!(h.next(), None);
+        assert_eq!(h.newer(), Some("two"));
+        assert_eq!(h.newer(), Some("half typed"));
+        assert_eq!(h.newer(), None);
     }
 
     #[test]

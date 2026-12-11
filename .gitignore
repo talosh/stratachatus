@@ -2,3 +2,4 @@
 .superpowers/
 docs/superpowers/
 .llama-chat/
+__pycache__/

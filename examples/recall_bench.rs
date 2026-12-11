@@ -5,7 +5,7 @@
 //!   recall_bench longmemeval <embed url> <model> <dir> <file.json> <every nth>
 //!
 //! `cases`: recall_cases.json. `longmemeval`: LongMemEval-S, long chats with a
-//! made-up user; each chat is archived as llama-chat would and then asked its
+//! made-up user; each chat is archived as chatus would and then asked its
 //! own question, and another chat's (which nothing in it answers). Databases
 //! stay in <dir>, so a second run only asks.
 
@@ -13,11 +13,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use llama_chat::config::settings::{AppConfig, MemoryConfig, ServerConfig};
-use llama_chat::memory::__test::{EmbeddingClient, Table, matches};
-use llama_chat::memory::{Kind, MemoryService, Scope};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use stratachatus::config::settings::{AppConfig, MemoryConfig, ServerConfig};
+use stratachatus::memory::__test::{EmbeddingClient, Table, matches};
+use stratachatus::memory::{Kind, MemoryService, Scope};
 
 struct Env {
     cfg: AppConfig,

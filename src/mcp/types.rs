@@ -93,7 +93,7 @@ pub fn reply_to(id: &Value, method: &str) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "result": {}})
     } else {
         json!({"jsonrpc": "2.0", "id": id,
-               "error": {"code": -32601, "message": format!("llama-chat does not support {method}")}})
+               "error": {"code": -32601, "message": format!("chatus does not support {method}")}})
     }
 }
 
@@ -116,7 +116,7 @@ pub fn initialize_params() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {},
-        "clientInfo": {"name": "llama-chat", "version": env!("CARGO_PKG_VERSION")}
+        "clientInfo": {"name": "chatus", "version": env!("CARGO_PKG_VERSION")}
     })
 }
 

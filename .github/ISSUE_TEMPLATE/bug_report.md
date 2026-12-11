@@ -22,6 +22,6 @@ labels: bug
 
 - OS: 
 - Rust version: 
-- llama-chat version: 
+- chatus version: 
 - Server (Ollama/llama.cpp): 
 - Model: 

@@ -131,7 +131,7 @@ impl PermissionManager {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        // Re-read: another llama-chat may have saved rules meanwhile. A file
+        // Re-read: another chatus may have saved rules meanwhile. A file
         // we cannot parse is an error, not something to overwrite.
         let mut all = read_rules(file)?;
         change(all.entry(self.project.clone()).or_default());

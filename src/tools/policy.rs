@@ -173,7 +173,7 @@ pub fn inside(project: &Path, path: &Path) -> bool {
 }
 
 /// Files inside the project that decide what runs unasked: git hooks and
-/// config, and llama-chat's own settings (when started from $HOME, say).
+/// config, and chatus's own settings (when started from $HOME, say).
 fn protected(project: &Path, path: &Path) -> bool {
     let Some(p) = resolve(project, path) else {
         return true;

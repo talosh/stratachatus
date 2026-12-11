@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::config::mcp_config::McpServerEntry;
 use types::McpToolInfo;
 
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait McpTransport: Send + Sync {
     /// Send a request and wait for its result (Err for a JSON-RPC error).

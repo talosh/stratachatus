@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use crate::api::types::{FunctionDefinition, ToolDefinition};
 
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;

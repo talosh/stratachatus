@@ -89,7 +89,7 @@ for name, way in WAYS.items():
                 break
     print(line)
 used = lambda q: q["used"]
-print(f"llama-chat itself: found {sum(any(right(q, u) for u in used(q)) for q in yes) / max(1, len(yes)):.0%}"
+print(f"chatus itself: found {sum(any(right(q, u) for u in used(q)) for q in yes) / max(1, len(yes)):.0%}"
       f"  noise {sum(bool(used(q)) for q in no) / max(1, len(no)):.0%}")
 g = collections.defaultdict(list)
 for q in yes:

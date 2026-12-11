@@ -387,7 +387,7 @@ fn prune(dir: &std::path::Path, keep: usize) {
     if files.len() <= keep {
         return;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     for (_, p) in files.into_iter().skip(keep) {
         let _ = std::fs::remove_file(p);
     }
@@ -463,7 +463,7 @@ mod tests {
         };
         let total = page.text.chars().count();
         let first = render_chunk(&page, 0, 1000);
-        assert!(first.contains(&format!("chars=\"0-")), "{first}");
+        assert!(first.contains("chars=\"0-"), "{first}");
         let next: usize = first
             .rsplit("start=")
             .next()
@@ -474,7 +474,7 @@ mod tests {
             .parse()
             .unwrap();
         assert!(
-            next <= 1000 && next >= 800,
+            (800..=1000).contains(&next),
             "cut at a newline near the end: {next}"
         );
         assert_eq!(page.text[..next].chars().last(), Some('\n'));

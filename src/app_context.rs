@@ -820,7 +820,7 @@ pub fn fit_output(
     out.replace(
         "{MARKER}",
         &format!(
-            "\n[... llama-chat: {lines} lines ({chars} chars) omitted here to save context. \
+            "\n[... chatus: {lines} lines ({chars} chars) omitted here to save context. \
              {how}]\n"
         ),
     )
@@ -1073,10 +1073,9 @@ mod tests {
         );
         assert!(text.contains("Auto-compact buffer"), "{text}");
         assert!(text.contains("auto-compact at 5,000 tokens"), "{text}");
-        assert_eq!(
+        assert!(
             text.matches('⛁').count() + text.matches('⛶').count() + text.matches('⛝').count()
-                >= 200,
-            true
+                >= 200
         );
     }
 

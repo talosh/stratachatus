@@ -2,7 +2,7 @@
 //!
 //! Extraction is a model call: on a slow local server it takes a while, and
 //! /exit used to wait for it with the terminal blocked. Now /exit starts
-//! `llama-chat --extract-session ID…` in its own session (no terminal, so
+//! `chatus --extract-session ID…` in its own session (no terminal, so
 //! closing the window or ssh does not stop it) and returns at once. Output
 //! goes to `~/.cache/llama-chat/extract.log`. A session it cannot finish
 //! stays open and the next start in that folder retries it.

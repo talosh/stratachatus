@@ -471,7 +471,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("llama-chat-fs-test-{name}"));
+        let dir = std::env::temp_dir().join(format!("chatus-fs-test-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -739,7 +739,7 @@ mod tests {
         std::fs::write(d.path().join("a.txt"), "needle here").unwrap();
         let locked = d.path().join("locked.txt");
         std::fs::write(&locked, "x").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&locked).is_ok() {
             return; // running as root
         }

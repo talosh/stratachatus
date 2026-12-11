@@ -13,7 +13,7 @@ pub const CURRENT_VERSION: i64 = 2;
 /// Initialise a fresh DB or migrate an older one.
 ///
 /// Returns the final schema version. Errors if the DB was written by
-/// a newer llama-chat build than this one — refusing to run is safer
+/// a newer chatus build than this one — refusing to run is safer
 /// than silently corrupting the user's data.
 pub fn init(conn: &mut Connection) -> Result<i64, MemoryError> {
     conn.execute_batch(
@@ -27,7 +27,7 @@ pub fn init(conn: &mut Connection) -> Result<i64, MemoryError> {
     ",
     )?;
 
-    // Immediate: of two llama-chats started at once, one migrates.
+    // Immediate: of two chatus processes started at once, one migrates.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found = read_version(&tx)?;
     if found > CURRENT_VERSION {

@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 use crate::api::client::StreamEvent;
 use crate::mcp::McpServer;
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::large_enum_variant)]
 pub enum AppEvent {
     Key(KeyEvent),
     /// From the work of one turn (reply, tools, subagents): dropped if that

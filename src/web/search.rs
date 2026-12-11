@@ -37,7 +37,7 @@ pub async fn run(arguments: &str) -> Result<String> {
         .filter(|r| matches!(*r, "day" | "week" | "month" | "year"));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs))
-        .user_agent("llama-chat")
+        .user_agent("chatus")
         .build()?;
 
     let mut notes = Vec::new();

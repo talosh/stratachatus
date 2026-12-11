@@ -1,4 +1,4 @@
-//! llama-chat library exports for testing
+//! chatus library exports for testing
 
 pub mod api;
 pub mod compact;

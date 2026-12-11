@@ -24,7 +24,7 @@ impl Store {
         }
 
         let mut conn = Connection::open(&path)?;
-        // Several llama-chats share the global DB. A transaction that starts
+        // Several chatus processes share the global DB. A transaction that starts
         // as a reader cannot wait for its turn to write; it just fails.
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
         schema::init(&mut conn)?;

@@ -48,7 +48,7 @@ use crate::config::settings::AppConfig;
 use crate::event::AppEvent;
 
 const USAGE: &str = "\
-Usage: llama-chat [options]
+Usage: chatus [options]
 
   -c, --continue   go on with the last chat in this folder
       --yolo       run every tool without asking
@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             _ => {
-                eprintln!("llama-chat: unknown option {}\n\n{USAGE}", arg.display());
+                eprintln!("chatus: unknown option {}\n\n{USAGE}", arg.display());
                 std::process::exit(2);
             }
         }
@@ -116,7 +116,7 @@ async fn main() -> Result<()> {
         match s.load_last() {
             Ok(chat) => saved_chat = chat,
             Err(e) => {
-                eprintln!("llama-chat: cannot continue: {e}");
+                eprintln!("chatus: cannot continue: {e}");
                 std::process::exit(1);
             }
         }
@@ -313,7 +313,7 @@ async fn main() -> Result<()> {
     // itself once the receiving side of the channel is gone.
     let input_tx = event_tx.clone();
     std::thread::Builder::new()
-        .name("llama-chat-input".into())
+        .name("chatus-input".into())
         .spawn(move || {
             loop {
                 if ct_event::poll(std::time::Duration::from_millis(50)).unwrap_or(false)

@@ -1,12 +1,16 @@
 [package]
-name = "llama-chat"
-version = "0.5.5"
+name = "stratachatus"
+version = "0.5.6"
 edition = "2024"
-description = "A Claude Code-like TUI chat client for Ollama and llama.cpp servers"
+description = "chatus: a terminal chat and coding agent for local LLM servers (Strata, llama.cpp, Ollama)"
 license = "MIT"
-repository = "https://github.com/quinnjr/llama-chat"
+repository = "https://github.com/talosh/stratachatus"
 keywords = ["tui", "llm", "ollama", "chat", "mcp"]
 categories = ["command-line-utilities"]
+
+[[bin]]
+name = "chatus"
+path = "src/main.rs"
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = ['cfg(tarpaulin_include)'] }

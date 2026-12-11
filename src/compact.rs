@@ -136,7 +136,7 @@ pub fn cap_output(text: &str, max_chars: usize) -> (String, Option<(usize, usize
         .into_iter()
         .rev()
     {
-        if text.len() - (i + 1) > tail_budget || i + 1 <= head_end {
+        if text.len() - (i + 1) > tail_budget || i < head_end {
             break;
         }
         tail_start = i + 1;

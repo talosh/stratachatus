@@ -1,7 +1,7 @@
 //! Skills in the Agent Skills format: a folder `<name>/SKILL.md` (YAML
 //! frontmatter with `name` and `description`, then instructions) plus any
 //! scripts or reference files next to it. Flat `<name>.md` files (the older
-//! llama-chat layout) are still read.
+//! chatus layout) are still read.
 //!
 //! Folders, lowest precedence first (a later one overrides the same name):
 //!   ~/.agents/skills                 shared with other agent tools

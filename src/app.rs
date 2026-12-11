@@ -61,7 +61,7 @@ pub struct App {
     pub yolo: bool,
     pub should_quit: bool,
     /// Sessions whose memories /exit or /quit left to extract: main() hands
-    /// them to a detached `llama-chat --extract-session` process and exits.
+    /// them to a detached `chatus --extract-session` process and exits.
     pub exit_extract: Vec<i64>,
     /// Extraction started by /clear, running in the background.
     pub clear_task: Option<ExtractTask>,
@@ -512,7 +512,7 @@ impl App {
 
     /// Down arrow: next history entry, or back to what was being typed.
     pub fn history_next(&mut self) {
-        if let Some(e) = self.history.next() {
+        if let Some(e) = self.history.newer() {
             self.menu_closed = true;
             let e = e.to_string();
             self.set_input(e);
@@ -4316,7 +4316,7 @@ mod mdc_tests {
 
     #[test]
     fn load_mdc_rules_always_apply() {
-        let dir = std::env::temp_dir().join("llama-chat-test-mdc-always");
+        let dir = std::env::temp_dir().join("chatus-test-mdc-always");
         let rules_dir = dir.join(".cursor/rules");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&rules_dir).unwrap();
@@ -4336,7 +4336,7 @@ mod mdc_tests {
 
     #[test]
     fn load_mdc_rules_empty_content_skipped() {
-        let dir = std::env::temp_dir().join("llama-chat-test-mdc-empty");
+        let dir = std::env::temp_dir().join("chatus-test-mdc-empty");
         let rules_dir = dir.join(".cursor/rules");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&rules_dir).unwrap();
@@ -4355,7 +4355,7 @@ mod mdc_tests {
 
     #[test]
     fn load_mdc_rules_non_mdc_files_skipped() {
-        let dir = std::env::temp_dir().join("llama-chat-test-mdc-nonmdc");
+        let dir = std::env::temp_dir().join("chatus-test-mdc-nonmdc");
         let rules_dir = dir.join(".cursor/rules");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&rules_dir).unwrap();
@@ -4375,7 +4375,7 @@ mod mdc_tests {
 
     #[test]
     fn load_mdc_rules_manual_trigger_skipped() {
-        let dir = std::env::temp_dir().join("llama-chat-test-mdc-manual");
+        let dir = std::env::temp_dir().join("chatus-test-mdc-manual");
         let rules_dir = dir.join(".cursor/rules");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&rules_dir).unwrap();
@@ -4395,7 +4395,7 @@ mod mdc_tests {
 
     #[test]
     fn load_mdc_rules_with_matching_glob() {
-        let dir = std::env::temp_dir().join("llama-chat-test-mdc-glob");
+        let dir = std::env::temp_dir().join("chatus-test-mdc-glob");
         let rules_dir = dir.join(".cursor/rules");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&rules_dir).unwrap();
@@ -4418,7 +4418,7 @@ mod mdc_tests {
 
     #[test]
     fn load_mdc_rules_with_non_matching_glob() {
-        let dir = std::env::temp_dir().join("llama-chat-test-mdc-noglob");
+        let dir = std::env::temp_dir().join("chatus-test-mdc-noglob");
         let rules_dir = dir.join(".cursor/rules");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&rules_dir).unwrap();

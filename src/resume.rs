@@ -1,4 +1,4 @@
-//! `llama-chat --continue`: every chat is saved as it goes, and reopened with
+//! `chatus --continue`: every chat is saved as it goes, and reopened with
 //! exactly the messages the model had, tool calls and results included.
 //!
 //! One file per chat in `<state dir>/llama-chat/chats/<folder>/`, replaced
@@ -124,7 +124,7 @@ impl ChatStore {
             let Some(lock) = lock else {
                 return Err(
                     "the last chat in this folder is still open in another window. \
-                            Close it first, or start a new one with plain `llama-chat`."
+                            Close it first, or start a new one with plain `chatus`."
                         .into(),
                 );
             };

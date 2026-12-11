@@ -4,7 +4,7 @@
 //!   cargo run --example webtool -- web_fetch '{"url":"https://example.com"}'
 //!   cargo run --example webtool -- research '{"question":"...","backend":"codex"}'
 
-use llama_chat::config::settings::AppConfig;
+use stratachatus::config::settings::AppConfig;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -19,9 +19,9 @@ async fn main() -> anyhow::Result<()> {
     let cache = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("llama-chat");
-    llama_chat::web::init(config.web, config.research, cache);
+    stratachatus::web::init(config.web, config.research, cache);
     let t = std::time::Instant::now();
-    let out = llama_chat::web::execute(&tool, &json).await;
+    let out = stratachatus::web::execute(&tool, &json).await;
     match out {
         Ok(s) => println!("{s}"),
         Err(e) => println!("ERROR: {e:#}"),

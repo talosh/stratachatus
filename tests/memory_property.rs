@@ -1,4 +1,4 @@
-use llama_chat::memory as mem;
+use stratachatus::memory as mem;
 
 #[test]
 fn chunker_losslessness() {

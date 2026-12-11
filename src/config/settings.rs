@@ -318,7 +318,7 @@ pub struct ResearchConfig {
     pub codex_command: String,
     pub codex_model: Option<String>,
     pub timeout_secs: u64,
-    /// Calls allowed per llama-chat session (each one uses your subscription).
+    /// Calls allowed per chatus session (each one uses your subscription).
     pub max_calls_per_session: usize,
 }
 
@@ -529,7 +529,7 @@ accent = "#818cf8"
 
     #[test]
     fn load_valid_file() {
-        let dir = std::env::temp_dir().join("llama-chat-test-settings-load");
+        let dir = std::env::temp_dir().join("chatus-test-settings-load");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(

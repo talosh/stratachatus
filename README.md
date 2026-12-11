@@ -1,9 +1,13 @@
-# llama-chat
+# stratachatus
 
-A Claude Code-like TUI for talking to local and networked LLMs through the OpenAI-compatible API. Built in Rust with ratatui.
+**`chatus`** is a terminal chat and coding agent for local and networked LLMs, in the style of Claude Code, speaking the OpenAI-compatible API. Built in Rust with ratatui.
+
+It started as a fork of [quinnjr/llama-chat](https://github.com/quinnjr/llama-chat) and is tuned for slow-prefill local hardware served by [Strata](https://github.com/Niko1221/Strata) or [stratarustus](https://github.com/talosh/stratarustus): the prompt prefix stays stable so the server's cache is reused, and context, thinking and memory work are budgeted. llama.cpp, Ollama and other OpenAI-compatible servers work too.
+
+[Quick start](#quick-start) · [Memory](#memory) · [Configuration](#configuration) · [Usage](#usage) · [Coming from llama-chat](#coming-from-llama-chat) · [References](#references) · [Changelog](CHANGELOG.md)
 
 ```
-llama-chat                                         [gemma4:latest] [Spark] [5 tools]
+chatus                                             [gemma4:latest] [Spark] [5 tools]
 ────────────────────────────────────────────────────────────────────────────────────
 you: What files are in the current directory?
 
@@ -41,9 +45,38 @@ gemma4:latest: Done — wrote a hello world program to /tmp/hello.rs.
 - **Themes** — dark/light presets with per-color hex overrides including thinking-specific colors
 - **Memory** — long-term memory with automatic conversation archival, hybrid FTS + vector search, and LLM-based extraction
 
+## Quick start
+
+You need Rust 1.85+ (edition 2024), a Unix-like system (developed on Linux) and a server with an OpenAI-compatible API.
+
+```sh
+git clone https://github.com/talosh/stratachatus
+cd stratachatus
+cargo install --path .     # installs ~/.cargo/bin/chatus
+```
+
+For a system-wide install instead:
+
+```sh
+cargo build --release
+sudo install -m 755 target/release/chatus /usr/local/bin/chatus
+```
+
+Name a server and model in `~/.config/llama-chat/config.toml` (see [Configuration](#configuration)), then run `chatus` in your project folder:
+
+```toml
+[servers.local]
+name = "Local Ollama"
+url = "http://localhost:11434/v1"
+
+[defaults]
+server = "local"
+model = "llama3:8b"
+```
+
 ## Memory
 
-llama-chat includes an optional long-term memory system that maintains two databases:
+chatus includes an optional long-term memory system that maintains two databases:
 
 - **Global** (`~/.config/llama-chat/memory.db`, or `memory.global_db`) — user preferences, feedback, cross-project facts
 - **Project** (`.llama-chat/memory.db`) — project-specific context, conversation archives
@@ -68,7 +101,7 @@ extraction_on_clear = true            # run extraction on /clear
 url = "http://localhost:11434/v1"
 ```
 
-Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the configured address. llama-chat sends requests to that server and leaves its lifecycle to the operator. If the startup probe fails, the chat log shows an error with the server address and model. Memory still saves and archives text, and recall uses SQLite full-text search whenever embeddings are unavailable.
+Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the configured address. chatus sends requests to that server and leaves its lifecycle to the operator. If the startup probe fails, the chat log shows an error with the server address and model. Memory still saves and archives text, and recall uses SQLite full-text search whenever embeddings are unavailable.
 
 ### Slash Commands
 
@@ -83,22 +116,14 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 1. **Automatic archival**: Each conversation turn is chunked (500 tokens, 50-token overlap), embedded, and stored in the project database
 2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
 3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block
-4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories (thinking off, at most 2048 tokens, no strata conversation checkpoint). After `/clear` it runs in the background; `/exit` returns at once and leaves it to a detached `llama-chat --extract-session` process that survives closing the terminal or ssh, logging to `~/.cache/llama-chat/extract.log`
+4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories (thinking off, at most 2048 tokens, no strata conversation checkpoint). After `/clear` it runs in the background; `/exit` returns at once and leaves it to a detached `chatus --extract-session` process that survives closing the terminal or ssh, logging to `~/.cache/llama-chat/extract.log`
 5. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
 
 Memories are scoped: global memories appear in all projects, project memories only in their project.
 
-## Install
-
-```sh
-cargo install --path .
-```
-
-Requires Rust 1.85+ (edition 2024).
-
 ## Configuration
 
-Config lives at `~/.config/llama-chat/`:
+Config lives at `~/.config/llama-chat/` (the directory keeps the old name, see [Coming from llama-chat](#coming-from-llama-chat)):
 
 ```toml
 # config.toml
@@ -204,21 +229,21 @@ streamable HTTP); `timeout` (ms per request); `includeTools` / `excludeTools`;
 `trust` (no permission prompts); `alwaysLoadTools` (never deferred);
 `disabled`.
 
-Servers connect in parallel at startup and llama-chat waits up to 10 s for
+Servers connect in parallel at startup and chatus waits up to 10 s for
 them, so the tool list is complete before the first request. Tools appear as
 `mcp_<server>_<tool>`. A stdio server's stderr and log notifications go to
 `~/.cache/llama-chat/mcp/<server>.log`.
 
 A project's `.mcp.json` is **not** started (a cloned repository could run any
-command that way); llama-chat lists its servers so you can copy them into the
+command that way); chatus lists its servers so you can copy them into the
 global file.
 
 ## Usage
 
 ```sh
-llama-chat          # normal mode
-llama-chat --continue   # (-c) go on with the last chat in this folder
-llama-chat --yolo   # skip all permission prompts
+chatus          # normal mode
+chatus --continue   # (-c) go on with the last chat in this folder
+chatus --yolo   # skip all permission prompts
 ```
 
 Chats are saved as they go, in `~/.local/state/llama-chat/chats/<folder>/` (the
@@ -344,7 +369,7 @@ large window.
 The tool list and the system messages make up the first ~1.4k tokens of every
 request. At startup (after MCP servers connect), after `/clear`, and after a
 `/system reload`, `/think` or `/model` change on an empty conversation,
-llama-chat sends a 1-token request with just those messages and the tools, in
+chatus sends a 1-token request with just those messages and the tools, in
 the background while you type. The server keeps a saved point at its end, so
 the first reply only reads your message (strata: ~1 s instead of ~15 s; it can
 only resume from such saved points, not from a shared start of a different
@@ -378,7 +403,7 @@ use the main chat's thinking level and budget.
 
 ### Prompt reading progress
 
-While the server reads the prompt, llama-chat shows how far it is instead of
+While the server reads the prompt, chatus shows how far it is instead of
 "Thinking": `Reading prompt 13.5k / 48.0k (25%, 2.0k cached) · ~4m 36s left`.
 It asks for this with llama.cpp's `return_progress` (strata supports it too);
 servers without it ignore the field and the plain indicator stays. It is not
@@ -487,7 +512,7 @@ Re-read the todo list and say in one line whether you are on track.
 |---|---|
 | `when` | cron `minute hour day month weekday` in local time (`*`, `1-5`, `1,15`, `*/10`, `mon`..`sun`, `jan`..`dec`, `@hourly` `@daily` `@weekly` `@monthly`), or `every 30m` / `every 2h` / `every 1d`, `at 14:30` (daily), `at 2026-12-01 09:00` (once) |
 | `mode` | `queue` (default): sent when the model is idle and the input line is empty. `interrupt`: sent right away when idle; while the model is working, it goes into the very next request, after the current tool results, instead of waiting for the task to finish |
-| `missed` | `skip` (default) or `once`: a run missed while llama-chat was not running is sent once at startup |
+| `missed` | `skip` (default) or `once`: a run missed while chatus was not running is sent once at startup |
 | `enabled` | `true` (default) / `false` |
 
 The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
@@ -587,6 +612,44 @@ API stream (reqwest SSE)   ──┼──▸ Event Channel ──▸ App State 
 MCP clients (stdio/http)   ──┘
 ```
 
+## Coming from llama-chat
+
+Only the program was renamed: the command is `chatus`, the crate is `stratachatus`. Files stay where they were, so config, memory, saved chats, history and permissions carry over with nothing to move:
+
+| What | Where |
+|---|---|
+| Config, `SYSTEM.md`, `mcp.json`, skills, permissions, global memory | `~/.config/llama-chat/` |
+| Logs and caches | `~/.cache/llama-chat/` |
+| Saved chats, schedule state | `~/.local/state/llama-chat/` |
+| Project memory, context and skills | `<project>/.llama-chat/` |
+
+(Linux paths; other systems use their own config, cache and state directories.)
+
+Update any scripts or aliases that call `llama-chat`, then remove the old binary (`cargo uninstall llama-chat`, or delete it from where you installed it).
+
+## Optional: embedding service
+
+[`contrib/llama-embed.service.d/`](contrib/llama-embed.service.d) holds a systemd drop-in for a llama.cpp embedding server, as used by [Memory](#memory). It is an example from one machine: check the port and model against your own unit.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+Memory tests that need a real embedding server are skipped unless `CHATUS_EMBED_URL` is set. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## References
+
+- [quinnjr/llama-chat](https://github.com/quinnjr/llama-chat): the project this was forked from, by Joseph R. Quinn
+- [Strata](https://github.com/Niko1221/Strata): the inference engine chatus is tuned for
+- [stratarustus](https://github.com/talosh/stratarustus): a Strata-derived engine in Rust
+- [llama.cpp](https://github.com/ggml-org/llama.cpp), [Ollama](https://github.com/ollama/ollama): other supported servers
+- [Model Context Protocol](https://modelcontextprotocol.io), [Agent Skills](https://agentskills.io): the tool and skill formats
+- [ratatui](https://ratatui.rs): the terminal UI library
+
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE). Original work © Joseph R. Quinn; changes in this fork © Andriy Toloshnyy.

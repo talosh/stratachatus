@@ -20,7 +20,7 @@
 //!         is empty. interrupt: sent at the next request boundary even while
 //!         the model is working (after the current tool results), or at once
 //!         when idle.
-//! missed  skip (default) | once: a run missed while llama-chat was not
+//! missed  skip (default) | once: a run missed while chatus was not
 //!         running is sent once at startup.
 //! enabled true (default) | false
 

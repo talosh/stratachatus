@@ -53,7 +53,7 @@ fn fts_finds_inserted_memory() {
 
 #[test]
 fn nearest_vector_comes_first() {
-    use llama_chat::memory::__test::{Table, put_vector, search_vectors};
+    use stratachatus::memory::__test::{Table, put_vector, search_vectors};
     let (_dir, _path, conn) = common::open_test_db();
     let guard = conn.lock().unwrap();
     for text in ["apple", "banana", "car"] {

@@ -414,7 +414,7 @@ impl MemoryService {
                     continue;
                 }
                 if item.kind.is_some() {
-                    // best effort: another llama-chat may be writing
+                    // best effort: another chatus may be writing
                     let _ = guard.execute(
                         "UPDATE memories SET last_used_at = ?, use_count = use_count + 1
                          WHERE id = ?",

@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn load_valid_file() {
-        let dir = std::env::temp_dir().join("llama-chat-test-mcp-load");
+        let dir = std::env::temp_dir().join("chatus-test-mcp-load");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mcp.json");
         std::fs::write(&path, r#"{"mcpServers": {"test": {"command": "echo"}}}"#).unwrap();

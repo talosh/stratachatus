@@ -1,16 +1,16 @@
 //! Live check of the embedding-limit handling against a real server.
-//! Skipped unless LLAMA_CHAT_EMBED_URL is set (e.g. http://127.0.0.1:8095/v1);
-//! LLAMA_CHAT_EMBED_MAX_CHARS sets memory.embed_max_chars (default 800).
+//! Skipped unless CHATUS_EMBED_URL is set (e.g. http://127.0.0.1:8095/v1);
+//! CHATUS_EMBED_MAX_CHARS sets memory.embed_max_chars (default 800).
 
 use std::time::Duration;
 
-use llama_chat::config::settings::{AppConfig, MemoryConfig, ServerConfig};
-use llama_chat::memory::{MemoryService, Scope};
+use stratachatus::config::settings::{AppConfig, MemoryConfig, ServerConfig};
+use stratachatus::memory::{MemoryService, Scope};
 
 #[tokio::test]
 async fn code_dense_turn_archives_with_vectors_under_a_512_token_model() {
-    let Some(url) = std::env::var_os("LLAMA_CHAT_EMBED_URL") else {
-        eprintln!("skipping: LLAMA_CHAT_EMBED_URL not set");
+    let Some(url) = std::env::var_os("CHATUS_EMBED_URL") else {
+        eprintln!("skipping: CHATUS_EMBED_URL not set");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -25,9 +25,9 @@ async fn code_dense_turn_archives_with_vectors_under_a_512_token_model() {
     );
     cfg.memory = MemoryConfig {
         enabled: true,
-        embedding_model: std::env::var("LLAMA_CHAT_EMBED_MODEL").unwrap_or_else(|_| "bge".into()),
+        embedding_model: std::env::var("CHATUS_EMBED_MODEL").unwrap_or_else(|_| "bge".into()),
         embedding_server: "local".into(),
-        embed_max_chars: std::env::var("LLAMA_CHAT_EMBED_MAX_CHARS")
+        embed_max_chars: std::env::var("CHATUS_EMBED_MAX_CHARS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(800),

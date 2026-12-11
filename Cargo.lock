@@ -1055,32 +1055,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
 
 [[package]]
-name = "llama-chat"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "crossterm",
- "dirs",
- "dom_smoothie",
- "futures",
- "glob",
- "htmd",
- "libc",
- "ratatui",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-stream",
- "toml",
- "unicode-width 0.2.0",
-]
-
-[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1815,6 +1789,32 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stratachatus"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "crossterm",
+ "dirs",
+ "dom_smoothie",
+ "futures",
+ "glob",
+ "htmd",
+ "libc",
+ "ratatui",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "unicode-width 0.2.0",
+]
 
 [[package]]
 name = "string_cache"

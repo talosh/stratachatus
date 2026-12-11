@@ -25,6 +25,6 @@ pub fn open_test_db() -> (TempDir, PathBuf, Arc<Mutex<Connection>>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.db");
     let mut conn = Connection::open(&path).unwrap();
-    llama_chat::memory::__test::init_schema(&mut conn).unwrap();
+    stratachatus::memory::__test::init_schema(&mut conn).unwrap();
     (dir, path, Arc::new(Mutex::new(conn)))
 }
