@@ -40,8 +40,8 @@ gemma4:latest: Done — wrote a hello world program to /tmp/hello.rs.
 - **MCP support** — stdio, SSE, and streamable HTTP transports with auto-detection
 - **Thinking mode** — parses `<think>` tags with pretty-printed, collapsible blocks and distinct visual styling
 - **Permissions** — one policy for every caller (see Tools); allow/deny/save-always/pattern prompts; `--yolo` to skip all prompts
-- **Skills** — Agent Skills format (`<name>/SKILL.md` plus scripts), project (`.agents/skills/`) and global (`~/.config/llama-chat/skills/`); the model uses them and can write new ones
-- **Project context** — loads CLAUDE.md, AGENTS.md, Cursor `.cursor/rules/*.mdc`, and `.llama-chat/context.md` as system prompts
+- **Skills** — Agent Skills format (`<name>/SKILL.md` plus scripts), project (`.agents/skills/`) and global (`~/.config/chatus/skills/`); the model uses them and can write new ones
+- **Project context** — loads CLAUDE.md, AGENTS.md, Cursor `.cursor/rules/*.mdc`, and `.chatus/context.md` as system prompts
 - **Themes** — dark/light presets with per-color hex overrides including thinking-specific colors
 - **Memory** — long-term memory with automatic conversation archival, hybrid FTS + vector search, and LLM-based extraction
 
@@ -62,7 +62,7 @@ cargo build --release
 sudo install -m 755 target/release/chatus /usr/local/bin/chatus
 ```
 
-Name a server and model in `~/.config/llama-chat/config.toml` (see [Configuration](#configuration)), then run `chatus` in your project folder:
+Name a server and model in `~/.config/chatus/config.toml` (see [Configuration](#configuration)), then run `chatus` in your project folder:
 
 ```toml
 [servers.local]
@@ -78,8 +78,8 @@ model = "llama3:8b"
 
 chatus includes an optional long-term memory system that maintains two databases:
 
-- **Global** (`~/.config/llama-chat/memory.db`, or `memory.global_db`) — user preferences, feedback, cross-project facts
-- **Project** (`.llama-chat/memory.db`) — project-specific context, conversation archives
+- **Global** (`~/.config/chatus/memory.db`, or `memory.global_db`) — user preferences, feedback, cross-project facts
+- **Project** (`.chatus/memory.db`) — project-specific context, conversation archives
 
 ### Configuration
 
@@ -116,14 +116,14 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 1. **Automatic archival**: Each conversation turn is chunked (500 tokens, 50-token overlap), embedded, and stored in the project database
 2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
 3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block
-4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories (thinking off, at most 2048 tokens, no strata conversation checkpoint). After `/clear` it runs in the background; `/exit` returns at once and leaves it to a detached `chatus --extract-session` process that survives closing the terminal or ssh, logging to `~/.cache/llama-chat/extract.log`
+4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories (thinking off, at most 2048 tokens, no strata conversation checkpoint). After `/clear` it runs in the background; `/exit` returns at once and leaves it to a detached `chatus --extract-session` process that survives closing the terminal or ssh, logging to `~/.cache/chatus/extract.log`
 5. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
 
 Memories are scoped: global memories appear in all projects, project memories only in their project.
 
 ## Configuration
 
-Config lives at `~/.config/llama-chat/` (the directory keeps the old name, see [Coming from llama-chat](#coming-from-llama-chat)):
+Config lives at `~/.config/chatus/`:
 
 ```toml
 # config.toml
@@ -176,8 +176,8 @@ background jobs):
 - background subagents cannot ask, so anything that would ask is refused there
   with an explanation.
 
-Saved rules live in `<config>/llama-chat/permissions.json`, per project path. A
-`.llama-chat/permissions.json` inside a project is ignored: a project must not
+Saved rules live in `<config>/chatus/permissions.json`, per project path. A
+`.chatus/permissions.json` inside a project is ignored: a project must not
 approve its own commands. At a prompt, `Enter` on an empty line or
 `/always` allows and saves exactly this command (for other tools
 `<tool> <arguments>`), `/allow` allows it once, `/deny` refuses, and
@@ -185,7 +185,7 @@ approve its own commands. At a prompt, `Enter` on an empty line or
 commands, does not match `; & | < > $`, backticks or newlines, so `echo *` does
 not allow `echo hi; rm x`.
 
-Writing to `.git/` or `.llama-chat/` inside the project asks, too.
+Writing to `.git/` or `.chatus/` inside the project asks, too.
 
 **Deferred tools.** The tool list is part of the prompt prefix the server
 caches, so it never changes mid-session. Rarely used tools are only listed by
@@ -203,7 +203,7 @@ defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": 
 ### MCP Servers
 
 ```json
-// ~/.config/llama-chat/mcp.json
+// ~/.config/chatus/mcp.json
 {
   "mcpServers": {
     "searxng": {
@@ -232,7 +232,7 @@ streamable HTTP); `timeout` (ms per request); `includeTools` / `excludeTools`;
 Servers connect in parallel at startup and chatus waits up to 10 s for
 them, so the tool list is complete before the first request. Tools appear as
 `mcp_<server>_<tool>`. A stdio server's stderr and log notifications go to
-`~/.cache/llama-chat/mcp/<server>.log`.
+`~/.cache/chatus/mcp/<server>.log`.
 
 A project's `.mcp.json` is **not** started (a cloned repository could run any
 command that way); chatus lists its servers so you can copy them into the
@@ -246,7 +246,7 @@ chatus --continue   # (-c) go on with the last chat in this folder
 chatus --yolo   # skip all permission prompts
 ```
 
-Chats are saved as they go, in `~/.local/state/llama-chat/chats/<folder>/` (the
+Chats are saved as they go, in `~/.local/state/chatus/chats/<folder>/` (the
 last 20 per folder, readable by you only). `--continue` reopens the last one
 with everything the model had: messages, tool calls and results, model,
 thinking level and to-do list. Commands still running when it closed are not
@@ -290,7 +290,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 |-----|--------|
 | `Enter` | Send message |
 | `Alt+Enter` / `Shift+Enter` / `Ctrl+J` | Insert a newline (Alt+Enter only while the model is idle) |
-| `↑` / `↓` | Previous/next line of a multi-line input, else input history (`<config>/llama-chat/history.jsonl`) |
+| `↑` / `↓` | Previous/next line of a multi-line input, else input history (`<config>/chatus/history.jsonl`) |
 | `←` `→`, `Ctrl/Alt+←→`, `Home` `End` | Move by character, word, line start/end (also `Ctrl+B/F/A/E`, `Alt+B/F`) |
 | `Backspace` `Delete`, `Ctrl+W`, `Alt+D`, `Ctrl+U` `Ctrl+K` | Delete char, word back/forward, to line start/end |
 | Paste | Inserted as one block at the cursor (bracketed paste); newlines kept |
@@ -425,7 +425,7 @@ into the prompt, so changing it makes the next request re-read the context once
 
 A tool output larger than `[context] max_tool_output_tokens` (default 12000,
 and at most a quarter of the compaction threshold) keeps its head and tail in the
-conversation; the full output is saved to `~/.cache/llama-chat/tool-output/`
+conversation; the full output is saved to `~/.cache/chatus/tool-output/`
 (newest 200 kept) and the model is told how to read the rest with `sed`/`grep`.
 
 ### Web tools
@@ -440,7 +440,7 @@ Three built-in tools, offered to the model automatically:
 
 Fetched text and reports are wrapped in `<web_page>` / `<research_report>`
 tags marked as untrusted data. Reports are saved in
-`~/.cache/llama-chat/research/`, pages in `~/.cache/llama-chat/web/`.
+`~/.cache/chatus/research/`, pages in `~/.cache/chatus/web/`.
 Test a tool without the model: `cargo run --example webtool -- web_search '{"query":"ratatui"}'`.
 
 **Search backends**, tried in order until one returns results:
@@ -488,7 +488,7 @@ max_calls_per_session = 10
 
 ### Scheduled messages
 
-`SCHEDULE.md` (in `~/.config/llama-chat/` and/or the project root; both are
+`SCHEDULE.md` (in `~/.config/chatus/` and/or the project root; both are
 read) holds messages that are sent to the model on a schedule. Each `##`
 heading is one entry, the `- key: value` lines under it are its settings, and
 the rest is the message:
@@ -519,7 +519,7 @@ The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
 shows `⏰ NAME`. A message that is still waiting is not queued twice. Files are
 re-read when they change, no restart needed (checked every 10 s, which is also
 the timing resolution); a message still waiting is sent as edited, or not at all
-if removed or disabled. Last runs are kept in `~/.local/state/llama-chat/schedule-state.json`.
+if removed or disabled. Last runs are kept in `~/.local/state/chatus/schedule-state.json`.
 
 `/schedule` lists entries with next and last run; `/schedule run NAME` sends
 one now; `/schedule pause` / `resume`; `/schedule reload`.
@@ -529,10 +529,10 @@ one now; `/schedule pause` / `resume`; `/schedule reload`.
 The system prompt is a markdown file, `SYSTEM.md`. The first one found is used:
 
 1. `<project>/SYSTEM.md` (project root)
-2. `~/.config/llama-chat/SYSTEM.md`
+2. `~/.config/chatus/SYSTEM.md`
 
 With neither, no system prompt is sent and the model starts clean. Project
-rules (`CLAUDE.md`, `AGENTS.md`, `.llama-chat/context.md`, `.cursor/rules`)
+rules (`CLAUDE.md`, `AGENTS.md`, `.chatus/context.md`, `.cursor/rules`)
 are still added as separate system messages.
 
 Placeholders: `{{cwd}}`, `{{date}}` and `{{time}}` (UTC, when the session
@@ -568,8 +568,8 @@ Folders, later ones winning when two skills share a name:
 | Folder | Use |
 |---|---|
 | `~/.agents/skills/` | shared with other agent tools |
-| `~/.config/llama-chat/skills/` | all projects |
-| `.llama-chat/skills/` | older location (flat `<name>.md` files still work) |
+| `~/.config/chatus/skills/` | all projects |
+| `.chatus/skills/` | older location (flat `<name>.md` files still work) |
 | `.claude/skills/` | skills written for Claude Code |
 | `.agents/skills/` | this project |
 
@@ -594,9 +594,9 @@ list_in_prompt = false
 ### Per-Project Config
 
 ```
-SYSTEM.md              # system prompt (overrides ~/.config/llama-chat/SYSTEM.md)
+SYSTEM.md              # system prompt (overrides ~/.config/chatus/SYSTEM.md)
 .agents/skills/        # project skills: <name>/SKILL.md (+ scripts)
-.llama-chat/
+.chatus/
 └── context.md         # project rules (extra system message)
 ```
 
@@ -614,18 +614,20 @@ MCP clients (stdio/http)   ──┘
 
 ## Coming from llama-chat
 
-Only the program was renamed: the command is `chatus`, the crate is `stratachatus`. Files stay where they were, so config, memory, saved chats, history and permissions carry over with nothing to move:
+The command is `chatus`, the crate is `stratachatus`, and the folders follow:
 
-| What | Where |
-|---|---|
-| Config, `SYSTEM.md`, `mcp.json`, skills, permissions, global memory | `~/.config/llama-chat/` |
-| Logs and caches | `~/.cache/llama-chat/` |
-| Saved chats, schedule state | `~/.local/state/llama-chat/` |
-| Project memory, context and skills | `<project>/.llama-chat/` |
+| What | Before | Now |
+|---|---|---|
+| Config, `SYSTEM.md`, `mcp.json`, skills, permissions, global memory | `~/.config/llama-chat/` | `~/.config/chatus/` |
+| Logs and caches | `~/.cache/llama-chat/` | `~/.cache/chatus/` |
+| Saved chats, schedule state | `~/.local/state/llama-chat/` | `~/.local/state/chatus/` |
+| Project memory, context and skills | `<project>/.llama-chat/` | `<project>/.chatus/` |
 
 (Linux paths; other systems use their own config, cache and state directories.)
 
-Update any scripts or aliases that call `llama-chat`, then remove the old binary (`cargo uninstall llama-chat`, or delete it from where you installed it).
+At startup `chatus` moves an old folder to its new name (a project's on first run in that project) and says so in the chat. It never moves onto a folder that already exists. This takes the folders away from an installed `llama-chat`, so don't run both. If a project tracks `.llama-chat/` in git, commit the rename.
+
+Update scripts, aliases and `.gitignore` entries that name `llama-chat`, then remove the old binary (`cargo uninstall llama-chat`, or delete it from where you installed it).
 
 ## Optional: embedding service
 

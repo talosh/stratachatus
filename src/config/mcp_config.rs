@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn load_nonexistent_path_returns_empty() {
-        let path = std::path::Path::new("/tmp/llama-chat-test-mcp-nonexistent.json");
+        let path = std::path::Path::new("/tmp/chatus-test-mcp-nonexistent.json");
         let config = McpConfig::load(path).unwrap();
         assert!(config.mcp_servers.is_empty());
     }

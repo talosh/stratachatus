@@ -1,5 +1,5 @@
 //! Run a built-in web tool directly, with the [web]/[research] settings from
-//! ~/.config/llama-chat/config.toml:
+//! ~/.config/chatus/config.toml:
 //!   cargo run --example webtool -- web_search '{"query":"ratatui"}'
 //!   cargo run --example webtool -- web_fetch '{"url":"https://example.com"}'
 //!   cargo run --example webtool -- research '{"question":"...","backend":"codex"}'
@@ -14,11 +14,11 @@ async fn main() -> anyhow::Result<()> {
     };
     let cfg_path = dirs::config_dir()
         .unwrap_or_default()
-        .join("llama-chat/config.toml");
+        .join("chatus/config.toml");
     let config = AppConfig::load(&cfg_path)?;
     let cache = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("llama-chat");
+        .join("chatus");
     stratachatus::web::init(config.web, config.research, cache);
     let t = std::time::Instant::now();
     let out = stratachatus::web::execute(&tool, &json).await;

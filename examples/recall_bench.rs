@@ -130,14 +130,14 @@ async fn main() {
         embed: EmbeddingClient::new(server, a[3].clone()).with_max_chars(800),
         model: a[3].clone(),
     });
-    // the service's databases: <dir>/<name>/.llama-chat/memory.db, and an empty global one
+    // the service's databases: <dir>/<name>/.chatus/memory.db, and an empty global one
     let open = async |env: &Env, name: &str| {
         let d = dir.join(name);
         std::fs::create_dir_all(&d).unwrap();
         let mut cfg = env.cfg.clone();
         cfg.memory.global_db = Some(d.join("global.db"));
         let svc = MemoryService::open(&cfg, &d).await.unwrap();
-        (svc, d.join(".llama-chat/memory.db"))
+        (svc, d.join(".chatus/memory.db"))
     };
 
     if a[1] == "cases" {

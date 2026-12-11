@@ -5,8 +5,8 @@
 //!
 //! Folders, lowest precedence first (a later one overrides the same name):
 //!   ~/.agents/skills                 shared with other agent tools
-//!   ~/.config/llama-chat/skills      all projects
-//!   <project>/.llama-chat/skills     older location
+//!   ~/.config/chatus/skills      all projects
+//!   <project>/.chatus/skills     older location
 //!   <project>/.claude/skills         written for Claude Code
 //!   <project>/.agents/skills         this project
 //!
@@ -56,8 +56,8 @@ pub fn search_dirs(home: Option<&Path>, config_dir: &Path, project: &Path) -> Ve
     if let Some(h) = home {
         dirs.push(h.join(".agents/skills"));
     }
-    dirs.push(config_dir.join("llama-chat/skills"));
-    dirs.push(project.join(".llama-chat/skills"));
+    dirs.push(config_dir.join("chatus/skills"));
+    dirs.push(project.join(".chatus/skills"));
     dirs.push(project.join(".claude/skills"));
     dirs.push(project.join(".agents/skills"));
     let mut seen = std::collections::HashSet::new();
@@ -422,7 +422,7 @@ mod tests {
         // Project == home: ~/.agents/skills is listed once.
         assert_eq!(search_dirs(Some(home.path()), &cfg, home.path()).len(), 4);
         write(
-            &cfg.join("llama-chat/skills/review/SKILL.md"),
+            &cfg.join("chatus/skills/review/SKILL.md"),
             "---\ndescription: global\n---\nG",
         );
         write(
@@ -435,7 +435,7 @@ mod tests {
         );
         let set = SkillSet::load(dirs);
         assert_eq!(set.skills["review"].description, "project");
-        let section = prompt_section(&set, proj.path(), &cfg.join("llama-chat/skills"));
+        let section = prompt_section(&set, proj.path(), &cfg.join("chatus/skills"));
         assert!(section.starts_with(SECTION_HEADER));
         assert!(
             section.contains("- review: project (.agents/skills/review/SKILL.md)"),

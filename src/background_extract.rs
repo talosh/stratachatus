@@ -4,7 +4,7 @@
 //! /exit used to wait for it with the terminal blocked. Now /exit starts
 //! `chatus --extract-session ID…` in its own session (no terminal, so
 //! closing the window or ssh does not stop it) and returns at once. Output
-//! goes to `~/.cache/llama-chat/extract.log`. A session it cannot finish
+//! goes to `~/.cache/chatus/extract.log`. A session it cannot finish
 //! stays open and the next start in that folder retries it.
 
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ impl Job {
 fn log_path() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("llama-chat")
+        .join("chatus")
         .join("extract.log")
 }
 

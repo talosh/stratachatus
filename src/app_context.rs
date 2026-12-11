@@ -1081,7 +1081,7 @@ mod tests {
 
     #[test]
     fn system_reload_fills_and_empties_the_first_slot() {
-        let global = dirs::config_dir().map(|d| d.join("llama-chat").join("SYSTEM.md"));
+        let global = dirs::config_dir().map(|d| d.join("chatus").join("SYSTEM.md"));
         if global.as_ref().is_some_and(|g| g.exists()) {
             return; // a real global SYSTEM.md would change the expectations
         }

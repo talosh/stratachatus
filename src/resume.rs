@@ -1,7 +1,7 @@
 //! `chatus --continue`: every chat is saved as it goes, and reopened with
 //! exactly the messages the model had, tool calls and results included.
 //!
-//! One file per chat in `<state dir>/llama-chat/chats/<folder>/`, replaced
+//! One file per chat in `<state dir>/chatus/chats/<folder>/`, replaced
 //! whole on each change. A lock file next to it is held while the chat is open,
 //! so that two windows never write to the same one.
 
@@ -85,7 +85,7 @@ impl ChatStore {
     pub fn default_root() -> Option<PathBuf> {
         dirs::state_dir()
             .or_else(dirs::cache_dir)
-            .map(|d| d.join("llama-chat/chats"))
+            .map(|d| d.join("chatus/chats"))
     }
 
     /// Chat files, newest first.

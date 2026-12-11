@@ -306,7 +306,7 @@ impl App {
         let mut conversation = Vec::new();
 
         // Base system prompt: <project>/SYSTEM.md, else
-        // ~/.config/llama-chat/SYSTEM.md, else none (the model starts clean).
+        // ~/.config/chatus/SYSTEM.md, else none (the model starts clean).
         let config_root = dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config"));
         // conversation[0] is always this slot: with no SYSTEM.md it is empty
         // (the model gets no instructions), but it gives every conversation
@@ -328,7 +328,7 @@ impl App {
         let rule_files = [
             project_dir.join("CLAUDE.md"),
             project_dir.join("AGENTS.md"),
-            project_dir.join(".llama-chat/context.md"),
+            project_dir.join(".chatus/context.md"),
         ];
         for path in &rule_files {
             if path.exists()
@@ -4309,7 +4309,7 @@ mod mdc_tests {
 
     #[test]
     fn load_mdc_rules_nonexistent_dir() {
-        let dir = std::path::PathBuf::from("/tmp/llama-chat-test-mdc-nonexistent-xyz");
+        let dir = std::path::PathBuf::from("/tmp/chatus-test-mdc-nonexistent-xyz");
         let rules = load_mdc_rules(&dir);
         assert!(rules.is_empty());
     }

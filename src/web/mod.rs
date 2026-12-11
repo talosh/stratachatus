@@ -62,7 +62,7 @@ pub fn setup() -> &'static Setup {
     SETUP.get_or_init(|| {
         let cache = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("llama-chat");
+            .join("chatus");
         make_setup(WebConfig::default(), ResearchConfig::default(), cache)
     })
 }

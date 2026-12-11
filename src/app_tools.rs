@@ -284,7 +284,7 @@ pub fn project_mcp_notice(
     names.sort();
     Some(format!(
         "{} defines MCP server(s) {}; they were not started (a repository could run any \
-         command this way). To use them, copy them into ~/.config/llama-chat/mcp.json.",
+         command this way). To use them, copy them into ~/.config/chatus/mcp.json.",
         path.display(),
         names
             .iter()

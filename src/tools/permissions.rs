@@ -1,6 +1,6 @@
 //! Saved "always allow" rules, per project.
 //!
-//! They live in <config>/llama-chat/permissions.json, keyed by project path,
+//! They live in <config>/chatus/permissions.json, keyed by project path,
 //! and not inside the project: a cloned repository could otherwise approve its
 //! own commands, and so could the model, which may write project files.
 
@@ -30,9 +30,9 @@ pub struct PermissionManager {
     project: String,
 }
 
-/// <config>/llama-chat/permissions.json
+/// <config>/chatus/permissions.json
 pub fn default_file() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("llama-chat/permissions.json"))
+    dirs::config_dir().map(|d| d.join("chatus/permissions.json"))
 }
 
 fn read_rules(file: &Path) -> Result<RulesFile> {
@@ -147,7 +147,7 @@ impl PermissionManager {
 
 /// Earlier versions kept the rules in the project. They are not read any more.
 pub fn legacy_notice(project_dir: &Path) -> Option<String> {
-    let old = project_dir.join(".llama-chat/permissions.json");
+    let old = project_dir.join(".chatus/permissions.json");
     old.exists().then(|| {
         format!(
             "{} is ignored: permission rules now live in {} (a project must not approve its \
@@ -275,9 +275,9 @@ mod tests {
     #[test]
     fn rules_in_the_project_are_ignored() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir(d.path().join(".llama-chat")).unwrap();
+        std::fs::create_dir(d.path().join(".chatus")).unwrap();
         std::fs::write(
-            d.path().join(".llama-chat/permissions.json"),
+            d.path().join(".chatus/permissions.json"),
             r#"{"allow":["*"]}"#,
         )
         .unwrap();

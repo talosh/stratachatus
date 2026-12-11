@@ -146,7 +146,7 @@ pub struct MemoryConfig {
     /// (query, saved memory) is truncated for its vector only.
     #[serde(default)]
     pub embed_max_chars: usize,
-    /// Global (cross-project) memory DB. Default: <config dir>/llama-chat/memory.db.
+    /// Global (cross-project) memory DB. Default: <config dir>/chatus/memory.db.
     #[serde(default)]
     pub global_db: Option<std::path::PathBuf>,
     /// Seconds /exit and /quit wait for end-of-session extraction to finish.
@@ -521,7 +521,7 @@ accent = "#818cf8"
 
     #[test]
     fn load_nonexistent_path_returns_default() {
-        let path = std::path::Path::new("/tmp/llama-chat-test-config-nonexistent.toml");
+        let path = std::path::Path::new("/tmp/chatus-test-config-nonexistent.toml");
         let config = AppConfig::load(path).unwrap();
         assert!(config.servers.contains_key("local"));
         assert_eq!(config.defaults.model, "llama3:8b");

@@ -2,10 +2,10 @@
 //!
 //! The first of these that exists and is non-empty is used:
 //!   1. `<project>/SYSTEM.md`
-//!   2. `<config dir>/llama-chat/SYSTEM.md`  (~/.config/llama-chat/SYSTEM.md)
+//!   2. `<config dir>/chatus/SYSTEM.md`  (~/.config/chatus/SYSTEM.md)
 //!
 //! With neither, there is no base system prompt: the model starts clean.
-//! Project rules (CLAUDE.md, AGENTS.md, .llama-chat/context.md, .cursor/rules)
+//! Project rules (CLAUDE.md, AGENTS.md, .chatus/context.md, .cursor/rules)
 //! are added separately as system messages either way.
 //!
 //! Placeholders: `{{cwd}}`, `{{date}}` (YYYY-MM-DD, UTC), `{{time}}`
@@ -29,7 +29,7 @@ pub struct Loaded {
 pub fn candidates(project: &Path, config_dir: &Path) -> [PathBuf; 2] {
     [
         project.join(FILE_NAME),
-        config_dir.join("llama-chat").join(FILE_NAME),
+        config_dir.join("chatus").join(FILE_NAME),
     ]
 }
 
@@ -119,7 +119,7 @@ mod tests {
         let project = t.path().join("proj");
         let config = t.path().join("cfg");
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(config.join("llama-chat")).unwrap();
+        std::fs::create_dir_all(config.join("chatus")).unwrap();
         (t, project, config)
     }
 
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn project_overrides_config() {
         let (_t, project, config) = dirs();
-        let global = config.join("llama-chat").join(FILE_NAME);
+        let global = config.join("chatus").join(FILE_NAME);
         std::fs::write(&global, "global {{os}}").unwrap();
         let l = load(&project, &config).unwrap();
         assert_eq!(l.text, format!("global {}", std::env::consts::OS));
@@ -149,7 +149,7 @@ mod tests {
         let (_t, project, config) = dirs();
         std::fs::write(project.join(FILE_NAME), "  \n").unwrap();
         assert!(load(&project, &config).is_none());
-        std::fs::write(config.join("llama-chat").join(FILE_NAME), "g").unwrap();
+        std::fs::write(config.join("chatus").join(FILE_NAME), "g").unwrap();
         assert_eq!(load(&project, &config).unwrap().text, "g");
     }
 

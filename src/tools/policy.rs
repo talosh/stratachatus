@@ -179,10 +179,10 @@ fn protected(project: &Path, path: &Path) -> bool {
         return true;
     };
     let in_config = dirs::config_dir()
-        .and_then(|d| resolve(project, &d.join("llama-chat")))
+        .and_then(|d| resolve(project, &d.join("chatus")))
         .is_some_and(|d| p.starts_with(d));
     let named = |n: &str| p.components().any(|c| c.as_os_str() == n);
-    in_config || named(".git") || named(".llama-chat")
+    in_config || named(".git") || named(".chatus")
 }
 
 #[cfg(test)]
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn files_that_grant_permissions_ask() {
         with_policy(&[], false, |p, _| {
-            for path in [".git/hooks/pre-commit", ".llama-chat/permissions.json"] {
+            for path in [".git/hooks/pre-commit", ".chatus/permissions.json"] {
                 let d = p.decide("write_file", &format!(r#"{{"path":"{path}"}}"#));
                 assert!(matches!(d, Decision::Ask { .. }), "{path}: {d:?}");
             }

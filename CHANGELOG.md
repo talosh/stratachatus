@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.7] - 2026-12-11
+
+### Changed
+- Folders are now named after the program: `~/.config/chatus`,
+  `~/.cache/chatus`, `~/.local/state/chatus` and `<project>/.chatus`.
+- At startup an old `llama-chat` folder (and the project's `.llama-chat`) is
+  moved to the new name, unless the new one already exists.
+
 ## [0.5.6] - 2026-12-11
 
 ### Changed

@@ -35,7 +35,7 @@ pub struct McpServer {
     pub log_path: Option<PathBuf>,
 }
 
-/// Where server logs go: <cache>/llama-chat/mcp/<name>.log
+/// Where server logs go: <cache>/chatus/mcp/<name>.log
 pub fn log_path(name: &str) -> Option<PathBuf> {
     let safe: String = name
         .chars()
@@ -47,7 +47,7 @@ pub fn log_path(name: &str) -> Option<PathBuf> {
             }
         })
         .collect();
-    dirs::cache_dir().map(|d| d.join("llama-chat/mcp").join(format!("{safe}.log")))
+    dirs::cache_dir().map(|d| d.join("chatus/mcp").join(format!("{safe}.log")))
 }
 
 /// Name the model sees: mcp_<server>_<tool>, [A-Za-z0-9_-] only, at most 64

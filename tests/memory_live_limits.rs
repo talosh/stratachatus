@@ -31,7 +31,7 @@ async fn code_dense_turn_archives_with_vectors_under_a_512_token_model() {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(800),
-        // never touch the real ~/.config/llama-chat/memory.db
+        // never touch the real ~/.config/chatus/memory.db
         global_db: Some(tmp.path().join("global.db")),
         ..MemoryConfig::default()
     };

@@ -13,11 +13,11 @@ use crate::api::types::Message;
 use crate::app::{App, ChatEntry};
 use crate::skills::{self, SECTION_HEADER};
 
-/// Where skills for all projects go: ~/.config/llama-chat/skills.
+/// Where skills for all projects go: ~/.config/chatus/skills.
 pub fn skills_user_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("~/.config"))
-        .join("llama-chat/skills")
+        .join("chatus/skills")
 }
 
 fn is_section(m: &Message) -> bool {

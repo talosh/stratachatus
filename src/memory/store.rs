@@ -46,9 +46,9 @@ impl Store {
 pub fn default_paths(project_dir: &Path) -> crate::memory::types::Paths {
     let global = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("llama-chat")
+        .join("chatus")
         .join("memory.db");
-    let project = project_dir.join(".llama-chat").join("memory.db");
+    let project = project_dir.join(".chatus").join("memory.db");
     crate::memory::types::Paths {
         global_db: global,
         project_db: project,
@@ -81,6 +81,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let paths = default_paths(dir.path());
         assert!(paths.project_db.starts_with(dir.path()));
-        assert!(paths.project_db.ends_with(".llama-chat/memory.db"));
+        assert!(paths.project_db.ends_with(".chatus/memory.db"));
     }
 }

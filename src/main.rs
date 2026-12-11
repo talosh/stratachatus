@@ -15,6 +15,7 @@ mod history;
 mod line_edit;
 mod mcp;
 mod memory;
+mod migrate;
 mod resume;
 mod schedule;
 mod skills;
@@ -91,9 +92,13 @@ async fn main() -> Result<()> {
         }
     }
 
+    let project_dir = std::env::current_dir()?;
+    // before anything reads or creates a folder under the new name
+    let moved = migrate::run(&project_dir);
+
     let config_dir = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("~/.config"))
-        .join("llama-chat");
+        .join("chatus");
 
     let config = AppConfig::load(&config_dir.join("config.toml"))?;
     let mcp_config = McpConfig::load(&config_dir.join("mcp.json"))?;
@@ -102,10 +107,9 @@ async fn main() -> Result<()> {
         config.research.clone(),
         dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("llama-chat"),
+            .join("chatus"),
     );
 
-    let project_dir = std::env::current_dir()?;
     if !extract.sessions.is_empty() {
         return background_extract::run(extract, &config, &project_dir).await;
     }
@@ -144,8 +148,10 @@ async fn main() -> Result<()> {
             "No saved chat in this folder yet; this is a new one.".into(),
         ));
     }
+    app.messages
+        .extend(moved.into_iter().map(app::ChatEntry::System));
     app.refresh_context_limit();
-    app.tool_output_dir = dirs::cache_dir().map(|d| d.join("llama-chat/tool-output"));
+    app.tool_output_dir = dirs::cache_dir().map(|d| d.join("chatus/tool-output"));
     app.history = history::InputHistory::with_file(
         config_dir.join("history.jsonl"),
         history::DEFAULT_MAX_ENTRIES,
@@ -242,7 +248,7 @@ async fn main() -> Result<()> {
         ];
         let state = dirs::state_dir()
             .or_else(dirs::cache_dir)
-            .map(|d| d.join("llama-chat/schedule-state.json"));
+            .map(|d| d.join("chatus/schedule-state.json"));
         let sched = crate::schedule::Scheduler::load(files, state, chrono::Local::now());
         if !sched.entries.is_empty() || !sched.errors.is_empty() {
             let next = sched

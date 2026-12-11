@@ -1,6 +1,6 @@
 [package]
 name = "stratachatus"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 description = "chatus: a terminal chat and coding agent for local LLM servers (Strata, llama.cpp, Ollama)"
 license = "MIT"
