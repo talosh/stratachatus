@@ -294,6 +294,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `←` `→`, `Ctrl/Alt+←→`, `Home` `End` | Move by character, word, line start/end (also `Ctrl+B/F/A/E`, `Alt+B/F`) |
 | `Backspace` `Delete`, `Ctrl+W`, `Alt+D`, `Ctrl+U` `Ctrl+K` | Delete char, word back/forward, to line start/end |
 | Paste | Inserted as one block at the cursor (bracketed paste); newlines kept |
+| `Shift+→` / `Shift+←` | Raise / lower the thinking level (`default`, `off`, `low`, `medium`, `high`, `max`; stops at the ends) |
 | `Alt+T` | Cycle the thinking level |
 | `Alt+P` | Toggle the prompt view |
 | Mouse wheel, `PgUp` / `PgDn` | Scroll the chat log; it stays put while new output arrives, until you scroll back to the bottom |

@@ -117,6 +117,11 @@ impl App {
         self.set_thinking_level(next);
     }
 
+    /// Shift+→ / Shift+←.
+    pub fn step_thinking_level(&mut self, up: bool) {
+        self.set_thinking_level(self.thinking_level.step(up));
+    }
+
     pub fn handle_think_command(&mut self, arg: Option<&str>) {
         use crate::thinking::Command;
         match crate::thinking::parse_command(arg) {
@@ -129,7 +134,7 @@ impl App {
                 self.messages.push(ChatEntry::System(format!(
                     "{}{ultra}\n  /think <default|off|low|medium|high|max> — set the level \
                      (sent as reasoning_effort)\n  /think budget <tokens|off> — hard cap on \
-                     thinking tokens\n  Alt+T cycles the level · put \"ultrathink\" in a \
+                     thinking tokens\n  Shift+→/← raise or lower the level, Alt+T cycles it · put \"ultrathink\" in a \
                      message for one max-effort turn\n  Start-up default: [defaults] \
                      reasoning_effort / reasoning_budget_tokens in config.toml",
                     self.thinking_status()

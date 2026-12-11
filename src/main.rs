@@ -517,6 +517,11 @@ async fn main() -> Result<()> {
                             {
                                 app.cycle_thinking_level();
                             }
+                            KeyCode::Left | KeyCode::Right
+                                if key.modifiers == KeyModifiers::SHIFT =>
+                            {
+                                app.step_thinking_level(key.code == KeyCode::Right);
+                            }
                             KeyCode::Char('t' | 'T')
                                 if key.modifiers.contains(KeyModifiers::CONTROL) =>
                             {

@@ -1,5 +1,5 @@
 //! Thinking (reasoning effort) levels, Claude Code style: `/think` to show or
-//! set the level, Alt+T to cycle it, `ultrathink` in a message for one
+//! set the level, Shift+→/← to raise or lower it, Alt+T to cycle it, `ultrathink` in a message for one
 //! max-effort turn. Sent as OpenAI `reasoning_effort` (strata, vLLM, OpenAI);
 //! the optional budget as `reasoning_budget_tokens` (strata, llama.cpp).
 
@@ -63,6 +63,17 @@ impl Level {
         let i = CYCLE.iter().position(|&l| l == self).unwrap_or(0);
         CYCLE[(i + 1) % CYCLE.len()]
     }
+
+    /// One level up or down in the same order, stopping at the ends.
+    pub fn step(self, up: bool) -> Level {
+        let i = CYCLE.iter().position(|&l| l == self).unwrap_or(0);
+        let j = if up {
+            (i + 1).min(CYCLE.len() - 1)
+        } else {
+            i.saturating_sub(1)
+        };
+        CYCLE[j]
+    }
 }
 
 /// `ultrathink` as a word anywhere in the message (Claude Code convention).
@@ -109,6 +120,15 @@ pub fn parse_command(arg: Option<&str>) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_stops_at_both_ends() {
+        assert_eq!(Level::Default.step(false), Level::Default);
+        assert_eq!(Level::Default.step(true), Level::Off);
+        assert_eq!(Level::High.step(true), Level::Max);
+        assert_eq!(Level::Max.step(true), Level::Max);
+        assert_eq!(Level::Max.step(false), Level::High);
+    }
 
     #[test]
     fn levels_round_trip_and_cycle() {
