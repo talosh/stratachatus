@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::app::App;
 use crate::config::theme::Theme;
+use crate::line_edit::TAB_SPACES;
 
 pub const PROMPT: &str = "▸ ";
 
@@ -26,6 +27,8 @@ pub fn layout(buf: &str, cursor: usize, width: usize) -> InputLayout {
     let mut rows = vec![String::new()];
     let mut col = 0usize;
     let mut cur = None;
+    let mut indent = 0;
+    let mut in_indent = true;
 
     for (idx, ch) in text.char_indices() {
         if ch == '\n' {
@@ -34,24 +37,42 @@ pub fn layout(buf: &str, cursor: usize, width: usize) -> InputLayout {
             }
             rows.push(String::new());
             col = 0;
+            indent = 0;
+            in_indent = true;
             continue;
         }
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let mut w = if ch == '\t' {
+            TAB_SPACES.len().min(width)
+        } else {
+            UnicodeWidthChar::width(ch).unwrap_or(0)
+        };
+        if idx >= PROMPT.len() && in_indent {
+            in_indent = matches!(ch, ' ' | '\t');
+            if in_indent {
+                indent = super::wrap_indent(indent + w, width);
+            }
+        }
         if col + w > width && col > 0 {
-            rows.push(String::new());
-            col = 0;
+            col = if in_indent { 0 } else { indent };
+            rows.push(" ".repeat(col));
         }
         if idx == cursor_byte {
             cur = Some((col, rows.len() - 1));
         }
-        rows.last_mut().unwrap().push(ch);
+        let row = rows.last_mut().unwrap();
+        if ch == '\t' {
+            w = w.min(width - col);
+            row.push_str(&TAB_SPACES[..w]);
+        } else {
+            row.push(ch);
+        }
         col += w;
     }
     let cursor = cur.unwrap_or_else(|| {
         // Cursor at the end; a full last row pushes it to a fresh one.
         if col >= width {
-            rows.push(String::new());
-            col = 0;
+            col = if in_indent { 0 } else { indent };
+            rows.push(" ".repeat(col));
         }
         (col, rows.len() - 1)
     });
@@ -184,6 +205,15 @@ mod tests {
         assert_eq!(l.cursor, (2, 1));
         // Cursor before 'd' is at the start of row 1, not past row 0.
         assert_eq!(layout("abcde", 3, 5).cursor, (0, 1));
+    }
+
+    #[test]
+    fn tab_indented_input_wraps_with_the_cursor_in_the_text_column() {
+        let pasted = crate::line_edit::clean_paste("\tabcdefghijk\nnext");
+        let l = layout(&pasted, 8, 10);
+        assert_eq!(l.rows, ["▸     abcd", "    efghij", "    k", "next"]);
+        assert_eq!(l.cursor, (4, 1));
+        assert_eq!(layout("\tabcdefghij", 11, 10).cursor, (4, 2));
     }
 
     #[test]

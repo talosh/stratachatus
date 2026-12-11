@@ -3,9 +3,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, ChatEntry};
+use crate::app::{App, ChatEntry, trim_message};
 use crate::config::theme::Theme;
+use crate::line_edit::TAB_SPACES;
 
 const THINKING_HEADER: &str = "Reasoning";
 /// Left gutter of a reasoning line; every wrapped row gets it.
@@ -44,7 +46,7 @@ fn thinking_block<'a>(
     let text = Style::default()
         .fg(theme.thinking_text)
         .add_modifier(Modifier::ITALIC);
-    let body_width = (width as usize).saturating_sub(THINK_GUTTER.len()).max(10);
+    let body_width = (width as usize).saturating_sub(THINK_GUTTER.width());
     if let ThinkState::Done(true) = state {
         let preview = get_collapsed_preview(content.trim(), body_width.saturating_sub(16));
         lines.push(Line::from(vec![
@@ -76,19 +78,15 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for raw in text.split('\n') {
-        let line: String = raw.replace('\t', "    ").replace('\r', "");
+        let line = raw.replace('\t', TAB_SPACES).replace('\r', "");
         let lead = line.chars().take_while(|c| *c == ' ').count();
-        // Continuation rows of a list item hang under its text, not its marker.
-        let hang = lead + list_marker_width(&line[lead..]);
-        let indent = if hang * 2 > width {
-            String::new()
-        } else {
-            " ".repeat(hang)
-        };
-        let mut row = " ".repeat(lead.min(width / 2));
+        let body = &line[lead..];
+        let mut row = " ".repeat(super::wrap_indent(lead, width));
+        // Keep the list marker's hanging indent when there is room for it.
+        let indent = " ".repeat(super::wrap_indent(lead + list_marker_width(body), width));
         let mut row_w = row.len();
         let mut fresh = true; // nothing but indentation in `row` yet
-        for word in line.trim_start_matches(' ').split(' ') {
+        for word in body.split(' ') {
             let word_w: usize = word.chars().map(w).sum();
             let sep = usize::from(!fresh);
             if !fresh && row_w + sep + word_w > width {
@@ -148,16 +146,12 @@ fn labelled_block<'a>(
     style: Style,
     width: u16,
 ) {
-    use unicode_width::UnicodeWidthStr;
     let width = width as usize;
     let label_w = label.content.width();
     // A label too wide for the screen gives up its column.
     let pad = if label_w * 2 > width { 2 } else { label_w };
     let mut label = Some(label);
-    for row in wrap_text(
-        text.trim_end_matches('\n'),
-        width.saturating_sub(pad).max(10),
-    ) {
+    for row in wrap_text(text.trim_end_matches('\n'), width.saturating_sub(pad)) {
         match label.take() {
             Some(l) if pad == label_w => lines.push(Line::from(vec![l, Span::styled(row, style)])),
             Some(l) => {
@@ -363,7 +357,7 @@ fn btw_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
 /// Pinned under everything else: running subagents, the /btw panel, then
 /// messages not sent yet (Alt+Enter ones go into the next request, queued
 /// ones after the model is done).
-fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
+fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme, width: u16) {
     subagent_status_lines(lines, app, theme);
     btw_lines(lines, app, theme);
     if app.steer_input.is_empty() && app.queued_input.is_empty() {
@@ -382,13 +376,13 @@ fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
     ];
     for (items, tag) in groups {
         for item in items.iter() {
-            for (i, l) in item.lines().enumerate() {
-                let head = if i == 0 { tag } else { "" };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{head:>14}"), label),
-                    Span::styled(l.to_string(), text),
-                ]));
-            }
+            labelled_block(
+                lines,
+                Span::styled(format!("{tag:>14}"), label),
+                item,
+                text,
+                width,
+            );
         }
     }
 }
@@ -429,6 +423,8 @@ fn get_collapsed_preview(content: &str, max_len: usize) -> String {
 #[cfg(not(tarpaulin_include))]
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
+    let width = area.width as usize;
+    let muted = Style::default().fg(theme.muted);
 
     if app.show_prompt {
         lines.push(Line::from(Span::styled(
@@ -540,10 +536,11 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                     format_tool_command(name, command)
                 };
                 for cmd_line in display.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {cmd_line}"),
-                        Style::default().fg(theme.muted),
-                    )));
+                    lines.extend(
+                        wrap_text(&format!("  {cmd_line}"), width)
+                            .into_iter()
+                            .map(|row| Line::from(Span::styled(row, muted))),
+                    );
                 }
             }
             ChatEntry::ToolOutput(text) => {
@@ -556,10 +553,11 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                     &output_lines[..]
                 };
                 for output_line in display_lines {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {output_line}"),
-                        Style::default().fg(theme.muted),
-                    )));
+                    lines.extend(
+                        wrap_text(&format!("  {output_line}"), width)
+                            .into_iter()
+                            .map(|row| Line::from(Span::styled(row, muted))),
+                    );
                 }
                 if truncated {
                     lines.push(Line::from(Span::styled(
@@ -665,10 +663,11 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         let mut tail: Vec<&str> = app.tool_output_buffer.lines().rev().take(TAIL).collect();
         tail.reverse();
         for line in tail {
-            lines.push(Line::from(Span::styled(
-                line,
-                Style::default().fg(theme.muted),
-            )));
+            lines.extend(
+                wrap_text(line, width)
+                    .into_iter()
+                    .map(|row| Line::from(Span::styled(row, muted))),
+            );
         }
     }
 
@@ -716,21 +715,22 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         }
 
         // Render assistant text (combined non-think content)
-        if !combined_text.trim().is_empty() {
+        let combined_text = trim_message(&combined_text);
+        if !combined_text.is_empty() {
             labelled_block(
                 &mut lines,
                 Span::styled(
                     format!("{}: ", app.active_model),
                     Style::default().fg(theme.assistant_text),
                 ),
-                &combined_text,
+                combined_text,
                 Style::default().fg(theme.fg),
                 area.width,
             );
         }
     }
 
-    pending_lines(&mut lines, app, theme);
+    pending_lines(&mut lines, app, theme, area.width);
 
     let visible_height = area.height.saturating_sub(2) as usize;
 
@@ -918,6 +918,61 @@ mod tests {
         assert_eq!(
             wrap_text("  indented line here", 10),
             ["  indented", "  line", "  here"]
+        );
+    }
+
+    #[test]
+    fn deep_tab_indentation_is_shortened_on_every_row() {
+        assert_eq!(
+            wrap_text("\t\tabcd efgh ijkl", 8),
+            ["    abcd", "    efgh", "    ijkl"]
+        );
+        assert_eq!(wrap_text("\t日本語", 2), ["日", "本", "語"]);
+    }
+
+    #[test]
+    fn tab_indented_reply_wraps_identically_before_and_after_completion() {
+        let mut app = test_app();
+        app.active_model = "m".into();
+        app.streaming_buffer = "\n\tabcd efgh ijkl".into();
+
+        let expected = ["m:     abcd", "       efgh", "       ijkl"];
+        let streaming = render(&app, 11, 10);
+        assert!(
+            streaming.lines().skip(1).take(3).eq(expected),
+            "{streaming}"
+        );
+
+        app.handle_stream_event(crate::api::client::StreamEvent::Done);
+        let complete = render(&app, 11, 10);
+        assert!(complete.lines().skip(1).take(3).eq(expected), "{complete}");
+    }
+
+    #[test]
+    fn tab_indented_tool_output_retains_its_indent_when_wrapped() {
+        let mut app = test_app();
+        app.tool_output_buffer = "\tabcd efgh ijkl".into();
+        let streaming = render(&app, 12, 10);
+        assert!(
+            streaming
+                .lines()
+                .skip(1)
+                .take(3)
+                .eq(["    abcd", "    efgh", "    ijkl"]),
+            "{streaming}"
+        );
+
+        app.tool_output_buffer.clear();
+        app.messages
+            .push(ChatEntry::ToolOutput("\tabcd efgh ijkl".into()));
+        let complete = render(&app, 12, 10);
+        assert!(
+            complete
+                .lines()
+                .skip(1)
+                .take(3)
+                .eq(["      abcd", "      efgh", "      ijkl"]),
+            "{complete}"
         );
     }
 

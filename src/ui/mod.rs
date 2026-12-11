@@ -12,6 +12,11 @@ use ratatui::style::Style;
 use crate::app::App;
 use crate::config::theme::Theme;
 
+fn wrap_indent(indent: usize, width: usize) -> usize {
+    // Leave room for text, including double-width characters.
+    indent.min(width / 2).min(width.saturating_sub(2))
+}
+
 #[cfg(not(tarpaulin_include))]
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     let main = f.area();

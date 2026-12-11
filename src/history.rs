@@ -60,7 +60,7 @@ impl InputHistory {
     pub fn push(&mut self, input: &str) {
         self.pos = None;
         self.draft.clear();
-        let input = input.trim();
+        let input = input.trim_end();
         if input.is_empty() || self.entries.last().is_some_and(|l| l == input) {
             return;
         }

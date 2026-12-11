@@ -24,6 +24,13 @@ use crate::tools::permissions::PermissionManager;
 use crate::tools::policy::Decision;
 use crate::tools::shell::ShellTool;
 
+/// Trim surrounding whitespace while keeping the first content line's indent.
+pub(crate) fn trim_message(text: &str) -> &str {
+    let text = text.trim_end();
+    let leading = &text[..text.len() - text.trim_start().len()];
+    &text[leading.rfind('\n').map_or(0, |i| i + 1)..]
+}
+
 /// Sends events that belong to one turn.
 #[derive(Clone)]
 struct TurnTx {
@@ -635,10 +642,16 @@ impl App {
     }
 
     pub fn submit_message(&mut self) {
-        let input = self.input_buffer.trim().to_string();
+        let input = trim_message(&self.input_buffer);
         if input.is_empty() {
             return;
         }
+        let command = input.trim_start();
+        let input = if command.starts_with('/') {
+            command.to_string()
+        } else {
+            input.to_string()
+        };
         self.input_buffer.clear();
         self.scroll_top = None;
         self.input_cursor = 0;
@@ -1348,15 +1361,16 @@ impl App {
     /// Alt+Enter: while the model works, the message goes into its very next
     /// request; otherwise the same as Enter.
     pub fn send_now(&mut self) {
-        let input = self.input_buffer.trim().to_string();
+        let input = trim_message(&self.input_buffer);
         if input.is_empty()
-            || input.starts_with('/')
+            || input.trim_start().starts_with('/')
             || !self.busy()
             || self.compaction_blocks_input()
         {
             self.submit_message();
             return;
         }
+        let input = input.to_string();
         self.input_buffer.clear();
         self.input_cursor = 0;
         self.scroll_top = None;
@@ -1664,7 +1678,7 @@ impl App {
                         let thinking = &remaining[..think_end];
                         if !thinking.trim().is_empty() {
                             self.messages.push(ChatEntry::Thinking {
-                                content: thinking.trim().to_string(),
+                                content: trim_message(thinking).to_string(),
                                 collapsed: false,
                             });
                         }
@@ -1673,7 +1687,7 @@ impl App {
                         // Unclosed think tag — treat rest as thinking
                         if !remaining.trim().is_empty() {
                             self.messages.push(ChatEntry::Thinking {
-                                content: remaining.trim().to_string(),
+                                content: trim_message(remaining).to_string(),
                                 collapsed: false,
                             });
                         }
@@ -1686,8 +1700,9 @@ impl App {
             }
 
             if !assistant_content.trim().is_empty() {
-                self.messages
-                    .push(ChatEntry::Assistant(assistant_content.trim().to_string()));
+                self.messages.push(ChatEntry::Assistant(
+                    trim_message(&assistant_content).to_string(),
+                ));
             }
 
             // Reasoning that arrived in its own field (strata, llama.cpp) goes
@@ -1697,7 +1712,7 @@ impl App {
             let (content, archived) = if reasoning.is_empty() {
                 (text.clone(), text)
             } else {
-                let visible = assistant_content.trim().to_string();
+                let visible = trim_message(&assistant_content).to_string();
                 (visible.clone(), visible)
             };
             reply_content = Some(content);
@@ -2769,6 +2784,17 @@ mod app_tests {
         app.input_buffer = "".into();
         app.submit_message();
         assert!(app.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn submitting_pasted_text_keeps_first_line_indentation() {
+        let mut app = test_app();
+        app.paste(" \n\tabcd efgh ijkl");
+        app.submit_message();
+
+        let text = "    abcd efgh ijkl";
+        assert!(matches!(app.messages.first(), Some(ChatEntry::User(input)) if input == text));
+        assert_eq!(app.history.entries(), [text]);
     }
 
     #[test]

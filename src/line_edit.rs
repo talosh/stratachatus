@@ -6,6 +6,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+pub(crate) const TAB_SPACES: &str = "    ";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditOp {
     Insert(char),
@@ -161,7 +163,7 @@ pub fn clean_paste(text: &str) -> String {
     for ch in text.chars() {
         match ch {
             '\n' => out.push('\n'),
-            '\t' => out.push_str("    "),
+            '\t' => out.push_str(TAB_SPACES),
             c if c.is_control() => {}
             c => out.push(c),
         }

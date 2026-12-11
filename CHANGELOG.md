@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.10] - 2026-12-11
 
+### Added
+
+- Optional `contrib/agents-mcp.py` server for checking Claude Code and Codex
+  usage and delegating tasks to Codex.
+
 ### Changed
 
 - Manual and threshold-based context compaction can run while tools are
@@ -14,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Terminal bells are muted. Light themes use a deeper green for success
   indicators. The automatic theme uses the terminal profile's foreground and
   background for ordinary text, and an ANSI preset uses its accent colors.
+
+### Fixed
+
+- Long tab-indented lines retain their indentation when wrapped in the
+  composer, chat messages, and tool output.
 
 ## [0.5.9] - 2026-12-11
 
