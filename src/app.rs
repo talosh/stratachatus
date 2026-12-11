@@ -147,6 +147,7 @@ pub struct App {
     /// after it are estimated.
     pub usage_conv_len: usize,
     pub compaction: Option<crate::app_context::Compaction>,
+    pub(crate) compact_seq: u64,
     /// Set by a compaction, cleared by the next model reply: no automatic
     /// compaction twice in a row.
     pub compacted_since_reply: bool,
@@ -446,6 +447,7 @@ impl App {
             context_used: None,
             usage_conv_len: 0,
             compaction: None,
+            compact_seq: 0,
             compacted_since_reply: false,
             last_compact_after: None,
             last_summary: None,
@@ -646,7 +648,7 @@ impl App {
             self.handle_slash_command(&input);
             return;
         }
-        if self.compaction.is_some() {
+        if self.compaction_blocks_input() {
             self.set_input(input);
             self.messages.push(ChatEntry::System(
                 "Context compaction in progress — your message is kept in the input line. \
@@ -884,9 +886,6 @@ impl App {
                 self.last_token_usage = None;
                 self.usage_conv_len = 0;
                 self.last_compact_after = None;
-                if let Some(c) = self.compaction.take() {
-                    c.task.abort();
-                }
                 self.messages
                     .push(ChatEntry::System("Conversation cleared.".into()));
                 self.skills.reload_if_changed();
@@ -921,18 +920,11 @@ impl App {
                 self.messages.push(ChatEntry::Styled(report));
             }
             "/compact" => {
-                if self.busy() {
-                    self.messages.push(ChatEntry::System(
-                        "Busy: wait for the current reply/tool calls to finish, then /compact."
-                            .into(),
-                    ));
-                } else {
-                    self.start_compaction(
-                        crate::app_context::CompactReason::Manual,
-                        arg.map(str::to_string),
-                        false,
-                    );
-                }
+                self.start_compaction(
+                    crate::app_context::CompactReason::Manual,
+                    arg.map(str::to_string),
+                    false,
+                );
             }
             "/think" | "/effort" => {
                 self.handle_think_command(arg);
@@ -1268,6 +1260,7 @@ impl App {
     /// Stop the work in progress, if any, and leave the conversation valid.
     /// What was already shown of the reply is kept.
     pub fn stop_turn(&mut self) {
+        self.compaction = None;
         self.turn += 1;
         self.turn_tasks.abort_all();
         while self.turn_tasks.try_join_next().is_some() {}
@@ -1356,7 +1349,11 @@ impl App {
     /// request; otherwise the same as Enter.
     pub fn send_now(&mut self) {
         let input = self.input_buffer.trim().to_string();
-        if input.is_empty() || input.starts_with('/') || !self.busy() || self.compaction.is_some() {
+        if input.is_empty()
+            || input.starts_with('/')
+            || !self.busy()
+            || self.compaction_blocks_input()
+        {
             self.submit_message();
             return;
         }
@@ -1380,7 +1377,7 @@ impl App {
     /// Queued messages go into the model's next request instead of waiting
     /// for the turn to end, as if sent with Alt+Enter.
     pub fn promote_queued(&mut self) {
-        if self.busy() && self.compaction.is_none() {
+        if self.busy() && !self.compaction_blocks_input() {
             self.steer_input.append(&mut self.queued_input);
         }
     }

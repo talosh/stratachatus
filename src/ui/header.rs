@@ -33,7 +33,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     // Line 1: model, server, health, memory
     let mut line1_spans = vec![
         Span::styled("Model: ", Style::default().fg(theme.muted)),
-        Span::styled(&app.active_model, Style::default().fg(theme.tool_ok)),
+        Span::styled(&app.active_model, Style::default().fg(theme.fg)),
         Span::styled("  Server: ", Style::default().fg(theme.muted)),
         Span::styled(&app.active_server_name, Style::default().fg(theme.fg)),
         Span::styled("  Status: ", Style::default().fg(theme.muted)),

@@ -51,6 +51,27 @@ pub fn head_len(conv: &[Message]) -> usize {
     conv.iter().take_while(|m| m.role == "system").count()
 }
 
+/// Prefix suitable for a separate model request while a tool batch is open.
+pub fn complete_prefix(conv: &[Message]) -> &[Message] {
+    if let Some((i, calls)) = conv.iter().enumerate().rev().find_map(|(i, msg)| {
+        msg.tool_calls
+            .as_ref()
+            .filter(|calls| msg.role == "assistant" && !calls.is_empty())
+            .map(|calls| (i, calls))
+    }) {
+        let results = &conv[i + 1..];
+        if !calls.iter().all(|call| {
+            results
+                .iter()
+                .take_while(|msg| msg.role == "tool")
+                .any(|msg| msg.tool_call_id.as_ref() == Some(&call.id))
+        }) {
+            return &conv[..i];
+        }
+    }
+    conv
+}
+
 /// Per-turn recalled-memory block injected by the memory service.
 pub fn is_memory_block(m: &Message) -> bool {
     m.role == "system"

@@ -57,6 +57,32 @@ Usage: chatus [options]
 
 Type / in the chat for its commands.";
 
+/// BEL can trigger sound or flash the screen, depending on the terminal.
+struct QuietTerminal<W>(W);
+
+impl<W: io::Write> io::Write for QuietTerminal<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match buf.iter().position(|&byte| byte == b'\x07') {
+            Some(0) => Ok(1),
+            Some(end) => self.0.write(&buf[..end]),
+            None => self.0.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[test]
+fn terminal_output_suppresses_bells() {
+    use io::Write;
+
+    let mut writer = QuietTerminal(Vec::new());
+    writer.write_all(b"\x07text\x07\x07\x1b[0m\x07").unwrap();
+    assert_eq!(writer.0, b"text\x1b[0m");
+}
+
 #[cfg(not(tarpaulin_include))]
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -309,7 +335,7 @@ async fn main() -> Result<()> {
     }
     let (theme, mut startup_input) = ui::terminal_colors::resolve(&app.config.theme, &mut stdout);
     app.theme = theme;
-    let backend = CrosstermBackend::new(stdout);
+    let backend = CrosstermBackend::new(QuietTerminal(stdout));
     let mut terminal = Terminal::new(backend)?;
 
     // Terminal input is read with crossterm's *blocking* poll/read, so it runs on a
@@ -603,9 +629,9 @@ async fn main() -> Result<()> {
                 ev @ (AppEvent::McpConnected { .. } | AppEvent::McpError { .. }) => {
                     app.handle_mcp_event(ev, true).await;
                 }
-                AppEvent::CompactDone(outcome) => {
+                AppEvent::CompactDone { id, outcome } => {
                     app.last_activity = std::time::Instant::now();
-                    app.finish_compaction(outcome);
+                    app.finish_compaction(id, outcome);
                 }
                 AppEvent::CacheWarmed {
                     kind,

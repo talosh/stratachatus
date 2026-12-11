@@ -40,16 +40,23 @@ impl CompactReason {
 
 /// A compaction in flight.
 pub struct Compaction {
-    pub task: tokio::task::JoinHandle<()>,
-    pub reason: CompactReason,
+    task: tokio::task::JoinHandle<()>,
+    id: u64,
+    reason: CompactReason,
+    during_tool_wait: bool,
     /// Send the pending request (user message / tool results) once done.
-    pub resume: bool,
-    pub started: Instant,
-    pub before_tokens: u64,
-    /// Conversation length when started; a mismatch at the end (e.g. /clear)
-    /// discards the result.
-    pub conv_len: usize,
-    pub cut: usize,
+    resume: bool,
+    warm_after: bool,
+    started: Instant,
+    before_tokens: u64,
+    snapshot: Vec<Message>,
+    cut: usize,
+}
+
+impl Drop for Compaction {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// Outcome of the summary request.
@@ -294,27 +301,43 @@ impl App {
 
     /// Whether an automatic compaction would summarise enough to pay off.
     fn worth_compacting(&self) -> bool {
-        compact::split_point(&self.conversation, self.config.context.keep_recent_tokens)
-            .is_some_and(|cut| {
-                compact::summarisable_tokens(&self.conversation, cut)
-                    >= self.config.context.compact_min_tokens
-            })
+        let snapshot = compact::complete_prefix(&self.conversation);
+        compact::split_point(snapshot, self.config.context.keep_recent_tokens).is_some_and(|cut| {
+            compact::summarisable_tokens(snapshot, cut) >= self.config.context.compact_min_tokens
+        })
+    }
+
+    fn waiting_for_tools(&self) -> bool {
+        self.busy()
+            && !self.waiting_for_response
+            && compact::complete_prefix(&self.conversation).len() < self.conversation.len()
+    }
+
+    pub(crate) fn compaction_blocks_input(&self) -> bool {
+        self.compaction
+            .as_ref()
+            .is_some_and(|job| !job.during_tool_wait)
     }
 
     /// Send the next main-conversation request, compacting first when the
     /// context has reached the threshold. Every automatic continuation (user
     /// message, tool results, background results) goes through here.
     pub fn request_next(&mut self) {
-        if self.compaction.is_some() {
-            return; // resumes when the compaction finishes
+        if let Some(job) = &mut self.compaction {
+            job.resume = true;
+            return;
         }
         if self.should_auto_compact() {
             self.start_compaction(CompactReason::Threshold, None, true);
         } else {
-            self.inject_scheduled();
-            self.inject_steer();
-            self.start_streaming();
+            self.send_next_request();
         }
+    }
+
+    fn send_next_request(&mut self) {
+        self.inject_scheduled();
+        self.inject_steer();
+        self.start_streaming();
     }
 
     /// Start summarising older context. Returns false if there is nothing to
@@ -326,10 +349,25 @@ impl App {
         resume: bool,
     ) -> bool {
         if self.compaction.is_some() {
+            if reason == CompactReason::Manual {
+                self.messages.push(ChatEntry::System(
+                    "Context compaction is already running.".into(),
+                ));
+            }
+            return false;
+        }
+        let during_tool_wait = !resume && self.waiting_for_tools();
+        if !resume && self.busy() && !during_tool_wait {
+            if reason == CompactReason::Manual {
+                self.messages.push(ChatEntry::System(
+                    "Wait for the model to finish its reply or start a tool, then /compact.".into(),
+                ));
+            }
             return false;
         }
         let cfg = self.config.context.clone();
-        let Some(cut) = compact::split_point(&self.conversation, cfg.keep_recent_tokens) else {
+        let snapshot = compact::complete_prefix(&self.conversation);
+        let Some(cut) = compact::split_point(snapshot, cfg.keep_recent_tokens) else {
             if reason == CompactReason::Manual {
                 self.messages.push(ChatEntry::System(
                     "Nothing to compact: the conversation already fits in the kept recent part."
@@ -337,7 +375,7 @@ impl App {
                 ));
             }
             if resume {
-                self.start_streaming();
+                self.send_next_request();
             }
             return false;
         };
@@ -357,29 +395,36 @@ impl App {
         self.messages.push(ChatEntry::System(format!(
             "Compacting context{why}. Summarising {} older messages, keeping {} recent ones \
              (Ctrl+C cancels)…",
-            cut - compact::head_len(&self.conversation),
+            cut - compact::head_len(snapshot),
             self.conversation.len() - cut
         )));
 
         let mut request = self.build_request(
-            compact::summary_request(&self.conversation, focus.as_deref()),
+            compact::summary_request(snapshot, focus.as_deref()),
             Some(cfg.summary_max_tokens),
         );
         request.chat_template_kwargs =
             (!cfg.summary_thinking).then(|| serde_json::json!({ "enable_thinking": false }));
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
+        self.compact_seq += 1;
+        let id = self.compact_seq;
         let task = tokio::spawn(async move {
             let outcome = run_summary(client, request).await;
-            let _ = tx.send(AppEvent::CompactDone(outcome));
+            let _ = tx.send(AppEvent::CompactDone { id, outcome });
         });
         self.compaction = Some(Compaction {
             task,
+            id,
             reason,
+            during_tool_wait,
             resume,
+            warm_after: reason == CompactReason::Idle
+                && cfg.warm_after_idle_compact
+                && !self.bg_tasks.has_running_tasks(),
             started: Instant::now(),
             before_tokens: before,
-            conv_len: self.conversation.len(),
+            snapshot: snapshot.to_vec(),
             cut,
         });
         true
@@ -387,24 +432,42 @@ impl App {
 
     pub fn cancel_compaction(&mut self) {
         if let Some(c) = self.compaction.take() {
-            c.task.abort();
-            self.turn_busy = false;
-            self.unqueue_input();
             // Do not retry automatically until the model has replied again.
             self.compacted_since_reply = true;
-            self.messages.push(ChatEntry::System(
-                "Compaction cancelled; context unchanged. The pending request was not sent.".into(),
-            ));
+            if c.during_tool_wait {
+                self.messages.push(ChatEntry::System(
+                    "Compaction cancelled; context unchanged.".into(),
+                ));
+                if c.resume {
+                    self.send_next_request();
+                }
+            } else {
+                self.turn_busy = false;
+                self.unqueue_input();
+                self.messages.push(ChatEntry::System(
+                    "Compaction cancelled; context unchanged. The pending request was not sent."
+                        .into(),
+                ));
+            }
         }
     }
 
-    pub fn finish_compaction(&mut self, outcome: CompactOutcome) {
-        let Some(job) = self.compaction.take() else {
-            return; // cancelled
-        };
-        self.turn_busy = false; // start_streaming sets it again
+    pub fn finish_compaction(&mut self, id: u64, outcome: CompactOutcome) {
+        if self.compaction.as_ref().is_none_or(|job| job.id != id) {
+            return;
+        }
+        let job = self.compaction.take().unwrap();
         // No retry loop: the next automatic attempt waits for a model reply.
         self.compacted_since_reply = true;
+        let applied = self.apply_compaction(&job, outcome);
+        if job.resume {
+            self.send_next_request();
+        } else if applied && job.warm_after {
+            self.warm_cache();
+        }
+    }
+
+    fn apply_compaction(&mut self, job: &Compaction, outcome: CompactOutcome) -> bool {
         let secs = job.started.elapsed().as_secs_f64();
 
         let summary = match outcome.result {
@@ -413,13 +476,10 @@ impl App {
                 self.messages.push(ChatEntry::System(format!(
                     "Compaction failed: {e}. Context unchanged."
                 )));
-                if job.resume {
-                    self.start_streaming();
-                }
-                return;
+                return false;
             }
         };
-        if summary.is_empty() || self.conversation.len() != job.conv_len {
+        if summary.is_empty() || !self.conversation.starts_with(&job.snapshot) {
             let why = if summary.is_empty() {
                 "the model returned no summary text"
             } else {
@@ -428,10 +488,7 @@ impl App {
             self.messages.push(ChatEntry::System(format!(
                 "Compaction discarded: {why}. Context unchanged."
             )));
-            if job.resume && self.conversation.len() == job.conv_len {
-                self.start_streaming();
-            }
-            return;
+            return false;
         }
 
         self.last_summary = Some(summary.clone());
@@ -458,11 +515,7 @@ impl App {
             short(summary_tokens),
         )));
 
-        if job.resume {
-            self.start_streaming();
-        } else if job.reason == CompactReason::Idle && self.config.context.warm_after_idle_compact {
-            self.warm_cache();
-        }
+        true
     }
 
     /// Current todo list as text for the summary message (it lives outside
@@ -591,12 +644,22 @@ impl App {
 
     /// Called periodically; compacts when the session has been idle long enough.
     pub fn maybe_idle_compact(&mut self) {
+        if self.compaction.is_some() {
+            return;
+        }
+        let detached_tools = !self.busy() && self.bg_tasks.has_running_tasks();
+        let foreground_tools = self.waiting_for_tools()
+            && self.pending_permission.is_none()
+            && self.subagents_pending == 0;
+        if (foreground_tools || detached_tools) && self.should_auto_compact() {
+            self.start_compaction(CompactReason::Threshold, None, false);
+            return;
+        }
+
         let cfg = &self.config.context;
         if cfg.idle_compact_secs == 0
-            || self.compaction.is_some()
             || self.compacted_since_reply
             || self.busy()
-            || self.bg_tasks.has_running_tasks()
             || self.last_activity.elapsed().as_secs() < cfg.idle_compact_secs
             || self.estimate_prompt_tokens() < cfg.idle_compact_min_tokens
             || !self.worth_compacting()
@@ -912,6 +975,33 @@ mod tests {
         app
     }
 
+    fn app_waiting_for_tool() -> App {
+        use crate::api::types::{FunctionCall, ToolCall};
+
+        let mut app = long_app();
+        push(&mut app, "assistant", 0);
+        app.conversation.last_mut().unwrap().tool_calls = Some(vec![ToolCall {
+            id: "call-1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "shell".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        app.turn_busy = true;
+        app
+    }
+
+    fn finish_summary(app: &mut App, result: Result<&str, &str>) {
+        app.finish_compaction(
+            app.compact_seq,
+            CompactOutcome {
+                result: result.map(str::to_owned).map_err(str::to_owned),
+                usage: None,
+            },
+        );
+    }
+
     #[test]
     fn huge_tool_output_is_capped_and_saved() {
         let dir = tempfile::tempdir().unwrap();
@@ -1003,10 +1093,7 @@ mod tests {
         let head = compact::head_len(&app.conversation);
         let last = app.conversation.last().unwrap().content.clone();
         assert!(app.start_compaction(CompactReason::Manual, None, false));
-        app.finish_compaction(CompactOutcome {
-            result: Ok("<think>plan</think>THE SUMMARY".into()),
-            usage: None,
-        });
+        finish_summary(&mut app, Ok("<think>plan</think>THE SUMMARY"));
         assert!(app.compaction.is_none());
         let s = app.conversation[head].content.as_deref().unwrap();
         assert!(s.contains("THE SUMMARY") && !s.contains("plan"));
@@ -1021,16 +1108,10 @@ mod tests {
     async fn failed_or_empty_summary_leaves_context() {
         let mut app = long_app();
         let before = app.conversation.len();
-        for result in [
-            Err("boom".to_string()),
-            Ok("<think>only thoughts</think>".to_string()),
-        ] {
+        for result in [Err("boom"), Ok("<think>only thoughts</think>")] {
             app.compacted_since_reply = false;
             assert!(app.start_compaction(CompactReason::Manual, None, false));
-            app.finish_compaction(CompactOutcome {
-                result,
-                usage: None,
-            });
+            finish_summary(&mut app, result);
             assert_eq!(app.conversation.len(), before);
         }
     }
@@ -1043,10 +1124,7 @@ mod tests {
         app.cancel_compaction();
         assert!(app.compaction.is_none());
         // A late result is ignored.
-        app.finish_compaction(CompactOutcome {
-            result: Ok("late".into()),
-            usage: None,
-        });
+        finish_summary(&mut app, Ok("late"));
         assert_eq!(app.conversation.len(), before);
     }
 
@@ -1059,6 +1137,117 @@ mod tests {
         app.submit_message();
         assert_eq!(app.conversation.len(), before);
         assert_eq!(app.input_buffer, "next question");
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_can_finish_before_the_tool() {
+        let mut app = app_waiting_for_tool();
+        let tool_call = app.conversation.last().unwrap().clone();
+        app.set_input("/compact focus on tests".into());
+        app.submit_message();
+        let job = app.compaction.as_ref().unwrap();
+        assert!(job.during_tool_wait);
+        assert!(!job.snapshot.contains(&tool_call));
+
+        finish_summary(&mut app, Ok("summary"));
+        assert_eq!(app.last_summary.as_deref(), Some("summary"));
+        assert_eq!(app.conversation.last(), Some(&tool_call));
+        assert!(app.busy());
+        assert!(!app.waiting_for_response);
+
+        app.handle_tool_result("call-1".into(), "done".into(), true);
+        assert!(app.waiting_for_response);
+        assert_eq!(app.conversation[app.conversation.len() - 2], tool_call);
+        assert_eq!(
+            app.conversation.last().unwrap().tool_call_id.as_deref(),
+            Some("call-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn threshold_compaction_keeps_a_tool_result_that_arrives_first() {
+        let mut app = app_waiting_for_tool();
+        app.maybe_idle_compact();
+        assert_eq!(
+            app.compaction.as_ref().unwrap().reason,
+            CompactReason::Threshold
+        );
+        app.set_input("use this output".into());
+        app.send_now();
+        app.handle_tool_result("call-1".into(), "done".into(), true);
+        assert!(!app.waiting_for_response);
+        let tool_round = app.conversation[app.conversation.len() - 2..].to_vec();
+
+        finish_summary(&mut app, Ok("summary"));
+        assert!(app.waiting_for_response);
+        assert_eq!(app.turn_tasks.len(), 1);
+        let n = app.conversation.len();
+        assert_eq!(app.conversation[n - 3..n - 1], tool_round);
+        assert_eq!(
+            app.conversation[n - 1].content.as_deref(),
+            Some("use this output")
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_continuation_runs_after_overlap_fails_or_is_cancelled() {
+        for cancel in [false, true] {
+            let mut app = app_waiting_for_tool();
+            assert!(app.start_compaction(CompactReason::Manual, None, false));
+            app.handle_tool_result("call-1".into(), "done".into(), true);
+            let conversation = app.conversation.clone();
+
+            if cancel {
+                app.cancel_compaction();
+                finish_summary(&mut app, Ok("late summary"));
+            } else {
+                finish_summary(&mut app, Err("failed"));
+            }
+            assert!(app.waiting_for_response);
+            assert_eq!(app.turn_tasks.len(), 1);
+            assert_eq!(app.conversation, conversation);
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_turn_invalidates_the_old_summary() {
+        let mut app = app_waiting_for_tool();
+        assert!(app.start_compaction(CompactReason::Manual, None, false));
+        let old_id = app.compact_seq;
+        app.stop_turn();
+        assert!(app.start_compaction(CompactReason::Manual, None, false));
+        app.finish_compaction(
+            old_id,
+            CompactOutcome {
+                result: Ok("stale".into()),
+                usage: None,
+            },
+        );
+        assert!(app.compaction.is_some());
+        assert!(app.last_summary.is_none());
+        finish_summary(&mut app, Ok("current"));
+        assert_eq!(app.last_summary.as_deref(), Some("current"));
+    }
+
+    #[tokio::test]
+    async fn compaction_waits_for_generation_and_still_checks_the_post_tool_threshold() {
+        let mut app = app_waiting_for_tool();
+        app.waiting_for_response = true;
+        assert!(!app.start_compaction(CompactReason::Manual, None, false));
+        app.maybe_idle_compact();
+        assert!(app.compaction.is_none());
+
+        app.waiting_for_response = false;
+        let before = app.estimate_prompt_tokens();
+        app.config.context.compact_at_tokens = before + 100;
+        app.maybe_idle_compact();
+        assert!(app.compaction.is_none());
+
+        app.handle_tool_result("call-1".into(), "x".repeat(1500), true);
+        let job = app.compaction.as_ref().unwrap();
+        assert!(job.resume);
+        assert!(!job.during_tool_wait);
+        assert_eq!(job.snapshot, app.conversation);
     }
 
     #[test]

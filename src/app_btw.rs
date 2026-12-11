@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use crate::api::client::{ApiClient, StreamEvent};
 use crate::api::types::{Message, PromptProgress};
 use crate::app::App;
+use crate::compact::complete_prefix;
 use crate::event::AppEvent;
 
 /// Cap on the side answer's thinking (the budget is not part of the prompt,
@@ -55,23 +56,6 @@ impl Drop for Btw {
     }
 }
 
-/// The conversation up to its last complete point: an assistant message
-/// whose tool calls do not all have results yet is dropped with its partial
-/// results, so the request is valid in the middle of a tool round.
-pub fn complete_prefix(conv: &[Message]) -> Vec<Message> {
-    let mut end = conv.len();
-    if let Some(i) = conv.iter().rposition(|m| {
-        m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
-    }) {
-        let calls = conv[i].tool_calls.as_ref().map_or(0, Vec::len);
-        let results = conv[i + 1..].iter().filter(|m| m.role == "tool").count();
-        if results < calls {
-            end = i;
-        }
-    }
-    conv[..end].to_vec()
-}
-
 pub fn question_text(q: &str) -> String {
     format!(
         "[Side question from the user while you work. Answer it briefly from what you \
@@ -89,7 +73,7 @@ impl App {
                     .into(),
             );
         };
-        let mut messages = complete_prefix(&self.conversation);
+        let mut messages = complete_prefix(&self.conversation).to_vec();
         messages.push(Message {
             role: "user".into(),
             content: Some(question_text(q)),
@@ -218,15 +202,12 @@ mod tests {
 
     #[test]
     fn incomplete_tool_round_is_left_out() {
-        let conv = vec![msg("system"), msg("user"), calls(2), msg("tool")];
+        let mut conv = vec![msg("system"), msg("user"), calls(2), msg("tool")];
+        conv[3].tool_call_id = Some("c0".into());
         assert_eq!(complete_prefix(&conv).len(), 2);
-        let conv = vec![
-            msg("system"),
-            msg("user"),
-            calls(2),
-            msg("tool"),
-            msg("tool"),
-        ];
+        conv.push(conv[3].clone());
+        assert_eq!(complete_prefix(&conv).len(), 2);
+        conv[4].tool_call_id = Some("c1".into());
         assert_eq!(complete_prefix(&conv).len(), 5);
         let conv = vec![msg("system"), msg("user"), msg("assistant")];
         assert_eq!(complete_prefix(&conv).len(), 3);

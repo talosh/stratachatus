@@ -68,7 +68,10 @@ pub enum AppEvent {
     },
     HealthCheck(bool),
     /// Summary request for a compaction finished.
-    CompactDone(crate::app_context::CompactOutcome),
+    CompactDone {
+        id: u64,
+        outcome: crate::app_context::CompactOutcome,
+    },
     /// Post-compaction cache warm-up finished.
     CacheWarmed {
         kind: crate::app_context::WarmKind,

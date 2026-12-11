@@ -341,8 +341,7 @@ impl Default for ResearchConfig {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct ContextConfig {
-    /// Compact automatically before a request that would exceed the threshold
-    /// (also in the middle of an autonomous tool loop).
+    /// Compact automatically at the threshold during tool waits or before a request.
     pub auto_compact: bool,
     /// Threshold as a fraction of the model's context window.
     pub compact_threshold: f64,

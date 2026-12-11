@@ -143,7 +143,7 @@ show_thinking = true  # show/hide thinking blocks (default: true)
 timestamp_messages = false  # put the current UTC time before each user message
 
 [theme]
-preset = "auto"  # or "dark" / "light"
+preset = "auto"  # or "dark" / "light" / "ansi"
 
 [theme.colors]  # optional overrides
 # accent = "#818cf8"
@@ -154,13 +154,14 @@ preset = "auto"  # or "dark" / "light"
 # queued = "#7dd3fc"  # messages waiting to be sent (queued / Alt+Enter)
 ```
 
-The default `auto` preset follows the terminal background when the terminal
-reports it. On 256-color terminals, chatus uses indexed colors. If a terminal
-doesn't report its background, chatus uses a dark background, or a light one
-when `COLORFGBG` indicates it. Terminals without advertised 256-color or truecolor
-support, and sessions with `NO_COLOR` set to a nonempty value, use the terminal's
-default text and background colors. Choose `dark` or `light` to set the appearance
-explicitly on color-capable terminals.
+The default `auto` preset uses the terminal profile's foreground for ordinary
+text and its background for the chat. It chooses contrasting accents when the
+terminal reports its background or provides a `COLORFGBG` hint. On 256-color
+terminals, chatus renders those accents as indexed colors. Without a background
+hint, `auto` uses the terminal's default colors. Choose `ansi` to use the profile's
+ANSI colors for accents, or `dark` or `light` to use an explicit palette on terminals
+with 256-color or truecolor support. Set `NO_COLOR` to a nonempty value to use
+terminal defaults in every preset.
 
 ### Tools
 
@@ -347,17 +348,19 @@ Run `/tasks` to see every task with its status in the chat.
 
 When the conversation grows past a threshold, older messages are replaced by a
 model-written summary; the system prompt and the most recent messages stay
-verbatim. This also happens in the middle of an autonomous tool loop: the next
-request is held, the context is compacted, then the loop continues.
+verbatim. Use `/compact [focus]` while waiting on a tool, or let auto-compaction
+start during a tool wait when the context is already over the threshold. Active
+tool calls and their results are kept verbatim. If the tools finish first, the
+next model request waits for compaction.
 
-The summary request is the current conversation unchanged plus one instruction,
-so servers with a prompt-prefix cache (llama.cpp, strata) only prefill the
-instruction. After an idle compaction the new context is sent once with a
-1-token reply so the cache already holds it when you come back.
+The summary request appends one instruction to the completed conversation
+history, so servers with a prompt-prefix cache (llama.cpp, strata) can reuse that
+prefix. After an idle compaction with no running background jobs, the new
+context is sent once with a 1-token reply to warm the cache.
 
 ```toml
 [context]
-auto_compact = true          # compact before a request that would exceed the threshold
+auto_compact = true          # check the threshold during tool waits and before requests
 compact_threshold = 0.8      # fraction of the model's context window...
 compact_at_tokens = 0        # ...or an absolute token count (overrides when > 0)
 keep_recent_tokens = 8000    # recent messages kept verbatim (cut at a turn boundary)

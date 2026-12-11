@@ -6,6 +6,7 @@ pub type Rgb = (u8, u8, u8);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorDepth {
     Default,
+    Ansi,
     Indexed,
     TrueColor,
 }
@@ -25,8 +26,10 @@ impl ColorDepth {
             || matches!(term, "xterm-kitty" | "alacritty" | "foot" | "foot-extra")
         {
             Self::Indexed
-        } else {
+        } else if term.is_empty() {
             Self::Default
+        } else {
+            Self::Ansi
         }
     }
 }
@@ -53,10 +56,11 @@ pub struct Theme {
 
 impl Theme {
     pub fn dark() -> Self {
+        let fg = Color::Rgb(229, 231, 235);
         Self {
             accent: Color::Rgb(129, 140, 248),
-            user_text: Color::Rgb(156, 163, 175),
-            assistant_text: Color::Rgb(129, 140, 248),
+            user_text: fg,
+            assistant_text: fg,
             tool_name: Color::Rgb(192, 132, 252),
             tool_ok: Color::Rgb(52, 211, 153),
             tool_denied: Color::Rgb(248, 113, 113),
@@ -64,7 +68,7 @@ impl Theme {
             border: Color::Rgb(65, 75, 92),
             muted: Color::Rgb(120, 128, 142),
             bg: Color::Rgb(30, 38, 55),
-            fg: Color::Rgb(229, 231, 235),
+            fg,
             thinking_header: Color::Rgb(251, 191, 36),
             thinking_text: Color::Rgb(180, 180, 180),
             thinking_border: Color::Rgb(251, 191, 36),
@@ -73,18 +77,19 @@ impl Theme {
     }
 
     pub fn light() -> Self {
+        let fg = Color::Rgb(31, 41, 55);
         Self {
             accent: Color::Rgb(79, 70, 229),
-            user_text: Color::Rgb(107, 114, 128),
-            assistant_text: Color::Rgb(79, 70, 229),
+            user_text: fg,
+            assistant_text: fg,
             tool_name: Color::Rgb(124, 58, 237),
-            tool_ok: Color::Rgb(5, 150, 105),
+            tool_ok: Color::Rgb(6, 105, 75),
             tool_denied: Color::Rgb(220, 38, 38),
             code_bg: Color::Rgb(249, 250, 251),
             border: Color::Rgb(209, 213, 219),
             muted: Color::Rgb(156, 163, 175),
             bg: Color::Rgb(250, 250, 250),
-            fg: Color::Rgb(31, 41, 55),
+            fg,
             thinking_header: Color::Rgb(217, 119, 6),
             thinking_text: Color::Rgb(87, 87, 87),
             thinking_border: Color::Rgb(217, 119, 6),
@@ -107,27 +112,68 @@ impl Theme {
         overrides: &HashMap<String, String>,
         depth: ColorDepth,
         terminal_bg: Option<Rgb>,
-        light_hint: bool,
+        light_hint: Option<bool>,
     ) -> Self {
-        let light = terminal_bg.map_or(light_hint, |bg| luminance(bg) > 0.179);
+        let primary_text = |name| matches!(name, "fg" | "user_text" | "assistant_text");
+        let custom_color = |name| {
+            overrides
+                .get(name)
+                .and_then(|value| parse_hex(value))
+                .or_else(|| {
+                    if primary_text(name) {
+                        overrides.get("fg").and_then(|value| parse_hex(value))
+                    } else {
+                        None
+                    }
+                })
+        };
+        let custom_bg = custom_color("bg");
+        let light = custom_bg
+            .map(as_rgb)
+            .or(terminal_bg)
+            .map_or(light_hint.unwrap_or_default(), |bg| luminance(bg) > 0.179);
         let mut theme = Self::preset(preset, light);
-        if depth == ColorDepth::Default {
-            for (_, color) in theme.colors() {
-                *color = Color::Reset;
+        let use_ansi = preset == "ansi" && depth != ColorDepth::Default;
+        let unknown_bg = preset == "auto"
+            && terminal_bg.is_none()
+            && light_hint.is_none()
+            && custom_bg.is_none();
+        let extended = matches!(depth, ColorDepth::Indexed | ColorDepth::TrueColor);
+        if use_ansi || unknown_bg || !extended {
+            for (name, color) in theme.colors() {
+                *color = if let Some(custom) = extended.then(|| custom_color(name)).flatten() {
+                    render_color(as_rgb(custom), depth, None).0
+                } else if use_ansi {
+                    match name {
+                        "accent" | "tool_name" | "queued" => Color::Cyan,
+                        "tool_ok" => Color::Green,
+                        "tool_denied" => Color::Red,
+                        "thinking_header" | "thinking_border" => Color::Magenta,
+                        _ => Color::Reset,
+                    }
+                } else {
+                    Color::Reset
+                };
             }
             return theme;
         }
 
-        let custom_bg = overrides.get("bg").and_then(|value| parse_hex(value));
-        let (background, rendered_bg) = match terminal_bg {
-            Some(bg) if preset == "auto" && custom_bg.is_none() => (Color::Reset, bg),
-            _ => render_color(as_rgb(custom_bg.unwrap_or(theme.bg)), depth, None),
+        let use_terminal_colors = preset == "auto" && custom_bg.is_none();
+        let (background, rendered_bg) = if use_terminal_colors {
+            (
+                Color::Reset,
+                terminal_bg.unwrap_or_else(|| as_rgb(theme.bg)),
+            )
+        } else {
+            render_color(as_rgb(custom_bg.unwrap_or(theme.bg)), depth, None)
         };
         for (name, color) in theme.colors() {
+            let custom = custom_color(name);
             *color = if name == "bg" {
                 background
+            } else if use_terminal_colors && primary_text(name) && custom.is_none() {
+                Color::Reset
             } else {
-                let custom = overrides.get(name).and_then(|value| parse_hex(value));
                 let contrast = match name {
                     "code_bg" => None,
                     _ if custom.is_some() => None,
@@ -281,7 +327,7 @@ mod tests {
         );
         assert_eq!(
             ColorDepth::detect("xterm-16color", "", false),
-            ColorDepth::Default
+            ColorDepth::Ansi
         );
     }
 
@@ -295,7 +341,8 @@ mod tests {
             Some((255, 255, 255)),
         ] {
             for depth in [ColorDepth::Indexed, ColorDepth::TrueColor] {
-                let mut theme = Theme::for_terminal("auto", &overrides, depth, background, false);
+                let mut theme =
+                    Theme::for_terminal("auto", &overrides, depth, background, Some(false));
                 let rgb = |color| match depth {
                     ColorDepth::Indexed => match color {
                         Color::Indexed(index @ 16..=255) => indexed_rgb(index),
@@ -303,12 +350,13 @@ mod tests {
                     },
                     _ => as_rgb(color),
                 };
-                if background.is_some() {
-                    assert_eq!(theme.bg, Color::Reset);
-                }
-                let bg = luminance(background.unwrap_or_else(|| rgb(theme.bg)));
+                assert_eq!(theme.bg, Color::Reset);
+                assert_eq!(theme.fg, Color::Reset);
+                assert_eq!(theme.user_text, theme.fg);
+                assert_eq!(theme.assistant_text, theme.fg);
+                let bg = luminance(background.unwrap_or_else(|| as_rgb(Theme::dark().bg)));
                 for (name, color) in theme.colors() {
-                    if !matches!(name, "bg" | "code_bg") {
+                    if !matches!(name, "bg" | "code_bg") && *color != Color::Reset {
                         let fg = luminance(rgb(*color));
                         assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5, "{name}");
                     }
@@ -325,16 +373,42 @@ mod tests {
             &overrides,
             ColorDepth::TrueColor,
             Some((0, 0, 0)),
-            false,
+            Some(false),
         );
         assert_eq!(theme.bg, Theme::light().bg);
         assert_eq!(theme.accent, Color::Rgb(0x12, 0x34, 0x56));
-        let mut theme = Theme::for_terminal("auto", &overrides, ColorDepth::Default, None, false);
+        let mut theme = Theme::for_terminal("auto", &overrides, ColorDepth::Default, None, None);
         assert!(
             theme
                 .colors()
                 .into_iter()
                 .all(|(_, color)| *color == Color::Reset)
+        );
+    }
+
+    #[test]
+    fn auto_without_a_background_hint_uses_terminal_defaults() {
+        let overrides = HashMap::from([("accent".into(), "#264080".into())]);
+        let theme = Theme::for_terminal("auto", &overrides, ColorDepth::TrueColor, None, None);
+        assert_eq!(theme.bg, Color::Reset);
+        assert_eq!(theme.fg, Color::Reset);
+        assert_eq!(theme.tool_ok, Color::Reset);
+        assert_eq!(theme.accent, Color::Rgb(0x26, 0x40, 0x80));
+    }
+
+    #[test]
+    fn ansi_preset_uses_profile_colors_and_respects_no_color() {
+        let mut theme = Theme::for_terminal("ansi", &HashMap::new(), ColorDepth::Ansi, None, None);
+        assert_eq!(theme.bg, Color::Reset);
+        assert_eq!(theme.fg, Color::Reset);
+        assert_eq!(theme.tool_ok, Color::Green);
+        assert_eq!(theme.tool_denied, Color::Red);
+        theme = Theme::for_terminal("ansi", &HashMap::new(), ColorDepth::Default, None, None);
+        assert!(
+            theme
+                .colors()
+                .iter()
+                .all(|(_, color)| **color == Color::Reset)
         );
     }
 
@@ -366,7 +440,7 @@ mod tests {
         assert_eq!(theme.accent, Color::Rgb(79, 70, 229));
         assert_eq!(theme.bg, Color::Rgb(250, 250, 250));
         assert_eq!(theme.fg, Color::Rgb(31, 41, 55));
-        assert_eq!(theme.tool_ok, Color::Rgb(5, 150, 105));
+        assert_eq!(theme.tool_ok, Color::Rgb(6, 105, 75));
         assert_eq!(theme.tool_denied, Color::Rgb(220, 38, 38));
         assert_eq!(theme.thinking_header, Color::Rgb(217, 119, 6));
         assert_eq!(theme.thinking_text, Color::Rgb(87, 87, 87));

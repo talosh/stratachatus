@@ -15,15 +15,18 @@ pub fn resolve(config: &ThemeConfig, stdout: &mut io::Stdout) -> (Theme, VecDequ
     let no_color = env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     let depth = ColorDepth::detect(&term, &colorterm, no_color);
     let mut pending = VecDeque::new();
-    let background = if cfg!(unix) && config.preset == "auto" && depth != ColorDepth::Default {
+    let background = if cfg!(unix)
+        && config.preset == "auto"
+        && matches!(depth, ColorDepth::Indexed | ColorDepth::TrueColor)
+    {
         query_background(stdout, &mut pending)
     } else {
         None
     };
     let light_hint = env::var("COLORFGBG")
         .ok()
-        .and_then(|value| value.rsplit(';').next()?.parse().ok())
-        .is_some_and(|index: u8| matches!(index, 7 | 10 | 11 | 14 | 15 | 250..=255));
+        .and_then(|value| value.rsplit(';').next()?.parse::<u8>().ok())
+        .map(|index| matches!(index, 7 | 10 | 11 | 14 | 15 | 250..=255));
     (
         Theme::for_terminal(
             &config.preset,
@@ -42,7 +45,7 @@ fn query_background(stdout: &mut io::Stdout, pending: &mut VecDeque<Event>) -> O
     }
 
     // Query the default background once, before the input thread starts.
-    stdout.write_all(b"\x1b]11;?\x07").ok()?;
+    stdout.write_all(b"\x1b]11;?\x1b\\").ok()?;
     stdout.flush().ok()?;
 
     let deadline = Instant::now() + Duration::from_millis(100);
