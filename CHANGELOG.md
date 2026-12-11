@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.11] - 2026-12-11
+
+### Changed
+
+- Light and dark presets use the terminal profile for the chat background and main
+  text. Tool output and status labels inherit the text color, with success and
+  failure colors on the status icons. Explicit color overrides take precedence.
+- Updated status, border, and secondary text colors using Claude Code's light and
+  dark palettes as a reference. Apple Terminal supports indexed accents with
+  either `TERM=xterm` or `TERM=xterm-256color`.
+
 ## [0.5.10] - 2026-12-11
 
 ### Added

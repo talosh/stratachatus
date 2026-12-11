@@ -46,3 +46,55 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     menu::draw(f, app, theme, v_chunks[3]);
     input::draw(f, app, theme, v_chunks[4]);
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+
+    use super::*;
+    use crate::app::{ChatEntry, TodoItem};
+    use crate::config::theme::ColorDepth;
+
+    #[test]
+    fn terminal_canvas_and_status_text_inherit_the_profile_colors() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Default::default(), Default::default(), tx, None).unwrap();
+        app.server_healthy = Some(true);
+        app.todo_items.push(TodoItem {
+            text: "Check colors".into(),
+            done: true,
+        });
+        app.messages.push(ChatEntry::ToolCall {
+            name: "shell".into(),
+            command: "echo hello".into(),
+            status: "allowed".into(),
+        });
+        let theme = Theme::for_terminal(
+            "light",
+            &Default::default(),
+            ColorDepth::Indexed,
+            Some((255, 255, 255)),
+            None,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal.draw(|f| draw(f, &app, &theme)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(buffer.content().iter().all(|cell| cell.bg == Color::Reset));
+
+        for (text, expected) in [
+            ("●", theme.tool_ok),
+            ("✓", theme.tool_ok),
+            ("Online", Color::Reset),
+            ("allowed", Color::Reset),
+            ("Tasks 1/1 done", Color::Reset),
+            ("echo hello", Color::Reset),
+        ] {
+            let cells = buffer
+                .content()
+                .windows(text.chars().count())
+                .find(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>() == text)
+                .unwrap_or_else(|| panic!("{text} missing from terminal"));
+            assert!(cells.iter().all(|cell| cell.fg == expected), "{text}");
+        }
+    }
+}

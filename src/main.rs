@@ -37,6 +37,7 @@ use crossterm::{
         EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind,
     },
     execute,
+    style::ResetColor,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::Terminal;
@@ -334,7 +335,12 @@ async fn main() -> Result<()> {
     let mut stdout = io::stdout();
     // Bracketed paste: a paste arrives as one Event::Paste instead of key
     // presses, so its newlines do not submit it line by line.
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        ResetColor,
+        EnterAlternateScreen,
+        EnableBracketedPaste
+    )?;
     if app.mouse_scroll {
         execute!(stdout, EnableMouseCapture)?;
     }

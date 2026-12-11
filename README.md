@@ -154,13 +154,13 @@ preset = "auto"  # or "dark" / "light" / "ansi"
 # queued = "#7dd3fc"  # messages waiting to be sent (queued / Alt+Enter)
 ```
 
-The default `auto` preset uses the terminal profile's foreground for ordinary
-text and its background for the chat. It chooses contrasting accents when the
-terminal reports its background or provides a `COLORFGBG` hint. On 256-color
-terminals, chatus renders those accents as indexed colors. Without a background
-hint, `auto` uses the terminal's default colors. Choose `ansi` to use the profile's
-ANSI colors for accents, or `dark` or `light` to use an explicit palette on terminals
-with 256-color or truecolor support. Set `NO_COLOR` to a nonempty value to use
+Every preset uses the terminal profile's foreground for ordinary text and its
+background for the chat. Set `fg` or `bg` under `[theme.colors]` to override them
+on a terminal with 256-color or truecolor support. The default `auto` preset
+chooses contrasting accents when the terminal reports its background or provides
+a `COLORFGBG` hint. Without a background hint, `auto` uses the terminal's default
+colors. Choose `ansi` to use the profile's ANSI colors for accents, or `dark` or
+`light` to select an accent palette. Set `NO_COLOR` to a nonempty value to use
 terminal defaults in every preset.
 
 ### Tools

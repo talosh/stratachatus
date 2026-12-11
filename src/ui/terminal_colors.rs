@@ -12,11 +12,19 @@ use crate::config::theme::{ColorDepth, Rgb, Theme};
 pub fn resolve(config: &ThemeConfig, stdout: &mut io::Stdout) -> (Theme, VecDeque<Event>) {
     let term = env::var("TERM").unwrap_or_default();
     let colorterm = env::var("COLORTERM").unwrap_or_default();
+    let term_program = env::var("TERM_PROGRAM").unwrap_or_default();
     let no_color = env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-    let depth = ColorDepth::detect(&term, &colorterm, no_color);
+    let depth = match ColorDepth::detect(&term, &colorterm, no_color) {
+        ColorDepth::Ansi | ColorDepth::Default
+            if term_program == "Apple_Terminal" && !no_color && term != "dumb" =>
+        {
+            ColorDepth::Indexed
+        }
+        depth => depth,
+    };
     let mut pending = VecDeque::new();
     let background = if cfg!(unix)
-        && config.preset == "auto"
+        && config.preset != "ansi"
         && matches!(depth, ColorDepth::Indexed | ColorDepth::TrueColor)
     {
         query_background(stdout, &mut pending)

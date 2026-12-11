@@ -12,10 +12,10 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let version = env!("CARGO_PKG_VERSION");
 
     // Health indicator
-    let (health_dot, health_label, health_color) = match app.server_healthy {
-        Some(true) => ("●", "Online", theme.tool_ok),
-        Some(false) => ("●", "Offline", theme.tool_denied),
-        None => ("●", "Checking", theme.thinking_header),
+    let (health_label, health_color) = match app.server_healthy {
+        Some(true) => (" Online", theme.tool_ok),
+        Some(false) => (" Offline", theme.tool_denied),
+        None => (" Checking", theme.thinking_header),
     };
 
     // Memory indicator
@@ -37,14 +37,12 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         Span::styled("  Server: ", Style::default().fg(theme.muted)),
         Span::styled(&app.active_server_name, Style::default().fg(theme.fg)),
         Span::styled("  Status: ", Style::default().fg(theme.muted)),
-        Span::styled(
-            format!("{health_dot} {health_label}"),
-            Style::default().fg(health_color),
-        ),
+        Span::styled("●", Style::default().fg(health_color)),
+        Span::styled(health_label, Style::default().fg(theme.fg)),
     ];
 
     if !mem_label.is_empty() {
-        line1_spans.push(Span::styled(mem_label, Style::default().fg(theme.tool_ok)));
+        line1_spans.push(Span::styled(mem_label, Style::default().fg(theme.muted)));
     }
 
     if bg_count > 0 {

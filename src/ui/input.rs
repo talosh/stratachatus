@@ -131,7 +131,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     if total > 0 {
         let (progress, color) = match app.current_task() {
             Some(index) => (format!("Task {}/{total}", index + 1), theme.accent),
-            None => (format!("Tasks {total}/{total} done"), theme.tool_ok),
+            None => (format!("Tasks {total}/{total} done"), theme.fg),
         };
         footer.push(Span::styled(progress, Style::default().fg(color)));
         footer.push(Span::styled(" · /tasks  ", hint_style));

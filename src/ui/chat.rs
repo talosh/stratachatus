@@ -424,7 +424,7 @@ fn get_collapsed_preview(content: &str, max_len: usize) -> String {
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     let width = area.width as usize;
-    let muted = Style::default().fg(theme.muted);
+    let text_style = Style::default().fg(theme.fg);
 
     if app.show_prompt {
         lines.push(Line::from(Span::styled(
@@ -512,19 +512,15 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 command,
                 status,
             } => {
-                let status_span = match status.as_str() {
-                    "allowed" | "ok" => {
-                        Span::styled(format!("✓ {status}"), Style::default().fg(theme.tool_ok))
-                    }
-                    "denied" => Span::styled(
-                        format!("✗ {status}"),
-                        Style::default().fg(theme.tool_denied),
-                    ),
-                    _ => Span::styled(format!("⏳ {status}"), Style::default().fg(theme.muted)),
+                let (symbol, color) = match status.as_str() {
+                    "allowed" | "ok" => ("✓", theme.tool_ok),
+                    "denied" => ("✗", theme.tool_denied),
+                    _ => ("⏳", theme.muted),
                 };
                 lines.push(Line::from(vec![
                     Span::styled(format!("⚙ {name} "), Style::default().fg(theme.tool_name)),
-                    status_span,
+                    Span::styled(symbol, Style::default().fg(color)),
+                    Span::styled(format!(" {status}"), text_style),
                 ]));
                 // Show a concise version of the command — for shell tools
                 // show just the command string, for file tools show path only,
@@ -539,7 +535,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                     lines.extend(
                         wrap_text(&format!("  {cmd_line}"), width)
                             .into_iter()
-                            .map(|row| Line::from(Span::styled(row, muted))),
+                            .map(|row| Line::from(Span::styled(row, text_style))),
                     );
                 }
             }
@@ -556,7 +552,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                     lines.extend(
                         wrap_text(&format!("  {output_line}"), width)
                             .into_iter()
-                            .map(|row| Line::from(Span::styled(row, muted))),
+                            .map(|row| Line::from(Span::styled(row, text_style))),
                     );
                 }
                 if truncated {
@@ -666,7 +662,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             lines.extend(
                 wrap_text(line, width)
                     .into_iter()
-                    .map(|row| Line::from(Span::styled(row, muted))),
+                    .map(|row| Line::from(Span::styled(row, text_style))),
             );
         }
     }

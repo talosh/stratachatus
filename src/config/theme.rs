@@ -62,11 +62,11 @@ impl Theme {
             user_text: fg,
             assistant_text: fg,
             tool_name: Color::Rgb(192, 132, 252),
-            tool_ok: Color::Rgb(52, 211, 153),
-            tool_denied: Color::Rgb(248, 113, 113),
+            tool_ok: Color::Rgb(78, 186, 101),
+            tool_denied: Color::Rgb(255, 107, 128),
             code_bg: Color::Rgb(22, 28, 40),
-            border: Color::Rgb(65, 75, 92),
-            muted: Color::Rgb(120, 128, 142),
+            border: Color::Rgb(136, 136, 136),
+            muted: Color::Rgb(153, 153, 153),
             bg: Color::Rgb(30, 38, 55),
             fg,
             thinking_header: Color::Rgb(251, 191, 36),
@@ -83,11 +83,11 @@ impl Theme {
             user_text: fg,
             assistant_text: fg,
             tool_name: Color::Rgb(124, 58, 237),
-            tool_ok: Color::Rgb(6, 105, 75),
-            tool_denied: Color::Rgb(220, 38, 38),
+            tool_ok: Color::Rgb(44, 122, 57),
+            tool_denied: Color::Rgb(171, 43, 63),
             code_bg: Color::Rgb(249, 250, 251),
-            border: Color::Rgb(209, 213, 219),
-            muted: Color::Rgb(156, 163, 175),
+            border: Color::Rgb(153, 153, 153),
+            muted: Color::Rgb(102, 102, 102),
             bg: Color::Rgb(250, 250, 250),
             fg,
             thinking_header: Color::Rgb(217, 119, 6),
@@ -158,20 +158,19 @@ impl Theme {
             return theme;
         }
 
-        let use_terminal_colors = preset == "auto" && custom_bg.is_none();
-        let (background, rendered_bg) = if use_terminal_colors {
+        let (background, rendered_bg) = if let Some(bg) = custom_bg {
+            render_color(as_rgb(bg), depth, None)
+        } else {
             (
                 Color::Reset,
                 terminal_bg.unwrap_or_else(|| as_rgb(theme.bg)),
             )
-        } else {
-            render_color(as_rgb(custom_bg.unwrap_or(theme.bg)), depth, None)
         };
         for (name, color) in theme.colors() {
             let custom = custom_color(name);
             *color = if name == "bg" {
                 background
-            } else if use_terminal_colors && primary_text(name) && custom.is_none() {
+            } else if custom_bg.is_none() && primary_text(name) && custom.is_none() {
                 Color::Reset
             } else {
                 let contrast = match name {
@@ -375,7 +374,8 @@ mod tests {
             Some((0, 0, 0)),
             Some(false),
         );
-        assert_eq!(theme.bg, Theme::light().bg);
+        assert_eq!(theme.bg, Color::Reset);
+        assert_eq!(theme.fg, Color::Reset);
         assert_eq!(theme.accent, Color::Rgb(0x12, 0x34, 0x56));
         let mut theme = Theme::for_terminal("auto", &overrides, ColorDepth::Default, None, None);
         assert!(
@@ -384,6 +384,43 @@ mod tests {
                 .into_iter()
                 .all(|(_, color)| *color == Color::Reset)
         );
+    }
+
+    #[test]
+    fn light_and_dark_are_accent_presets_on_both_terminal_backgrounds() {
+        for preset in ["light", "dark"] {
+            for bg in [(250, 250, 250), (0, 0, 0)] {
+                let theme = Theme::for_terminal(
+                    preset,
+                    &HashMap::new(),
+                    ColorDepth::Indexed,
+                    Some(bg),
+                    None,
+                );
+                assert_eq!(theme.bg, Color::Reset);
+                assert_eq!(theme.user_text, Color::Reset);
+                assert_eq!(theme.assistant_text, Color::Reset);
+                let Color::Indexed(border) = theme.border else {
+                    panic!("expected an indexed border color");
+                };
+                let fg = luminance(indexed_rgb(border));
+                let bg = luminance(bg);
+                assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_canvas_colors_still_take_effect() {
+        let overrides = HashMap::from([
+            ("bg".into(), "#101820".into()),
+            ("fg".into(), "#e0e8f0".into()),
+        ]);
+        let theme = Theme::for_terminal("light", &overrides, ColorDepth::TrueColor, None, None);
+        assert_eq!(theme.bg, Color::Rgb(16, 24, 32));
+        assert_eq!(theme.fg, Color::Rgb(224, 232, 240));
+        assert_eq!(theme.user_text, theme.fg);
+        assert_eq!(theme.assistant_text, theme.fg);
     }
 
     #[test]
@@ -418,7 +455,7 @@ mod tests {
         overrides.insert("accent".into(), "#ff0000".into());
         let theme = Theme::from_config("dark", &overrides);
         assert_eq!(theme.accent, Color::Rgb(255, 0, 0));
-        assert_eq!(theme.tool_ok, Color::Rgb(52, 211, 153));
+        assert_eq!(theme.tool_ok, Color::Rgb(78, 186, 101));
     }
 
     #[test]
@@ -427,8 +464,8 @@ mod tests {
         assert_eq!(theme.accent, Color::Rgb(129, 140, 248));
         assert_eq!(theme.bg, Color::Rgb(30, 38, 55));
         assert_eq!(theme.fg, Color::Rgb(229, 231, 235));
-        assert_eq!(theme.tool_ok, Color::Rgb(52, 211, 153));
-        assert_eq!(theme.tool_denied, Color::Rgb(248, 113, 113));
+        assert_eq!(theme.tool_ok, Color::Rgb(78, 186, 101));
+        assert_eq!(theme.tool_denied, Color::Rgb(255, 107, 128));
         assert_eq!(theme.thinking_header, Color::Rgb(251, 191, 36));
         assert_eq!(theme.thinking_text, Color::Rgb(180, 180, 180));
         assert_eq!(theme.thinking_border, Color::Rgb(251, 191, 36));
@@ -440,8 +477,8 @@ mod tests {
         assert_eq!(theme.accent, Color::Rgb(79, 70, 229));
         assert_eq!(theme.bg, Color::Rgb(250, 250, 250));
         assert_eq!(theme.fg, Color::Rgb(31, 41, 55));
-        assert_eq!(theme.tool_ok, Color::Rgb(6, 105, 75));
-        assert_eq!(theme.tool_denied, Color::Rgb(220, 38, 38));
+        assert_eq!(theme.tool_ok, Color::Rgb(44, 122, 57));
+        assert_eq!(theme.tool_denied, Color::Rgb(171, 43, 63));
         assert_eq!(theme.thinking_header, Color::Rgb(217, 119, 6));
         assert_eq!(theme.thinking_text, Color::Rgb(87, 87, 87));
         assert_eq!(theme.thinking_border, Color::Rgb(217, 119, 6));
