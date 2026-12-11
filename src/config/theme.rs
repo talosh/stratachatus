@@ -58,7 +58,7 @@ impl Theme {
     pub fn dark() -> Self {
         let fg = Color::Rgb(229, 231, 235);
         Self {
-            accent: Color::Rgb(129, 140, 248),
+            accent: Color::Rgb(177, 185, 249),
             user_text: fg,
             assistant_text: fg,
             tool_name: Color::Rgb(192, 132, 252),
@@ -79,7 +79,7 @@ impl Theme {
     pub fn light() -> Self {
         let fg = Color::Rgb(31, 41, 55);
         Self {
-            accent: Color::Rgb(79, 70, 229),
+            accent: Color::Rgb(87, 105, 247),
             user_text: fg,
             assistant_text: fg,
             tool_name: Color::Rgb(124, 58, 237),
@@ -145,7 +145,9 @@ impl Theme {
                     render_color(as_rgb(custom), depth, None).0
                 } else if use_ansi {
                     match name {
-                        "accent" | "tool_name" | "queued" => Color::Cyan,
+                        "accent" if light => Color::Blue,
+                        "accent" => Color::LightBlue,
+                        "tool_name" | "queued" => Color::Cyan,
                         "tool_ok" => Color::Green,
                         "tool_denied" => Color::Red,
                         "thinking_header" | "thinking_border" => Color::Magenta,
@@ -256,6 +258,15 @@ fn render_color(rgb: Rgb, depth: ColorDepth, background: Option<Rgb>) -> (Color,
         let (index, rgb) = (16..=255)
             .map(|index| (index, indexed_rgb(index)))
             .filter(|&(_, candidate)| readable(candidate))
+            // Contrast alone can map a blue accent to violet on cream backgrounds.
+            // Preserve channel order when reducing the palette. Grays (including
+            // black and white) remain available at every contrast threshold.
+            .filter(|&(_, (r, g, b))| {
+                let ordered = |a: u8, b: u8, x: u8, y: u8| a == b || x == y || (a < b) == (x < y);
+                ordered(rgb.0, rgb.1, r, g)
+                    && ordered(rgb.1, rgb.2, g, b)
+                    && ordered(rgb.0, rgb.2, r, b)
+            })
             .min_by_key(|&(_, candidate)| {
                 let square = |a, b| (i32::from(a) - i32::from(b)).pow(2);
                 square(rgb.0, candidate.0) + square(rgb.1, candidate.1) + square(rgb.2, candidate.2)
@@ -296,6 +307,20 @@ fn indexed_rgb(index: u8) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn novel_background_keeps_indexed_suggestions_blue() {
+        let theme = Theme::for_terminal(
+            "auto",
+            &HashMap::new(),
+            ColorDepth::Indexed,
+            Some((0xdf, 0xdb, 0xc3)),
+            None,
+        );
+        assert_eq!(theme.accent, Color::Indexed(25));
+        assert_eq!(theme.fg, Color::Reset);
+        assert_eq!(theme.bg, Color::Reset);
+    }
 
     #[test]
     fn parse_valid_hex() {
@@ -461,7 +486,7 @@ mod tests {
     #[test]
     fn dark_theme_expected_colors() {
         let theme = Theme::dark();
-        assert_eq!(theme.accent, Color::Rgb(129, 140, 248));
+        assert_eq!(theme.accent, Color::Rgb(177, 185, 249));
         assert_eq!(theme.bg, Color::Rgb(30, 38, 55));
         assert_eq!(theme.fg, Color::Rgb(229, 231, 235));
         assert_eq!(theme.tool_ok, Color::Rgb(78, 186, 101));
@@ -474,7 +499,7 @@ mod tests {
     #[test]
     fn light_theme_expected_colors() {
         let theme = Theme::light();
-        assert_eq!(theme.accent, Color::Rgb(79, 70, 229));
+        assert_eq!(theme.accent, Color::Rgb(87, 105, 247));
         assert_eq!(theme.bg, Color::Rgb(250, 250, 250));
         assert_eq!(theme.fg, Color::Rgb(31, 41, 55));
         assert_eq!(theme.tool_ok, Color::Rgb(44, 122, 57));
@@ -487,14 +512,14 @@ mod tests {
     #[test]
     fn from_config_light_preset() {
         let theme = Theme::from_config("light", &HashMap::new());
-        assert_eq!(theme.accent, Color::Rgb(79, 70, 229));
+        assert_eq!(theme.accent, Color::Rgb(87, 105, 247));
         assert_eq!(theme.bg, Color::Rgb(250, 250, 250));
     }
 
     #[test]
     fn from_config_unknown_preset_falls_back_to_dark() {
         let theme = Theme::from_config("nonexistent", &HashMap::new());
-        assert_eq!(theme.accent, Color::Rgb(129, 140, 248));
+        assert_eq!(theme.accent, Color::Rgb(177, 185, 249));
     }
 
     #[test]
@@ -503,7 +528,7 @@ mod tests {
         overrides.insert("nonexistent_key".into(), "#ff0000".into());
         let theme = Theme::from_config("dark", &overrides);
         // Should be unchanged from dark defaults
-        assert_eq!(theme.accent, Color::Rgb(129, 140, 248));
+        assert_eq!(theme.accent, Color::Rgb(177, 185, 249));
     }
 
     #[test]
@@ -511,7 +536,7 @@ mod tests {
         let mut overrides = HashMap::new();
         overrides.insert("accent".into(), "not-hex".into());
         let theme = Theme::from_config("dark", &overrides);
-        assert_eq!(theme.accent, Color::Rgb(129, 140, 248));
+        assert_eq!(theme.accent, Color::Rgb(177, 185, 249));
     }
 
     #[test]

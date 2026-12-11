@@ -77,12 +77,13 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let line2 = context_line(app, theme);
 
     let block = Block::default()
-        .title(format!("chatus v{version}"))
-        .title_style(
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )
+        .title(Line::from(vec![
+            Span::styled(
+                "chatus",
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" v{version}"), Style::default().fg(theme.muted)),
+        ]))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border));
 

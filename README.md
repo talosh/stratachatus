@@ -146,7 +146,7 @@ timestamp_messages = false  # put the current UTC time before each user message
 preset = "auto"  # or "dark" / "light" / "ansi"
 
 [theme.colors]  # optional overrides
-# accent = "#818cf8"
+# accent = "#b1b9f9"
 # tool_ok = "#34d399"
 # thinking_header = "#fbbf24"
 # thinking_text = "#b4b4b4"

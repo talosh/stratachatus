@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.12] - 2026-12-11
+
+### Changed
+
+- The slash menu uses Claude Code's suggestion blue for the selected row and
+  muted text for other commands. The version header uses the terminal foreground
+  for the product name and a muted version number.
+
 ## [0.5.11] - 2026-12-11
 
 ### Changed

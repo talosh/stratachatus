@@ -2,8 +2,8 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use crate::app::App;
@@ -31,15 +31,15 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .take(rows)
         .map(|(i, m)| {
             let usage = format!("{} {}", m.name, m.args);
-            let mut name = Style::default().fg(theme.accent);
-            if i == sel {
-                name = name.add_modifier(Modifier::BOLD | Modifier::REVERSED);
-            }
-            Line::from(vec![
-                Span::raw(if i == sel { "▸ " } else { "  " }),
-                Span::styled(format!("{usage:<24}"), name),
-                Span::styled(format!("  {}", m.help), Style::default().fg(theme.muted)),
-            ])
+            let (pointer, color) = if i == sel {
+                ("▸ ", theme.accent)
+            } else {
+                ("  ", theme.muted)
+            };
+            Line::styled(
+                format!("{pointer}{usage:<24}  {}", m.help),
+                Style::default().fg(color),
+            )
         })
         .collect();
     f.render_widget(Paragraph::new(lines), area);
