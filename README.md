@@ -315,6 +315,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `Esc` `Esc` `Esc` (quickly) | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
 | `Enter` while the model works | Queues the message; it is sent when the model is done |
 | `Alt+Enter` while the model works | Sends the message now: it goes into the very next request, right after the current tool results, and the model carries on with it in mind |
+| `Ctrl+X Ctrl+S` or `Ctrl+Enter` | Interrupt foreground work and send queued messages immediately, with any chat draft last. Background tasks continue. Ctrl+Enter requires a terminal that reports it separately from Enter. |
 | `Enter` on an empty line while messages are queued | Sends them now, like Alt+Enter — for terminals where Option+Enter arrives as plain Enter (macOS Terminal unless "Use Option as Meta key" is on; Cmd+Enter never reaches the terminal) |
 | `Enter` on an empty line, at a permission prompt | Always allow this command (not within a second of the prompt appearing, or of typing) |
 | `/` | List of commands: type to filter, `↑` `↓` choose, `Tab` fills in, `Enter` runs |

@@ -139,7 +139,9 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     footer.push(Span::styled(
         format!(
             "/ commands · {}{more}",
-            if app.busy() {
+            if !app.queued_input.is_empty() {
+                "Ctrl+X Ctrl+S send queue now"
+            } else if app.busy() {
                 "Enter queue · Alt+Enter send now · Ctrl+J newline"
             } else {
                 "Alt+Enter newline"

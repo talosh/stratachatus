@@ -370,6 +370,7 @@ async fn main() -> Result<()> {
                 });
                 if let Some(event) = event {
                     let sent = match event {
+                        Event::Key(key) if key.kind == ct_event::KeyEventKind::Release => continue,
                         Event::Key(key) => input_tx.send(AppEvent::Key(key)),
                         Event::Resize(_, _) => input_tx.send(AppEvent::Resize),
                         Event::Paste(text) => input_tx.send(AppEvent::Paste(text)),
@@ -443,6 +444,7 @@ async fn main() -> Result<()> {
         }
     });
 
+    let mut ctrl_x_pending = false;
     let mut triple_esc = triple_esc::TripleEsc::default();
     loop {
         // The health check follows /server.
@@ -499,7 +501,20 @@ async fn main() -> Result<()> {
                     }
                     // Scrolling and the prompt view work in every state.
                     let alt = key.modifiers.contains(KeyModifiers::ALT);
+                    let ctrl = key.modifiers == KeyModifiers::CONTROL;
+                    let after_ctrl_x = std::mem::replace(
+                        &mut ctrl_x_pending,
+                        ctrl && matches!(key.code, KeyCode::Char('x' | 'X')),
+                    );
                     let handled = match key.code {
+                        KeyCode::Char('s' | 'S') if ctrl && after_ctrl_x => {
+                            app.send_queue_now();
+                            true
+                        }
+                        KeyCode::Enter if ctrl => {
+                            app.send_queue_now();
+                            true
+                        }
                         KeyCode::PageUp => {
                             app.scroll_page(true);
                             true
@@ -664,6 +679,7 @@ async fn main() -> Result<()> {
                     app.skills_poll();
                 }
                 AppEvent::Paste(text) => {
+                    ctrl_x_pending = false;
                     app.last_activity = std::time::Instant::now();
                     app.paste(&text);
                 }

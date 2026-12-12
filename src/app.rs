@@ -1381,6 +1381,43 @@ impl App {
         self.steer_input.push(input);
     }
 
+    /// Interrupt the current foreground turn and submit pending chat text in one request.
+    pub fn send_queue_now(&mut self) {
+        let draft = trim_message(&self.input_buffer);
+        if self.queued_input.is_empty() && self.steer_input.is_empty() {
+            if draft.is_empty() {
+                return;
+            }
+            if self.idle() || draft.trim_start().starts_with('/') {
+                self.submit_message();
+                return;
+            }
+        }
+        let mut messages = std::mem::take(&mut self.steer_input);
+        messages.append(&mut self.queued_input);
+        // Slash commands use their own dispatcher. Leave one in the editor
+        // when sending an existing queue rather than passing it to the model.
+        if !draft.is_empty() && !draft.trim_start().starts_with('/') {
+            self.history.push(draft);
+            messages.push(draft.to_string());
+            self.input_buffer.clear();
+            self.input_cursor = 0;
+        }
+        if !self.idle() {
+            let was_compacting = self.compaction.is_some();
+            self.stop_turn();
+            if was_compacting {
+                self.compacted_since_reply = true;
+            }
+            self.messages.push(ChatEntry::System(
+                "Interrupted to send queued input.".into(),
+            ));
+        }
+        self.scroll_top = None;
+        let text = messages.join("\n\n");
+        self.send_user_text(text.clone(), ChatEntry::User(text));
+    }
+
     /// A user turn's text: with the current time in front when
     /// `[defaults] timestamp_messages` is on.
     pub fn stamp(&self, text: String) -> String {
@@ -3967,6 +4004,32 @@ mod app_tests {
         );
         assert!(app.steer_input.is_empty());
         assert_eq!(app.queued_input, ["later"]);
+    }
+
+    #[tokio::test]
+    async fn send_queue_interrupts_once_and_includes_the_draft_last() {
+        let mut app = test_app();
+        submit(&mut app, "initial");
+        app.handle_stream_event(StreamEvent::Token("partial answer".into()));
+        let turn = app.turn;
+        app.send_queue_now();
+        assert_eq!(turn, app.turn);
+        submit(&mut app, "first");
+        submit(&mut app, "second");
+        app.set_input("draft".into());
+        app.send_queue_now();
+        assert_eq!(app.turn, turn + 1);
+        assert!(app.queued_input.is_empty() && app.input_buffer.is_empty());
+        let mut history = app.conversation.iter().rev();
+        assert_eq!(
+            history.next().unwrap().content.as_deref(),
+            Some("first\n\nsecond\n\ndraft")
+        );
+        assert_eq!(
+            history.next().unwrap().content.as_deref(),
+            Some("partial answer")
+        );
+        assert!(app.busy());
     }
 
     #[tokio::test]
