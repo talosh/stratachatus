@@ -164,7 +164,15 @@ pub fn render_call_result(result: Value) -> Result<String> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
-                "image" | "audio" => format!(
+                // a picture is kept for the model (api/media.rs: sent as an image_url part to vision servers)
+                "image" => match crate::api::media::save(
+                    c.get("data").and_then(Value::as_str).unwrap_or(""),
+                    c.get("mimeType").and_then(Value::as_str).unwrap_or(""),
+                ) {
+                    Ok(mark) => mark,
+                    Err(e) => format!("[image content, not shown: {e}]"),
+                },
+                "audio" => format!(
                     "[{} content ({}), not shown]",
                     c["type"].as_str().unwrap_or(""),
                     c.get("mimeType")
@@ -291,7 +299,12 @@ mod tests {
             json!({"content":[{"type":"image","data":"xx","mimeType":"image/png"}]}),
         )
         .unwrap();
-        assert_eq!(img, "[image content (image/png), not shown]");
+        assert!(img.starts_with(crate::api::media::MARK), "{img}");
+        let bad = render_call_result(
+            json!({"content":[{"type":"image","data":"xx","mimeType":"image/svg+xml"}]}),
+        )
+        .unwrap();
+        assert!(bad.starts_with("[image content, not shown"), "{bad}");
         let err = render_call_result(
             json!({"content":[{"type":"text","text":"rate limited"}],"isError":true}),
         )

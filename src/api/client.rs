@@ -238,6 +238,8 @@ fn wants_progress(url: &str) -> bool {
 /// went stale. Not part of the rendered prompt, so the cache is unaffected.
 pub fn request_body(request: &crate::api::types::ChatRequest) -> Result<serde_json::Value> {
     let mut body = serde_json::to_value(request)?;
+    // pictures tools returned (marker lines) go out as image_url parts
+    crate::api::media::expand(&mut body);
     if request.stream {
         body["stream_options"] = serde_json::json!({"include_usage": true});
     }
