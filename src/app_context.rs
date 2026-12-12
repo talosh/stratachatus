@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::api::client::{ApiClient, StreamEvent};
 use crate::api::context::{grouped, short};
@@ -47,7 +47,8 @@ pub struct Compaction {
     /// Send the pending request (user message / tool results) once done.
     resume: bool,
     warm_after: bool,
-    started: Instant,
+    pub started: Instant,
+    pub progress: watch::Receiver<SummaryProgress>,
     before_tokens: u64,
     snapshot: Vec<Message>,
     cut: usize,
@@ -57,6 +58,14 @@ impl Drop for Compaction {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SummaryProgress {
+    Waiting,
+    Reading(crate::api::types::PromptProgress),
+    Reasoning(usize),
+    Writing(usize),
 }
 
 /// Outcome of the summary request.
@@ -409,8 +418,9 @@ impl App {
         let tx = self.event_tx.clone();
         self.compact_seq += 1;
         let id = self.compact_seq;
+        let (progress_tx, progress) = watch::channel(SummaryProgress::Waiting);
         let task = tokio::spawn(async move {
-            let outcome = run_summary(client, request).await;
+            let outcome = run_summary(client, request, progress_tx).await;
             let _ = tx.send(AppEvent::CompactDone { id, outcome });
         });
         self.compaction = Some(Compaction {
@@ -423,6 +433,7 @@ impl App {
                 && cfg.warm_after_idle_compact
                 && !self.bg_tasks.has_running_tasks(),
             started: Instant::now(),
+            progress,
             before_tokens: before,
             snapshot: snapshot.to_vec(),
             cut,
@@ -913,19 +924,31 @@ fn prune_dir(dir: &std::path::Path, keep: usize) {
 }
 
 /// Run the summary request and collect its text.
-async fn run_summary(client: ApiClient, request: ChatRequest) -> CompactOutcome {
+async fn run_summary(
+    client: ApiClient,
+    request: ChatRequest,
+    progress: watch::Sender<SummaryProgress>,
+) -> CompactOutcome {
     let (stx, mut srx) = mpsc::unbounded_channel();
     let collect = async {
         let mut text = String::new();
         let mut usage = None;
+        let mut reasoning_bytes = 0;
         while let Some(ev) = srx.recv().await {
             match ev {
-                StreamEvent::Token(t) => text.push_str(&t),
+                StreamEvent::Token(t) => {
+                    text.push_str(&t);
+                    progress.send_replace(SummaryProgress::Writing(text.len()));
+                }
+                StreamEvent::Reasoning(t) => {
+                    reasoning_bytes += t.len();
+                    progress.send_replace(SummaryProgress::Reasoning(reasoning_bytes));
+                }
+                StreamEvent::PromptProgress(pp) => {
+                    progress.send_replace(SummaryProgress::Reading(pp));
+                }
                 StreamEvent::Usage(u) => usage = Some(u),
-                StreamEvent::Reasoning(_)
-                | StreamEvent::ToolCallDelta(_)
-                | StreamEvent::PromptProgress(_)
-                | StreamEvent::Done => {}
+                StreamEvent::ToolCallDelta(_) | StreamEvent::Done => {}
             }
         }
         (text, usage)

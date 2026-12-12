@@ -409,6 +409,44 @@ fn progress_label(pp: &crate::api::types::PromptProgress) -> String {
     s
 }
 
+fn progress_tail(text: &str, width: usize) -> String {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(width.min(160)));
+    let mut out = String::from(if start > 0 { "…" } else { "" });
+    out.extend(
+        text[start..]
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c }),
+    );
+    out
+}
+
+fn tool_inputs(
+    lines: &mut Vec<Line<'_>>,
+    calls: &std::collections::HashMap<u32, crate::api::types::ToolCall>,
+    prefix: &str,
+    width: usize,
+    status: Style,
+    text_style: Style,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let mut calls: Vec<_> = calls.iter().collect();
+    calls.sort_unstable_by_key(|(index, _)| **index);
+    for (_, call) in calls {
+        let name = &call.function.name;
+        let args = &call.function.arguments;
+        let name = if name.is_empty() { "tool" } else { name };
+        lines.push(Line::styled(
+            format!("{prefix}Receiving {name} input · {} bytes", args.len()),
+            status,
+        ));
+        if !args.is_empty() {
+            lines.push(Line::styled(progress_tail(args, width), text_style));
+        }
+    }
+}
+
 fn get_collapsed_preview(content: &str, max_len: usize) -> String {
     let first_line = content.lines().next().unwrap_or(content);
     let preview = truncate_display(first_line, max_len);
@@ -656,7 +694,15 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                     .add_modifier(Modifier::ITALIC),
             )));
         }
-        let mut tail: Vec<&str> = app.tool_output_buffer.lines().rev().take(TAIL).collect();
+        // Limit a partial line too: a tool can print megabytes without a newline.
+        let start = app
+            .tool_output_buffer
+            .ceil_char_boundary(app.tool_output_buffer.len().saturating_sub(8192));
+        let mut tail: Vec<&str> = app.tool_output_buffer[start..]
+            .lines()
+            .rev()
+            .take(TAIL)
+            .collect();
         tail.reverse();
         for line in tail {
             lines.extend(
@@ -726,6 +772,62 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         }
     }
 
+    let status = Style::default().fg(theme.muted);
+    tool_inputs(
+        &mut lines,
+        &app.assembling_tool_calls,
+        "",
+        width,
+        status,
+        text_style,
+    );
+    for state in app.subagent_states.iter().filter(|s| !s.done) {
+        let prefix = format!("[agent-{}] ", state.index);
+        tool_inputs(
+            &mut lines,
+            &state.assembling_tool_calls,
+            &prefix,
+            width,
+            status,
+            text_style,
+        );
+        if state.output_bytes > 0 {
+            lines.push(Line::styled(
+                format!(
+                    "{prefix}{} bytes of output · {}",
+                    state.output_bytes,
+                    progress_tail(state.output_tail.trim_end(), width)
+                ),
+                status,
+            ));
+        }
+    }
+    if let Some((name, started)) = &app.running_tool {
+        let bytes = app.tool_output_buffer.len();
+        let elapsed = elapsed(*started);
+        let detail = if bytes > 0 {
+            format!("{bytes} bytes of output shown")
+        } else {
+            "waiting for output".into()
+        };
+        lines.push(Line::styled(
+            format!("Running {name} · {elapsed} · {detail}"),
+            status,
+        ));
+    }
+    if let Some(job) = &app.compaction {
+        use crate::app_context::SummaryProgress;
+        let phase = match *job.progress.borrow() {
+            SummaryProgress::Waiting => "waiting for model".to_owned(),
+            SummaryProgress::Reading(pp) => progress_label(&pp),
+            SummaryProgress::Reasoning(n) => format!("reasoning · {n} bytes"),
+            SummaryProgress::Writing(n) => format!("writing summary · {n} bytes"),
+        };
+        lines.push(Line::styled(
+            format!("Compacting · {} · {phase}", elapsed(job.started)),
+            status,
+        ));
+    }
     pending_lines(&mut lines, app, theme, area.width);
 
     let visible_height = area.height.saturating_sub(2) as usize;
@@ -796,6 +898,28 @@ mod tests {
     fn test_app() -> App {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         App::new(Default::default(), Default::default(), tx, None).unwrap()
+    }
+
+    #[test]
+    fn live_argument_preview_is_bounded_and_cleared_on_stop() {
+        use crate::api::client::StreamEvent;
+        use crate::api::types::{DeltaFunctionCall, DeltaToolCall};
+        let mut app = test_app();
+        let args = format!("{} tail", "🦀".repeat(100));
+        app.handle_stream_event(StreamEvent::ToolCallDelta(DeltaToolCall {
+            index: 0,
+            id: None,
+            call_type: None,
+            function: Some(DeltaFunctionCall {
+                name: Some("write_file".into()),
+                arguments: Some(args),
+            }),
+        }));
+        let screen = render(&app, 60, 16);
+        assert!(screen.contains("Receiving write_file input · 405 bytes"));
+        assert!(screen.contains("tail"));
+        app.stop_turn();
+        assert!(!render(&app, 60, 16).contains("Receiving write_file"));
     }
 
     #[tokio::test]

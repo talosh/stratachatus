@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.13] - 2026-12-12
+
+### Added
+
+- Live tool argument previews and byte counts, elapsed time for running tools,
+  and shell output updates before the next newline.
+- Live compaction status during prompt processing, reasoning, and summary
+  generation, including when compaction overlaps tool execution.
+
 ## [0.5.12] - 2026-12-11
 
 ### Changed

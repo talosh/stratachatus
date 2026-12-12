@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 use crate::tools::Tool;
@@ -86,7 +86,6 @@ pub struct ShellOutput {
 const KEEP_BYTES: usize = 4 << 20;
 /// Output shown live per command.
 const MAX_LIVE_BYTES: usize = 2 << 20;
-const MAX_LINE_BYTES: u64 = 64 << 10;
 /// How long to wait for more output once the shell itself has exited.
 const LINGER: Duration = Duration::from_secs(2);
 
@@ -208,22 +207,27 @@ pub async fn run(
         .map(|(stream, prefix)| {
             let tx = line_tx.clone();
             tokio::spawn(async move {
-                let mut reader = tokio::io::BufReader::new(stream);
-                let mut buf = Vec::new();
-                // A "line" of endless output without newlines is cut up.
-                while let Ok(n) = (&mut reader)
-                    .take(MAX_LINE_BYTES)
-                    .read_until(b'\n', &mut buf)
-                    .await
-                {
+                let mut stream = stream;
+                let mut buf = [0; 8192];
+                let mut pending = Vec::new();
+                let mut line_start = true;
+                while let Ok(n) = stream.read(&mut buf).await {
+                    pending.extend_from_slice(&buf[..n]);
+                    let text = if n == 0 {
+                        String::from_utf8_lossy(&pending).into_owned()
+                    } else {
+                        crate::api::stream::take_utf8(&mut pending)
+                    };
+                    for part in text.split_inclusive('\n') {
+                        let label = if line_start { prefix } else { "" };
+                        line_start = part.ends_with('\n');
+                        if tx.send(format!("{label}{part}")).await.is_err() {
+                            return;
+                        }
+                    }
                     if n == 0 {
                         break;
                     }
-                    let line = String::from_utf8_lossy(&buf).into_owned();
-                    if tx.send(format!("{prefix}{line}")).await.is_err() {
-                        break;
-                    }
-                    buf.clear();
                 }
             })
         })
@@ -456,6 +460,26 @@ mod tests {
             got.push(l);
         }
         assert_eq!(got, vec!["a\n", "b\n"]);
+    }
+
+    #[tokio::test]
+    async fn partial_stderr_is_visible_before_exit() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        let signal = dir.path().join("continue");
+        let command = format!(
+            "printf abc >&2; while [ ! -e '{}' ]; do sleep 0.02; done; printf 'def\\n' >&2",
+            signal.display()
+        );
+        let run =
+            tokio::spawn(async move { run(&command, Duration::from_secs(5), Some(tx)).await });
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(first.as_deref(), Some("stderr: abc"));
+        std::fs::write(signal, "").unwrap();
+        let out = run.await.unwrap();
+        assert!(out.success && out.text.contains("stderr: abcdef"));
     }
 
     #[test]

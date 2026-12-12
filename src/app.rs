@@ -115,6 +115,7 @@ pub struct App {
     pub event_tx: mpsc::UnboundedSender<AppEvent>,
     pub pending_tool_calls: Vec<ToolCall>,
     pub assembling_tool_calls: HashMap<u32, ToolCall>,
+    pub running_tool: Option<(String, std::time::Instant)>,
     pub tool_output_buffer: String,
     /// Lines in `tool_output_buffer` (counted as chunks arrive).
     pub tool_output_lines: usize,
@@ -431,6 +432,7 @@ impl App {
             event_tx,
             pending_tool_calls: Vec::new(),
             assembling_tool_calls: HashMap::new(),
+            running_tool: None,
             tool_output_buffer: String::new(),
             tool_output_lines: 0,
             thinking_buffer: String::new(),
@@ -1295,6 +1297,7 @@ impl App {
         self.pending_tool_calls.clear();
         self.pending_permission = None;
         self.permission_queue.clear();
+        self.running_tool = None;
         self.tool_output_buffer.clear();
         self.tool_output_lines = 0;
         self.subagent_states.clear();
@@ -1843,6 +1846,7 @@ impl App {
         self.pending_tool_calls.remove(0);
 
         let tool_name = tc.function.name.clone();
+        self.running_tool = Some((tool_name.clone(), std::time::Instant::now()));
         let arguments = tc.function.arguments.clone();
         let call_id = tc.id.clone();
         let tx = self.turn_tx();
@@ -1959,36 +1963,42 @@ impl App {
             _ => {}
         }
 
-        // Everything else: the shared runner. Shell output is also streamed
-        // to the chat as it arrives; the result carries the full output.
+        self.spawn_tool_runner(tc, None);
+    }
+
+    #[cfg(not(tarpaulin_include))]
+    fn spawn_tool_runner(&mut self, tc: ToolCall, agent: Option<usize>) {
         let env = self.exec_env();
+        let tx = self.turn_tx();
         self.turn_tasks.spawn(async move {
-            let (live, forward) = if tool_name == "shell" {
-                let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
-                let tx2 = tx.clone();
-                let id2 = call_id.clone();
-                let h = tokio::spawn(async move {
-                    while let Some(chunk) = lrx.recv().await {
-                        tx2.send(AppEvent::ToolOutputChunk {
-                            tool_call_id: id2.clone(),
-                            chunk,
-                        });
-                    }
-                });
-                (Some(ltx), Some(h))
-            } else {
-                (None, None)
+            let name = &tc.function.name;
+            let (output_tx, mut output_rx) = mpsc::unbounded_channel();
+            let run = crate::tools::exec::run(
+                name,
+                &tc.function.arguments,
+                &env,
+                (name == "shell").then_some(output_tx),
+            );
+            let forward = async {
+                while let Some(chunk) = output_rx.recv().await {
+                    tx.send(AppEvent::ToolOutputChunk { agent, chunk });
+                }
             };
-            let (result, success) =
-                crate::tools::exec::run(&tool_name, &arguments, &env, live).await;
-            if let Some(h) = forward {
-                let _ = h.await;
-            }
-            tx.send(AppEvent::ToolResult {
-                tool_call_id: call_id,
-                result,
-                success,
-            });
+            let ((result, success), ()) = tokio::join!(run, forward);
+            let event = match agent {
+                Some(index) => AppEvent::SubagentToolResult {
+                    index,
+                    tool_call_id: tc.id,
+                    result,
+                    success,
+                },
+                None => AppEvent::ToolResult {
+                    tool_call_id: tc.id,
+                    result,
+                    success,
+                },
+            };
+            tx.send(event);
         });
     }
 
@@ -2070,6 +2080,7 @@ impl App {
     }
 
     pub fn handle_tool_result(&mut self, tool_call_id: String, result: String, success: bool) {
+        self.running_tool = None;
         // The live shell view is done; the result carries the full output.
         self.tool_output_buffer.clear();
         self.tool_output_lines = 0;
@@ -2390,17 +2401,7 @@ impl App {
             });
             return;
         }
-        let env = self.exec_env();
-        self.turn_tasks.spawn(async move {
-            let (result, success) =
-                crate::tools::exec::run(&tool_name, &arguments, &env, None).await;
-            tx.send(AppEvent::SubagentToolResult {
-                index,
-                tool_call_id: call_id,
-                result,
-                success,
-            });
-        });
+        self.spawn_tool_runner(tc, Some(index));
     }
 
     pub fn handle_subagent_tool_result(
@@ -2414,6 +2415,8 @@ impl App {
             return;
         }
 
+        self.subagent_states[index].output_bytes = 0;
+        self.subagent_states[index].output_tail.clear();
         let display = if success {
             result.clone()
         } else {

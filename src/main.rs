@@ -466,7 +466,7 @@ async fn main() -> Result<()> {
         // the UI fall minutes behind.
         // While something runs, redraw at least once a second so elapsed
         // times move even when the server is quiet (e.g. a queued request).
-        let ticking = app.busy() || app.btw.as_ref().is_some_and(|b| !b.finished());
+        let ticking = !app.idle() || app.btw.as_ref().is_some_and(|b| !b.finished());
         let mut pending = if ticking {
             match tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv()).await {
                 Ok(ev) => ev,
@@ -631,10 +631,16 @@ async fn main() -> Result<()> {
                     app.handle_tool_result(tool_call_id, result, success);
                 }
                 AppEvent::ToolOutputChunk {
-                    tool_call_id: _,
+                    agent: Some(i),
                     chunk,
                 } => {
-                    app.tool_output_lines += chunk.matches('\n').count().max(1);
+                    if let Some(state) = app.subagent_states.get_mut(i) {
+                        state.output_bytes += chunk.len();
+                        state.output_tail = chunk;
+                    }
+                }
+                AppEvent::ToolOutputChunk { agent: None, chunk } => {
+                    app.tool_output_lines += chunk.matches('\n').count();
                     app.tool_output_buffer.push_str(&chunk);
                 }
                 ev @ (AppEvent::McpConnected { .. } | AppEvent::McpError { .. }) => {

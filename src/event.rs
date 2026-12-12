@@ -28,7 +28,7 @@ pub enum AppEvent {
         success: bool,
     },
     ToolOutputChunk {
-        tool_call_id: String,
+        agent: Option<usize>,
         chunk: String,
     },
     McpConnected {
