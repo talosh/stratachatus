@@ -161,9 +161,16 @@ pub struct App {
     pub(crate) ledger: crate::compression_ledger::Ledger,
     pub(crate) legacy_staged: Vec<crate::app_context::Segment>,
     pub(crate) legacy_archive: Vec<crate::app_context::Segment>,
-    pub(crate) idle_checked: Option<(u64, u64, u64, usize, Option<u64>)>,
+    pub(crate) idle_checked: Option<(u64, u64, u64, usize, Option<u64>, bool)>,
     pub(crate) warm_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) warm_seq: u64,
+    /// Context revision of the conversation warm-up in flight.
+    pub(crate) warm_revision: u64,
+    /// Context revision the server last read in full in this process (a
+    /// finished reply or conversation warm-up). Idle summaries extend that
+    /// cached prompt; before it, each would read the whole conversation cold
+    /// and leave nothing the next turn can reuse (measured on strata).
+    pub(crate) served_revision: Option<u64>,
     /// Set by a compaction, cleared by the next model reply: no automatic
     /// compaction twice in a row.
     pub compacted_since_reply: bool,
@@ -473,6 +480,8 @@ impl App {
             idle_checked: None,
             warm_task: None,
             warm_seq: 0,
+            warm_revision: 0,
+            served_revision: None,
             compacted_since_reply: false,
             last_compact_after: None,
             last_summary: None,
@@ -1700,6 +1709,7 @@ impl App {
 
     fn finalize_response(&mut self) {
         self.waiting_for_response = false;
+        self.served_revision = Some(self.context_revision);
         // Reset thinking state in case stream ended mid-think
         self.in_thinking = false;
         self.thinking_buffer.clear();

@@ -149,11 +149,24 @@ impl ApiClient {
         }
         reader.end(&tx)?;
         if summary && !reader.normal_stop {
-            anyhow::bail!("summary ended without a normal stop");
+            return Err(SummaryIncomplete.into());
         }
         Ok(())
     }
 }
+
+/// The server answered, but the summary stopped for another reason than a
+/// normal end (output cap, tool call): the model's fault, not the link's.
+#[derive(Debug)]
+pub struct SummaryIncomplete;
+
+impl std::fmt::Display for SummaryIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("summary ended without a normal stop")
+    }
+}
+
+impl std::error::Error for SummaryIncomplete {}
 
 /// Turns the bytes of a reply into events. Works on bytes until a line is
 /// complete: a network chunk may end in the middle of a character.

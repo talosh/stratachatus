@@ -373,10 +373,12 @@ pub struct ContextConfig {
     pub compact_min_tokens: u64,
     /// Output cap for the summary request (includes reasoning tokens).
     pub summary_max_tokens: u32,
-    /// false sends chat_template_kwargs.enable_thinking=false for the summary.
-    /// Leave it on with prompt-caching servers: on Qwen-style templates the
-    /// flag changes the rendered prompt, so the whole context is prefilled
-    /// again (measured on strata: 0 tokens reused vs 3113/3127 with it on).
+    /// false sends chat_template_kwargs.enable_thinking=false for summaries
+    /// (full and idle segments). Leave it on with prompt-caching servers: on
+    /// Qwen-style templates the flag changes the rendered prompt, so the whole
+    /// context is prefilled again (measured on strata: 0 tokens reused vs
+    /// 3113/3127 with it on). Idle segments then think at most
+    /// 512 tokens (`reasoning_budget_tokens`).
     pub summary_thinking: bool,
 }
 

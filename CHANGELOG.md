@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.17] - 2026-12-13
+
+### Fixed
+
+- Idle segment summaries no longer replace the server's cached conversation.
+  Each request extends the conversation with the same tools and thinking
+  level, with thinking capped at 512 tokens. In a 96K benchmark on strata the
+  foreground wait fell from 292 s to 103–120 s (0.5.14: 101 s).
+- Idle compression starts only after the server has read the current context.
+  A rejected summary is retried once, and then idle work skips that segment
+  instead of stalling until the next turn.
+- At the hard threshold, staged summaries are activated only when that brings
+  the context below the soft threshold. Otherwise full compaction reuses the
+  cached prompt and appends the staged summaries to the compacted message: in
+  the benchmark it kept all 10 recorded facts, where a single summary kept
+  0–10.
+
+### Added
+
+- An opt-in benchmark against a live server (`bench_context`), with results in
+  `docs/context-compression-benchmark.md`.
+
 ## [0.5.16] - 2026-12-13
 
 ### Fixed

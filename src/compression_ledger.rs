@@ -123,7 +123,13 @@ pub struct Record {
     pub output_id: Option<u64>,
     pub summary: Option<String>,
     attempt: u64,
+    /// Summaries the model produced for this segment that failed validation.
+    /// Idle work skips the segment after [`MAX_FAILURES`]; full compaction
+    /// still covers it.
+    #[serde(default)]
+    failures: u32,
 }
+const MAX_FAILURES: u32 = 2;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
     pub records: BTreeMap<u64, Record>,
@@ -257,6 +263,14 @@ impl Ledger {
     pub fn staged(&self) -> usize {
         self.records.values().filter(|s| s.state == Staged).count()
     }
+    /// Estimated tokens activating every staged summary would free.
+    pub fn staged_savings(&self) -> u64 {
+        self.records
+            .values()
+            .filter(|s| s.state == Staged)
+            .map(|s| s.original_tokens.saturating_sub(s.compressed_tokens))
+            .sum()
+    }
     fn outputs(&self) -> BTreeMap<u64, &Record> {
         self.records
             .values()
@@ -335,6 +349,7 @@ impl Ledger {
                 output_id: None,
                 summary: None,
                 attempt: 0,
+                failures: 0,
             },
         );
         self.note(id, "pending");
@@ -466,7 +481,11 @@ impl Ledger {
         let candidates: BTreeMap<_, _> = self
             .records
             .values()
-            .filter(|s| s.state == Pending && (2048..=4096).contains(&s.original_tokens))
+            .filter(|s| {
+                s.state == Pending
+                    && s.failures < MAX_FAILURES
+                    && (2048..=4096).contains(&s.original_tokens)
+            })
             .map(|s| (s.archive_refs[0], s.id))
             .collect();
         for first in h.ids() {
@@ -502,6 +521,21 @@ impl Ledger {
             self.note(t.id, "returned to pending");
         }
     }
+    /// The model's summary was unusable. The segment returns to pending and
+    /// counts a failure, unlike [`Ledger::cancel`] (preemption, link errors).
+    pub fn reject(&mut self, t: Ticket, why: &str) {
+        if self.owns(t) {
+            let s = self.records.get_mut(&t.id).unwrap();
+            s.state = Pending;
+            s.failures += 1;
+            let skip = if s.failures >= MAX_FAILURES {
+                ", skipped by idle work"
+            } else {
+                ""
+            };
+            self.note(t.id, &format!("rejected: {why}{skip}"));
+        }
+    }
     pub fn recover(&mut self) {
         let tickets: Vec<_> = self
             .records
@@ -528,13 +562,22 @@ impl Ledger {
             return false;
         }
         let s = &self.records[&t.id];
-        let tokens = compact::est_tokens(&Self::rendered(&summary));
-        if summary.trim().is_empty()
-            || compact::est_text_tokens(&summary) > 640
-            || tokens >= s.original_tokens * 3 / 4
-            || Self::locate(h, s).is_none()
-        {
+        if Self::locate(h, s).is_none() {
             self.cancel(t);
+            return false;
+        }
+        let tokens = compact::est_tokens(&Self::rendered(&summary));
+        let why = if summary.trim().is_empty() {
+            Some("empty")
+        } else if compact::est_text_tokens(&summary) > 640 {
+            Some("too long")
+        } else if tokens >= s.original_tokens * 3 / 4 {
+            Some("insufficient savings")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.reject(t, why);
             return false;
         }
         let s = self.records.get_mut(&t.id).unwrap();
@@ -576,6 +619,21 @@ impl Ledger {
             self.note(id, "committed");
         }
         Some(last)
+    }
+    /// Staged summaries whose sources all lie in `positions`, oldest first.
+    /// Full compaction supersedes them; it carries their text instead of
+    /// discarding validated detail.
+    pub fn staged_within(&self, h: &History, positions: &[usize]) -> Vec<String> {
+        let inside: BTreeSet<_> = positions.iter().map(|&i| h.ids()[i]).collect();
+        let mut found: Vec<_> = self
+            .records
+            .values()
+            .filter(|s| s.state == Staged)
+            .filter(|s| s.archive_refs.iter().all(|id| inside.contains(id)))
+            .filter_map(|s| Some((Self::locate(h, s)?.start, s.summary.clone()?)))
+            .collect();
+        found.sort_by_key(|(start, _)| *start);
+        found.into_iter().map(|(_, text)| text).collect()
     }
     /// The full job validates its captured (ID, message) prefix before calling
     /// this. Consolidate only displaced IDs. Protected messages retain identity.
@@ -659,6 +717,47 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_summaries_are_retried_once_then_skipped() {
+        let (h, mut l, e) = fixture();
+        let (t, _) = l.begin(&h, &e).unwrap();
+        l.cancel(t); // preemption is not the model's fault
+        let (t, _) = l.begin(&h, &e).unwrap();
+        assert!(!l.stage(&h, t, "x".repeat(3000)));
+        assert_eq!(l.records[&t.id].state, Pending);
+        let (retry, _) = l.begin(&h, &e).unwrap();
+        assert_eq!(retry.id, t.id, "one retry");
+        l.reject(retry, "summary ended without a normal stop");
+        let (next, _) = l.begin(&h, &e).unwrap();
+        assert_ne!(next.id, t.id, "skipped after two failures");
+        l.cancel(next);
+        assert!(l.log.back().is_some());
+        assert!(l.log.iter().any(|e| e.contains("skipped by idle work")));
+        // Saves from before the counter existed load with no failures.
+        let mut json = serde_json::to_value(&l).unwrap();
+        for r in json["records"].as_object_mut().unwrap().values_mut() {
+            r.as_object_mut().unwrap().remove("failures");
+        }
+        let old: Ledger = serde_json::from_value(json).unwrap();
+        assert_eq!(old.begin_preview(&h, &e), Some(t.id));
+    }
+    impl Ledger {
+        fn begin_preview(mut self, h: &History, e: &[bool]) -> Option<u64> {
+            self.begin(h, e).map(|(t, _)| t.id)
+        }
+    }
+
+    #[test]
+    fn staged_savings_count_only_staged_records() {
+        let (h, mut l, e) = fixture();
+        assert_eq!(l.staged_savings(), 0);
+        let (t, _) = l.begin(&h, &e).unwrap();
+        assert_eq!(l.staged_savings(), 0);
+        assert!(l.stage(&h, t, "Short result.".into()));
+        let s = &l.records[&t.id];
+        assert_eq!(l.staged_savings(), s.original_tokens - s.compressed_tokens);
+    }
 
     fn fixture() -> (History, Ledger, Vec<bool>) {
         // Two pairs with byte-identical payloads have distinct provenance.

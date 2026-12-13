@@ -8,6 +8,8 @@ mod app_schedule;
 mod app_skills;
 mod app_tools;
 mod background_extract;
+#[cfg(test)]
+mod bench_context;
 #[allow(
     dead_code,
     reason = "shared with the library, which also exposes legacy compaction helpers"

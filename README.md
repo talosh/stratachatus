@@ -349,11 +349,25 @@ Run `/tasks` to see every task with its status in the chat.
 
 Chatus checks for idle inference capacity after processing foreground events.
 Above the soft threshold it summarises eligible older messages in independent
-segments of roughly 2K–4K estimated tokens, targeting 256–512 summary tokens.
-A tool or permission wait can accommodate several segments. Foreground
-inference cancels unfinished idle work. Completed summaries can be staged and
-activated together. The chat save file includes staged summaries and an
-`archive` of the original messages with tool calls and results.
+segments of roughly 2K–4K estimated tokens, at most 250 words each. A tool or
+permission wait can accommodate several segments. Foreground inference
+cancels unfinished idle work.
+
+A segment request is the conversation as last sent plus an instruction that
+quotes the segment. It uses the same tools and thinking level as a turn, so a
+prompt-caching server reads only the instruction. Thinking is capped at 512
+tokens (`reasoning_budget_tokens`). Idle work starts only after the server has
+read the current context in this session, through a reply or a warm-up.
+Without that, strata would read the whole conversation again for each segment
+and keep nothing the next turn could reuse. An empty, overlong, truncated or
+ineffective summary is retried once. After a second failure idle work skips
+that segment; full compaction still covers it.
+
+Summaries are staged first. When idle work has nothing left to summarise,
+Chatus activates the staged summaries together and, with
+`warm_after_idle_compact`, prefills the shorter conversation in the
+background. The chat save file includes staged summaries and an `archive` of
+the original messages with tool calls and results.
 
 Each saved chat has a compression ledger. A segment records its stable ID,
 ordered source message IDs, SHA-256 source hash, estimated token counts,
@@ -374,10 +388,16 @@ token counts and depth. Older saves with evidence of compression retain their
 legacy archives and summaries. Their imported history stays protected from
 idle compression because those saves lack stable source IDs.
 
-At the hard threshold Chatus attempts full compaction before sending the next
-request. The recent tail, current instructions and open tool exchanges stay
-verbatim. `/compact [focus]` requests full compaction manually.
-Backend cancellation latency and cache reuse depend on the inference server.
+At the hard threshold Chatus activates the staged summaries if that brings the
+context below the soft threshold. Otherwise it runs full compaction over the
+unchanged conversation, which reuses the cached prompt. The staged summaries
+are then superseded, and their text is appended to the compacted summary: a
+single summary tends to drop exact values that the segment summaries kept.
+The recent tail, current instructions and open tool
+exchanges stay verbatim. `/compact [focus]` requests full compaction manually.
+Backend cancellation latency and cache reuse depend on the inference server;
+[docs/context-compression-benchmark.md](docs/context-compression-benchmark.md)
+has measurements on strata.
 
 ```toml
 [context]
@@ -389,7 +409,7 @@ compact_at_tokens = 0        # positive values override the hard fraction
 keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
 summary_max_tokens = 8192    # full summary, including reasoning
-summary_thinking = true      # full summary requests
+summary_thinking = true      # summaries keep the turn's thinking level
 ```
 
 The context window size is read from the server (`/v1/models`, then `/props`).
