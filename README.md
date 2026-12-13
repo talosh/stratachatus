@@ -96,10 +96,34 @@ min_score_chunks = 0.74               # the same for passages of earlier convers
 # embedding_query_prefix = "Represent this sentence for searching relevant passages: "
 decay_half_life_days = 90             # time decay for curated memories
 extraction_on_clear = true            # run extraction on /clear
+archive_keep_days = 180               # conversation passages kept (0 = forever)
+memory_keep_days = 0                  # remove memories unused this long (0 = never)
+backup_keep = 7                       # compressed backups kept per DB (0 = none)
+backup_every_hours = 24
 
 [servers.local]
 url = "http://localhost:11434/v1"
 ```
+
+### Age limits and backups
+
+Once a day, and at the start, each memory DB is first backed up: a
+consistent copy (`VACUUM INTO`) compressed with zstd, as
+`~/.local/state/chatus/backups/<db>/YYYYMMDD-HHMMSS.db.zst`, where `<db>` is
+`global` or the project's folder name. The newest `backup_keep` stay. To
+restore one, stop chatus and run `zstd -d FILE -o memory.db` in place of the
+DB.
+
+Then archived conversation passages older than `archive_keep_days`, and
+memories not used for `memory_keep_days` (if set), are written to
+`~/.local/state/chatus/logs/memory/<db>/*.jsonl.zst`, a log rotated and
+purged like the transcript log (`[history]`), and deleted with their vectors
+and search entries. Sessions left with no passages go too. If the log
+cannot be written, nothing is deleted.
+
+End-of-session extraction reads only what is new since the last one, at most
+the newest 120,000 characters, so a chat that runs for months is extracted a
+part at a time.
 
 Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the configured address. chatus sends requests to that server and leaves its lifecycle to the operator. If the startup probe fails, the chat log shows an error with the server address and model. Memory still saves and archives text, and recall uses SQLite full-text search whenever embeddings are unavailable.
 

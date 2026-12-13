@@ -60,10 +60,30 @@ impl App {
             .as_ref()
             .and_then(|s| s.chat_id())
             .unwrap_or_else(|| "not saved yet".into());
+        let m = &self.config.memory;
+        let memory = match &self.memory {
+            None => "off".to_string(),
+            Some(_) => format!(
+                "passages kept {}, unused memories kept {}; {} backups every {}h in {}",
+                match m.archive_keep_days {
+                    0 => "forever".to_string(),
+                    d => format!("{d} days"),
+                },
+                match m.memory_keep_days {
+                    0 => "forever".to_string(),
+                    d => format!("{d} days"),
+                },
+                m.backup_keep,
+                m.backup_every_hours,
+                crate::transcript::Transcript::default_root()
+                    .map(|r| r.join("backups").display().to_string())
+                    .unwrap_or_default()
+            ),
+        };
         format!(
             "History\n  screen: {screen}\n  saved chat: {saved}\n  compression ledger: {} \
-             records, {} archived messages\n  transcript log: {log}\n  caches: files older \
-             than {} days are deleted",
+             records, {} archived messages\n  transcript log: {log}\n  memory: {memory}\n  \
+             caches: files older than {} days are deleted",
             self.ledger.records.len(),
             self.ledger.archive.len(),
             h.cache_keep_days
@@ -159,6 +179,51 @@ impl App {
         let keep_days = self.config.history.cache_keep_days;
         let logs = crate::transcript::chatus_logs();
         std::thread::spawn(move || crate::transcript::housekeeping(&dirs, &logs, keep_days));
+        self.memory_upkeep();
+    }
+
+    /// Back up the memory DBs and let go of what is past its age, in the
+    /// background. Says so in the chat when something was let go or it
+    /// failed.
+    fn memory_upkeep(&self) {
+        let (Some(svc), Some(root)) = (
+            self.memory.clone(),
+            crate::transcript::Transcript::default_root(),
+        ) else {
+            return;
+        };
+        let cfg = self.config.memory.clone();
+        let history = self.config.history.clone();
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let days = (cfg.archive_keep_days, cfg.memory_keep_days);
+            match svc.maintain(cfg, history, root.clone()).await {
+                Ok(reports) => {
+                    let (p, m): (usize, usize) = reports
+                        .iter()
+                        .fold((0, 0), |(p, m), (_, r)| (p + r.passages, m + r.memories));
+                    if p + m > 0 {
+                        let mut parts = Vec::new();
+                        if p > 0 {
+                            parts.push(format!("{p} archived passages older than {} days", days.0));
+                        }
+                        if m > 0 {
+                            parts.push(format!("{m} memories unused for {} days", days.1));
+                        }
+                        let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                            "Memory: moved {} to {}.",
+                            parts.join(" and "),
+                            root.join("logs/memory").display()
+                        )));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(crate::event::AppEvent::Error(format!(
+                        "memory upkeep (backup, age limits): {e}"
+                    )));
+                }
+            }
+        });
     }
 }
 

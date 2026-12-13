@@ -159,8 +159,31 @@ pub struct MemoryConfig {
     /// Seconds /exit and /quit wait for end-of-session extraction to finish.
     #[serde(default = "default_extraction_timeout")]
     pub extraction_timeout_secs: u64,
+    /// Days archived conversation passages stay in the DB (0 = keep). Older
+    /// ones are written to the memory log, then deleted with their vectors.
+    #[serde(default = "default_archive_keep_days")]
+    pub archive_keep_days: u64,
+    /// Days a saved memory may go unused before it is removed the same way
+    /// (0 = keep).
+    #[serde(default)]
+    pub memory_keep_days: u64,
+    /// Compressed backups kept of each memory DB (0 = none).
+    #[serde(default = "default_backup_keep")]
+    pub backup_keep: usize,
+    /// Hours between backups.
+    #[serde(default = "default_backup_every_hours")]
+    pub backup_every_hours: u64,
 }
 
+fn default_archive_keep_days() -> u64 {
+    180
+}
+fn default_backup_keep() -> usize {
+    7
+}
+fn default_backup_every_hours() -> u64 {
+    24
+}
 fn default_embedding_server() -> String {
     "local".into()
 }
@@ -206,6 +229,10 @@ impl Default for MemoryConfig {
             embed_max_chars: 0,
             global_db: None,
             extraction_timeout_secs: default_extraction_timeout(),
+            archive_keep_days: default_archive_keep_days(),
+            memory_keep_days: 0,
+            backup_keep: default_backup_keep(),
+            backup_every_hours: default_backup_every_hours(),
         }
     }
 }

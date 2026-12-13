@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.32] - 2026-12-13
+
+### Added
+
+- Memory DB backups: once a day (and at the start) each memory DB is
+  copied with `VACUUM INTO`, compressed with zstd, to
+  `~/.local/state/chatus/backups/<db>/YYYYMMDD-HHMMSS.db.zst`; the newest
+  `[memory] backup_keep` (7) stay, every `backup_every_hours` (24).
+- Memory age limits, after the backup: archived conversation passages
+  older than `archive_keep_days` (180), and memories unused for
+  `memory_keep_days` (0 = never), go to a compressed log
+  (`logs/memory/<db>/`, rotated and purged like the transcript log), then
+  are deleted with their vectors and search entries; sessions left empty
+  too. If the log cannot be written, nothing is deleted. The chat says when
+  something was moved. `/history` shows the settings.
+
+### Fixed
+
+- End-of-session extraction of a chat that runs for months: it sent the
+  whole session in one request, which could not fit. It now reads what is
+  new since the last extraction, at most the newest 120,000 characters.
+- A memory DB's WAL file is cut back to 16 MiB after checkpoints instead of
+  staying at its largest size.
+
 ## [0.5.31] - 2026-12-13
 
 ### Fixed

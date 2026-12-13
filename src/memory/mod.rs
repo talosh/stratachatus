@@ -6,6 +6,7 @@ mod chunk;
 mod commands;
 mod embed;
 mod extract;
+mod maintain;
 mod retrieval;
 mod schema;
 mod store;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use rusqlite::params;
 
 pub use commands::{Command, parse as parse_command, save_ack};
+pub use maintain::Report as UpkeepReport;
 pub use types::{Kind, MemoryError, Paths, RetrievedItem, Scope};
 
 use crate::config::settings::{AppConfig, ServerConfig};
@@ -217,6 +219,61 @@ impl MemoryService {
         })
         .await
         .expect("join")
+    }
+
+    /// Back up both DBs and let go of what is past its age (see
+    /// `maintain`). `root`: `<state dir>/chatus`; backups go to
+    /// `root/backups/<db>/`, what is let go to `root/logs/memory/<db>/`.
+    /// `<db>` is `global`, or the project's folder name.
+    pub async fn maintain(
+        &self,
+        cfg: crate::config::settings::MemoryConfig,
+        history: crate::config::settings::HistoryConfig,
+        root: std::path::PathBuf,
+    ) -> Result<Vec<(Scope, UpkeepReport)>, MemoryError> {
+        let stores = [
+            (Scope::Global, Arc::clone(&self.global)),
+            (Scope::Project, Arc::clone(&self.project)),
+        ];
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (scope, store) in stores {
+                let name = Self::db_name(scope, &store.path);
+                let policy = maintain::Policy {
+                    archive_keep_days: cfg.archive_keep_days,
+                    memory_keep_days: cfg.memory_keep_days,
+                    backup_keep: cfg.backup_keep,
+                    backup_every: std::time::Duration::from_secs(
+                        cfg.backup_every_hours.max(1) * 3600,
+                    ),
+                    backup_dir: root.join("backups").join(&name),
+                };
+                let mut log = history.log.then(|| {
+                    crate::transcript::Transcript::at(
+                        root.join("logs").join("memory").join(&name),
+                        &history,
+                    )
+                });
+                out.push((scope, maintain::maintain(&store, &policy, log.as_mut())?));
+                if let Some(l) = &log {
+                    l.purge();
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
+    }
+
+    /// `global`, or the project's folder name (its DB is
+    /// `<project>/.chatus/memory.db`).
+    pub fn db_name(scope: Scope, path: &Path) -> String {
+        match scope {
+            Scope::Global => "global".into(),
+            Scope::Project => crate::transcript::Transcript::folder_name(
+                path.parent().and_then(Path::parent).unwrap_or(path),
+            ),
+        }
     }
 
     /// Starts a new session row in the project DB. Returns session_id.

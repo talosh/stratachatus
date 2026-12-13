@@ -57,23 +57,67 @@ pub fn parse_payload(raw: &str) -> Option<ExtractedPayload> {
     serde_json::from_str::<ExtractedPayload>(body).ok()
 }
 
-/// Fetch the transcript for a session, concatenated role-prefixed for the LLM.
-pub fn load_transcript(store: &Store, session_id: i64) -> Result<String, MemoryError> {
+/// The most of a session one extraction reads: its newest passages. A
+/// chat that runs for months is extracted a part at a time (each /exit or
+/// restart), never all at once: that request would not fit.
+pub const EXTRACT_MAX_CHARS: usize = 120_000;
+
+/// `meta` key: the last passage (seq) of a session already extracted.
+pub fn extracted_key(session_id: i64) -> String {
+    format!("extracted_seq:{session_id}")
+}
+
+/// A session's passages not extracted yet, role-prefixed for the model:
+/// the newest of them, up to [`EXTRACT_MAX_CHARS`]. Also the last seq read.
+pub fn load_transcript(
+    store: &Store,
+    session_id: i64,
+) -> Result<(String, Option<i64>), MemoryError> {
     let conn = store.conn();
     let guard = conn.lock().expect("poisoned");
-    let mut stmt =
-        guard.prepare("SELECT role, content FROM chunks WHERE session_id = ? ORDER BY seq")?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
+    let after: i64 = guard
+        .query_row(
+            "SELECT CAST(v AS INTEGER) FROM meta WHERE k = ?",
+            params![extracted_key(session_id)],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(-1);
+    let mut stmt = guard.prepare(
+        "SELECT seq, role, content FROM chunks WHERE session_id = ? AND seq > ? ORDER BY seq DESC",
+    )?;
+    let mut rows = stmt.query(params![session_id, after])?;
+    let mut newest_first: Vec<(String, String)> = Vec::new();
+    let mut last = None;
+    let mut size = 0;
+    while let Some(r) = rows.next()? {
+        let (seq, role, content): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        last.get_or_insert(seq);
+        size += role.len() + content.len() + 4;
+        if size > EXTRACT_MAX_CHARS && !newest_first.is_empty() {
+            break;
+        }
+        newest_first.push((role, content));
+    }
     let mut out = String::new();
-    for (role, content) in rows {
+    for (role, content) in newest_first.into_iter().rev() {
         out.push_str(&role);
         out.push_str(": ");
         out.push_str(&content);
         out.push_str("\n\n");
     }
-    Ok(out)
+    Ok((out, last))
+}
+
+/// Note that a session was extracted up to `seq`.
+fn mark_extracted(store: &Store, session_id: i64, seq: i64) -> Result<(), MemoryError> {
+    let conn = store.conn();
+    let guard = conn.lock().expect("poisoned");
+    guard.execute(
+        "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)",
+        params![extracted_key(session_id), seq.to_string()],
+    )?;
+    Ok(())
 }
 
 /// An existing memory of the same kind that says the same thing: identical
@@ -174,7 +218,7 @@ pub async fn run(
     session_id: i64,
     model_name: String,
 ) -> Result<Option<String>, MemoryError> {
-    let transcript = {
+    let (transcript, last_seq) = {
         let s = Arc::clone(&store);
         tokio::task::spawn_blocking(move || load_transcript(&s, session_id))
             .await
@@ -254,6 +298,12 @@ pub async fn run(
             .await
             .map_err(|e| MemoryError::Http(format!("join: {e}")))??;
     }
+    if let Some(seq) = last_seq {
+        let s = Arc::clone(&store);
+        tokio::task::spawn_blocking(move || mark_extracted(&s, session_id, seq))
+            .await
+            .map_err(|e| MemoryError::Http(format!("join: {e}")))??;
+    }
 
     Ok(payload.title)
 }
@@ -296,6 +346,37 @@ mod tests {
             .unwrap()
             .query_row("SELECT count(*) FROM memories", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn transcripts_are_read_from_where_the_last_extraction_ended_and_capped() {
+        let (_d, s) = store();
+        {
+            let conn = s.conn();
+            let g = conn.lock().unwrap();
+            g.execute("INSERT INTO sessions(id, started_at) VALUES (1, 0)", [])
+                .unwrap();
+            let text = "w".repeat(10_000);
+            for seq in 0..30 {
+                g.execute(
+                    "INSERT INTO chunks(session_id, seq, role, content, token_count, created_at)
+                     VALUES (1, ?, 'user', ?, 1, 0)",
+                    params![seq, format!("{seq}:{text}")],
+                )
+                .unwrap();
+            }
+        }
+        let (t, last) = load_transcript(&s, 1).unwrap();
+        assert_eq!(last, Some(29));
+        assert!(t.len() <= EXTRACT_MAX_CHARS, "{}", t.len());
+        assert!(t.ends_with(&format!("29:{}\n\n", "w".repeat(10_000))));
+        assert!(!t.contains("user: 0:"), "the oldest left out");
+        mark_extracted(&s, 1, 25).unwrap();
+        let (t, last) = load_transcript(&s, 1).unwrap();
+        assert_eq!(last, Some(29));
+        assert!(t.starts_with("user: 26:"), "only what is new");
+        mark_extracted(&s, 1, 29).unwrap();
+        assert_eq!(load_transcript(&s, 1).unwrap(), (String::new(), None));
     }
 
     #[test]

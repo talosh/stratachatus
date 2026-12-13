@@ -9,4 +9,5 @@ pub mod memory;
 pub mod schedule;
 pub mod system_prompt;
 pub mod thinking;
+pub mod transcript;
 pub mod web;

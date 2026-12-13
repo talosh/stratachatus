@@ -42,18 +42,28 @@ impl Transcript {
     /// `root`: `<state dir>/chatus`. The folder name is the project's path,
     /// as for saved chats.
     pub fn new(root: &Path, project: &Path, cfg: &HistoryConfig) -> Self {
-        let name = project.to_string_lossy().replace('/', "-");
-        let mut cut = name.len().saturating_sub(200);
-        while !name.is_char_boundary(cut) {
-            cut += 1;
-        }
+        Self::at(root.join("logs").join(Self::folder_name(project)), cfg)
+    }
+
+    /// A log in `dir`, with the limits of `[history]`.
+    pub fn at(dir: PathBuf, cfg: &HistoryConfig) -> Self {
         Self {
-            dir: root.join("logs").join(&name[cut..]),
+            dir,
             rotate: cfg.log_rotate_mb.max(1) * MIB,
             keep: (cfg.log_keep_days > 0).then(|| DAY * cfg.log_keep_days as u32),
             max: cfg.log_max_mb * MIB,
             current: None,
         }
+    }
+
+    /// The folder name for a path: its `/` as `-`, at most 200 bytes.
+    pub fn folder_name(path: &Path) -> String {
+        let name = path.to_string_lossy().replace('/', "-");
+        let mut cut = name.len().saturating_sub(200);
+        while !name.is_char_boundary(cut) {
+            cut += 1;
+        }
+        name[cut..].to_string()
     }
 
     pub fn default_root() -> Option<PathBuf> {
