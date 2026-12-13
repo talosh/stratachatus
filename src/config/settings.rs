@@ -57,6 +57,10 @@ pub struct DefaultsConfig {
     /// Thinking token budget at start (strata/llama.cpp).
     #[serde(default)]
     pub reasoning_budget_tokens: Option<u32>,
+    /// Run every tool without asking, as `--yolo` does; `--ask` turns it off
+    /// for one run. Off by default.
+    #[serde(default)]
+    pub yolo: bool,
 }
 
 fn default_server() -> String {
@@ -83,6 +87,7 @@ impl Default for DefaultsConfig {
             timestamp_messages: false,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
+            yolo: false,
         }
     }
 }
@@ -529,6 +534,13 @@ accent = "#818cf8"
         let config: AppConfig = toml::from_str("").unwrap();
         assert!(config.servers.is_empty());
         assert_eq!(config.defaults.server, "local");
+        assert!(!config.defaults.yolo);
+    }
+
+    #[test]
+    fn yolo_can_be_the_default() {
+        let config: AppConfig = toml::from_str("[defaults]\nyolo = true\n").unwrap();
+        assert!(config.defaults.yolo);
     }
 
     #[test]

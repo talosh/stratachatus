@@ -39,7 +39,7 @@ gemma4:latest: Done — wrote a hello world program to /tmp/hello.rs.
 - **Tool calling** — shell, read_file, write_file, edit_file, list_files, grep, web tools, todo, subagents, background jobs (see Tools)
 - **MCP support** — stdio, SSE, and streamable HTTP transports with auto-detection
 - **Thinking mode** — parses `<think>` tags with pretty-printed, collapsible blocks and distinct visual styling
-- **Permissions** — one policy for every caller (see Tools); allow/deny/save-always/pattern prompts; `--yolo` to skip all prompts
+- **Permissions** — one policy for every caller (see Tools); allow/deny/save-always/pattern prompts; `--yolo` or `yolo = true` in `[defaults]` to skip all prompts
 - **Skills** — Agent Skills format (`<name>/SKILL.md` plus scripts), project (`.agents/skills/`) and global (`~/.config/chatus/skills/`); the model uses them and can write new ones
 - **Project context** — loads CLAUDE.md, AGENTS.md, Cursor `.cursor/rules/*.mdc`, and `.chatus/context.md` as system prompts
 - **Themes** — dark/light presets with per-color hex overrides including thinking-specific colors
@@ -141,6 +141,7 @@ server = "local"
 model = "llama3:8b"
 show_thinking = true  # show/hide thinking blocks (default: true)
 timestamp_messages = false  # put the current UTC time before each user message
+yolo = false  # run every tool without asking, like --yolo (--ask overrides)
 
 [theme]
 preset = "auto"  # or "dark" / "light" / "ansi"
@@ -253,7 +254,11 @@ global file.
 chatus          # normal mode
 chatus --continue   # (-c) go on with the last chat in this folder
 chatus --yolo   # skip all permission prompts
+chatus --ask    # ask before running tools, even with yolo = true in the config
 ```
+
+To skip the prompts every time, set `yolo = true` under `[defaults]` in
+`~/.config/chatus/config.toml`.
 
 Chats are saved as they go, in `~/.local/state/chatus/chats/<folder>/` (the
 last 20 per folder, readable by you only). `--continue` reopens the last one

@@ -61,6 +61,7 @@ Usage: chatus [options]
 
   -c, --continue   go on with the last chat in this folder
       --yolo       run every tool without asking
+      --ask        ask before running tools, even with yolo in the config
   -V, --version    show the installed version
   -h, --help       show this
 
@@ -95,7 +96,7 @@ fn terminal_output_suppresses_bells() {
 #[cfg(not(tarpaulin_include))]
 #[tokio::main]
 async fn main() -> Result<()> {
-    let (mut yolo, mut continue_chat) = (false, false);
+    let (mut yolo, mut ask, mut continue_chat) = (false, false, false);
     // Internal: `--extract-session ID [--server NAME] [--model M]`, the
     // detached memory extraction /exit leaves behind (see background_extract).
     let mut extract = background_extract::Job::default();
@@ -108,6 +109,7 @@ async fn main() -> Result<()> {
         };
         match arg.to_str() {
             Some("--yolo") => yolo = true,
+            Some("--ask") => ask = true,
             Some("--continue" | "-c") => continue_chat = true,
             Some("--extract-session") => {
                 if let Ok(id) = value().parse() {
@@ -200,9 +202,7 @@ async fn main() -> Result<()> {
         app.memory_disabled_reason = Some(reason);
     }
 
-    if yolo {
-        app.yolo = true;
-    }
+    app.yolo = !ask && (yolo || app.config.defaults.yolo);
 
     // Recover orphan sessions on startup
     if let Some(svc) = memory {
