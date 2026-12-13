@@ -289,13 +289,23 @@ async fn run_backend(
     work: &PathBuf,
     out_file: &Path,
 ) -> Result<Outcome> {
-    let child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    command
         .args(argv(cfg, backend, &prompt(question), out_file))
         .current_dir(work)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    // Its own session: it cannot open /dev/tty and write over the screen.
+    // SAFETY: setsid is async-signal-safe and touches no Rust state.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let child = command
         .spawn()
         .with_context(|| format!("starting {program}"))?;
     let output = match tokio::time::timeout(

@@ -337,6 +337,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `ultrathink` (in a message) | Max thinking for that turn, including its tool calls |
 | `Ctrl+C` | Cancel a running compaction / Stop the model and its tools (when busy) / Quit (when idle) |
 | `Ctrl+T` | Toggle thinking display |
+| `Ctrl+L` | Repaint the screen (clears anything another program wrote over it) |
 | `Esc` `Esc` `Esc` (quickly) | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
 | `Enter` while the model works | Queues the message; it is sent when the model is done |
 | `Alt+Enter` while the model works | Sends the message now: it goes into the very next request, right after the current tool results, and the model carries on with it in mind |

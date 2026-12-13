@@ -822,9 +822,13 @@ impl App {
         if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
             let svc = svc.clone();
             let content = input.clone();
+            // Into the chat, not stderr: that would write over the screen.
+            let tx = self.event_tx.clone();
             tokio::spawn(async move {
                 if let Err(e) = svc.archive_turn(sid, "user", content).await {
-                    eprintln!("[memory] archive user turn: {e}");
+                    let _ = tx.send(crate::event::AppEvent::Error(format!(
+                        "memory: archiving your message failed: {e}"
+                    )));
                 }
             });
         }
@@ -1838,9 +1842,12 @@ impl App {
                 let final_text = archived;
                 if !final_text.trim().is_empty() {
                     let svc = svc.clone();
+                    let tx = self.event_tx.clone();
                     tokio::spawn(async move {
                         if let Err(e) = svc.archive_turn(sid, "assistant", final_text).await {
-                            eprintln!("[memory] archive assistant turn: {e}");
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "memory: archiving the reply failed: {e}"
+                            )));
                         }
                     });
                 }

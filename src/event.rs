@@ -87,6 +87,9 @@ pub enum AppEvent {
     Scroll(i32),
     Resize,
     Error(String),
+    /// A note for the chat from background work (never stderr: that would
+    /// write over the screen).
+    Notice(String),
     MemoryStatus {
         disabled: bool,
         reason: String,

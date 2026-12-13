@@ -225,7 +225,11 @@ async fn main() -> Result<()> {
             if let Ok(n) = svc.recover_orphans(&api, model, resumed).await
                 && n > 0
             {
-                eprintln!("[memory] recovered {n} orphan session(s)");
+                // The screen is up by now: a note in the chat, not stderr.
+                let _ = tx.send(AppEvent::Notice(format!(
+                    "Memory: saved {n} earlier session{} that ended without it.",
+                    if n == 1 { "" } else { "s" }
+                )));
             }
         });
     }
@@ -517,7 +521,8 @@ async fn main() -> Result<()> {
                 | AppEvent::MemoryExtractionDone { .. }
                 | AppEvent::McpConnected { .. }
                 | AppEvent::McpError { .. }
-                | AppEvent::Error(_) => {}
+                | AppEvent::Error(_)
+                | AppEvent::Notice(_) => {}
                 // Stream, tool, subagent, compression and background events:
                 // the work is moving (see the heartbeat's "stalled").
                 _ => app.auto.progress = std::time::Instant::now(),
@@ -570,6 +575,12 @@ async fn main() -> Result<()> {
                         }
                         KeyCode::Char('p' | 'P') if alt => {
                             app.toggle_prompt_view();
+                            true
+                        }
+                        // Repaint everything: clears what another program
+                        // wrote over the screen.
+                        KeyCode::Char('l' | 'L') if ctrl => {
+                            terminal.clear()?;
                             true
                         }
                         _ => false,
@@ -758,6 +769,9 @@ async fn main() -> Result<()> {
                 AppEvent::Error(e) => {
                     app.messages
                         .push(app::ChatEntry::System(format!("Error: {e}")));
+                }
+                AppEvent::Notice(note) => {
+                    app.messages.push(app::ChatEntry::System(note));
                 }
                 AppEvent::SubagentStream { index, event } => {
                     app.handle_subagent_stream(index, event);
