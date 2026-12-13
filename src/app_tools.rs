@@ -40,6 +40,9 @@ impl App {
         defs.extend(mcp);
         defs.extend(self.todo_tool_definitions());
         defs.push(crate::subagent::tool_definition());
+        if scope == Scope::Main && self.auto_entry().is_some() {
+            defs.push(crate::autonomy::tool_definition());
+        }
         let excluded: &[&str] = match scope {
             Scope::Main => &[],
             Scope::Subagent => &["subagent", "bg_run", "bg_status", "bg_cancel"],
@@ -128,6 +131,9 @@ impl App {
                 self.handle_todo(name, arguments)
             }
             catalog::TOOL_INFO => self.catalog(scope).info(arguments),
+            crate::autonomy::NEXT_CYCLE if scope == Scope::Main => {
+                self.handle_next_cycle(arguments)
+            }
             "bg_status" if scope == Scope::Main => {
                 let label =
                     serde_json::from_str::<crate::tools::background::BgStatusArgs>(arguments)

@@ -7,8 +7,16 @@ mod app_prompt_view;
 mod app_schedule;
 mod app_skills;
 mod app_tools;
+mod autonomy;
 mod background_extract;
+#[cfg(test)]
+mod bench_context;
+#[allow(
+    dead_code,
+    reason = "shared with the library, which also exposes legacy compaction helpers"
+)]
 mod compact;
+mod compression_ledger;
 mod config;
 mod event;
 mod history;
@@ -54,6 +62,7 @@ Usage: chatus [options]
 
   -c, --continue   go on with the last chat in this folder
       --yolo       run every tool without asking
+      --ask        ask before running tools, even with yolo in the config
   -V, --version    show the installed version
   -h, --help       show this
 
@@ -88,7 +97,7 @@ fn terminal_output_suppresses_bells() {
 #[cfg(not(tarpaulin_include))]
 #[tokio::main]
 async fn main() -> Result<()> {
-    let (mut yolo, mut continue_chat) = (false, false);
+    let (mut yolo, mut ask, mut continue_chat) = (false, false, false);
     // Internal: `--extract-session ID [--server NAME] [--model M]`, the
     // detached memory extraction /exit leaves behind (see background_extract).
     let mut extract = background_extract::Job::default();
@@ -101,6 +110,7 @@ async fn main() -> Result<()> {
         };
         match arg.to_str() {
             Some("--yolo") => yolo = true,
+            Some("--ask") => ask = true,
             Some("--continue" | "-c") => continue_chat = true,
             Some("--extract-session") => {
                 if let Ok(id) = value().parse() {
@@ -193,9 +203,7 @@ async fn main() -> Result<()> {
         app.memory_disabled_reason = Some(reason);
     }
 
-    if yolo {
-        app.yolo = true;
-    }
+    app.yolo = !ask && (yolo || app.config.defaults.yolo);
 
     // Recover orphan sessions on startup
     if let Some(svc) = memory {
@@ -303,6 +311,12 @@ async fn main() -> Result<()> {
             app.messages.push(app::ChatEntry::System(note));
         }
         app.scheduler = Some(sched);
+        // Continuous operation, if SCHEDULE.md has it: before the prefill,
+        // since it adds the next_cycle tool.
+        app.auto.path = dirs::state_dir()
+            .or_else(dirs::cache_dir)
+            .map(|d| autonomy::heartbeat_path(&d, &project_dir));
+        app.auto_follow_schedule();
     }
     // Tool list and system messages are final now: prefill them while the
     // user types the first message ([context] warm_on_start).
@@ -490,7 +504,30 @@ async fn main() -> Result<()> {
             };
             match event {
                 AppEvent::Turn { .. } => {} // unwrapped above
-                AppEvent::StreamFailed(e) => app.handle_stream_failed(e),
+                AppEvent::Key(_) | AppEvent::Paste(_) | AppEvent::Scroll(_) => {
+                    app.auto.human = std::time::Instant::now();
+                }
+                AppEvent::Resize
+                | AppEvent::IdleTick
+                | AppEvent::BackgroundTaskPoll
+                | AppEvent::HealthCheck(_)
+                | AppEvent::ModelsLoaded(_)
+                | AppEvent::ContextLimit { .. }
+                | AppEvent::MemoryStatus { .. }
+                | AppEvent::MemoryExtractionDone { .. }
+                | AppEvent::McpConnected { .. }
+                | AppEvent::McpError { .. }
+                | AppEvent::Error(_) => {}
+                // Stream, tool, subagent, compression and background events:
+                // the work is moving (see the heartbeat's "stalled").
+                _ => app.auto.progress = std::time::Instant::now(),
+            }
+            match event {
+                AppEvent::Turn { .. } => {} // unwrapped above
+                AppEvent::StreamFailed(id, e) if id == app.request_seq => {
+                    app.handle_stream_failed(e)
+                }
+                AppEvent::StreamFailed(..) => {}
                 AppEvent::SubagentFailed { index, error } => {
                     app.handle_subagent_failed(index, error);
                 }
@@ -563,7 +600,9 @@ async fn main() -> Result<()> {
                     } else {
                         match key.code {
                             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                if app.compaction.is_some() {
+                                if app.compaction.is_some()
+                                    && !(app.busy() && app.idle_compaction())
+                                {
                                     app.cancel_compaction();
                                 } else if app.busy() {
                                     app.abort_streaming();
@@ -630,7 +669,8 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                AppEvent::Stream(stream_event) => {
+                AppEvent::Stream(id, _) if id != app.request_seq => {}
+                AppEvent::Stream(_, stream_event) => {
                     app.last_activity = std::time::Instant::now();
                     let done = matches!(stream_event, crate::api::client::StreamEvent::Done);
                     app.handle_stream_event(stream_event);
@@ -661,20 +701,20 @@ async fn main() -> Result<()> {
                 ev @ (AppEvent::McpConnected { .. } | AppEvent::McpError { .. }) => {
                     app.handle_mcp_event(ev, true).await;
                 }
-                AppEvent::CompactDone { id, outcome } => {
+                AppEvent::CompactDone { id } => {
                     app.last_activity = std::time::Instant::now();
-                    app.finish_compaction(id, outcome);
+                    app.collect_compaction(id);
                 }
                 AppEvent::CacheWarmed {
+                    id,
                     kind,
                     secs,
                     prompt_tokens,
                     error,
                 } => {
-                    app.on_cache_warmed(kind, secs, prompt_tokens, error);
+                    app.on_cache_warmed(id, kind, secs, prompt_tokens, error);
                 }
                 AppEvent::IdleTick => {
-                    app.maybe_idle_compact();
                     app.schedule_tick();
                     app.skills_poll();
                 }
@@ -783,7 +823,11 @@ async fn main() -> Result<()> {
 
         if app.should_quit {
             app.save_chat_on_quit();
+            app.auto_shutdown();
             break;
+        }
+        if event_rx.is_empty() {
+            app.maybe_idle_compact();
         }
         app.save_chat();
     }

@@ -39,7 +39,7 @@ gemma4:latest: Done — wrote a hello world program to /tmp/hello.rs.
 - **Tool calling** — shell, read_file, write_file, edit_file, list_files, grep, web tools, todo, subagents, background jobs (see Tools)
 - **MCP support** — stdio, SSE, and streamable HTTP transports with auto-detection
 - **Thinking mode** — parses `<think>` tags with pretty-printed, collapsible blocks and distinct visual styling
-- **Permissions** — one policy for every caller (see Tools); allow/deny/save-always/pattern prompts; `--yolo` to skip all prompts
+- **Permissions** — one policy for every caller (see Tools); allow/deny/save-always/pattern prompts; `--yolo` or `yolo = true` in `[defaults]` to skip all prompts
 - **Skills** — Agent Skills format (`<name>/SKILL.md` plus scripts), project (`.agents/skills/`) and global (`~/.config/chatus/skills/`); the model uses them and can write new ones
 - **Project context** — loads CLAUDE.md, AGENTS.md, Cursor `.cursor/rules/*.mdc`, and `.chatus/context.md` as system prompts
 - **Themes** — dark/light presets with per-color hex overrides including thinking-specific colors
@@ -141,6 +141,7 @@ server = "local"
 model = "llama3:8b"
 show_thinking = true  # show/hide thinking blocks (default: true)
 timestamp_messages = false  # put the current UTC time before each user message
+yolo = false  # run every tool without asking, like --yolo (--ask overrides)
 
 [theme]
 preset = "auto"  # or "dark" / "light" / "ansi"
@@ -197,9 +198,12 @@ not allow `echo hi; rm x`.
 Writing to `.git/` or `.chatus/` inside the project asks, too.
 
 **Deferred tools.** The tool list is part of the prompt prefix the server
-caches, so it never changes mid-session. Rarely used tools are only listed by
-name in `tool_info`; the model reads a definition with `tool_info` and calls the
-tool with `use_tool(name, arguments)`:
+caches, so it never changes mid-session. Rarely used tools are listed in
+`tool_info` by name and parameter names, such as
+`mcp_agents_codex_task(prompt, cwd?, sandbox?, timeout_secs?)`. The model reads
+a full definition with `tool_info` and calls the tool with
+`use_tool(name, arguments)`. A `tool_info` call wrapped in `use_tool` is
+answered as `tool_info`:
 
 ```toml
 [tools]
@@ -253,7 +257,28 @@ global file.
 chatus          # normal mode
 chatus --continue   # (-c) go on with the last chat in this folder
 chatus --yolo   # skip all permission prompts
+chatus --ask    # ask before running tools, even with yolo = true in the config
 ```
+
+To skip the prompts every time, set `yolo = true` under `[defaults]` in
+`~/.config/chatus/config.toml`.
+
+The header shows the model and server, then the context in use with the
+last request's prefill and generation speed, then compression:
+
+```
+Context: 62.3k / 98.3k (63.3%) · last 62.3k in (59.1k cached) / 1.4k out · prefill 3.1k @ 839 t/s · gen 102 t/s
+Compression: idle from 34.4k, full at 78.6k · compressing segment 31 · 2 staged −9.8k · recovered 55.9k · last segment 2.9k→212 in 14s
+```
+
+Speeds come from the server's `timings` (llama.cpp, strata). Prefill counts
+only the tokens read, not those served from the prompt cache. Servers without
+`timings` are timed by chatus and marked `≈` (network and queueing included).
+The compression line shows where idle work and full compaction start, what
+runs now, summaries staged and the tokens they will free, the tokens already
+recovered, and the last summary. `waits for a reply` means idle work starts
+once the server has read this context. Parts that do not fit the terminal
+width are left off from the end.
 
 Chats are saved as they go, in `~/.local/state/chatus/chats/<folder>/` (the
 last 20 per folder, readable by you only). `--continue` reopens the last one
@@ -284,8 +309,8 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
-| `/schedule [run NAME\|pause\|resume\|reload]` | Scheduled messages from `SCHEDULE.md` |
-| `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens |
+| `/schedule [run NAME\|pause\|resume\|stop\|start\|reload]` | Scheduled messages and continuous operation from `SCHEDULE.md` |
+| `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens, last speed |
 | `/stop` | Stop the model and its tools (or a compaction) |
 | `/always [pattern]`, `/allow`, `/deny` | Answer a permission prompt (see Tools) |
 | `/rules [remove N]` | What is always allowed in this folder; remove a rule |
@@ -347,31 +372,75 @@ Run `/tasks` to see every task with its status in the chat.
 
 ### Context compaction
 
-When the conversation grows past a threshold, older messages are replaced by a
-model-written summary; the system prompt and the most recent messages stay
-verbatim. Use `/compact [focus]` while waiting on a tool, or let auto-compaction
-start during a tool wait when the context is already over the threshold. Active
-tool calls and their results are kept verbatim. If the tools finish first, the
-next model request waits for compaction.
+Chatus checks for idle inference capacity after processing foreground events.
+Above the soft threshold it summarises eligible older messages in independent
+segments of roughly 2K–4K estimated tokens, at most 250 words each. A tool
+call with its results stays one segment however large, as long as its request
+fits the window. Leftovers of 1K–2K tokens are summarised too. Idle work
+starts during a tool call once the call has run for 10 s. Most calls end
+sooner, and cancelling a segment delays the next turn. A permission wait can
+accommodate several segments. Foreground inference cancels unfinished idle
+work.
 
-The summary request appends one instruction to the completed conversation
-history, so servers with a prompt-prefix cache (llama.cpp, strata) can reuse that
-prefix. After an idle compaction with no running background jobs, the new
-context is sent once with a 1-token reply to warm the cache.
+A segment request is the conversation as last sent plus an instruction that
+quotes the segment. It uses the same tools and thinking level as a turn, so a
+prompt-caching server reads only the instruction. Thinking is capped at 512
+tokens (`reasoning_budget_tokens`). Idle work starts only after the server has
+read the current context in this session, through a reply or a warm-up.
+Without that, strata would read the whole conversation again for each segment
+and keep nothing the next turn could reuse. An empty, overlong, truncated or
+ineffective summary is retried once. After a second failure idle work skips
+that segment; full compaction still covers it.
+
+Summaries are staged first. When idle work has nothing left to summarise and
+the staged summaries free at least `compact_min_tokens`, Chatus activates them
+together. Activation changes early messages, so the server reads the rest of
+the conversation again (51 s for 59K tokens on strata). With
+`warm_after_idle_compact`, prefills the shorter conversation in the
+background. The chat save file includes staged summaries and an `archive` of
+the original messages with tool calls and results.
+
+Each saved chat has a compression ledger. A segment records its stable ID,
+ordered source message IDs, SHA-256 source hash, estimated token counts,
+compression depth, archive references and parent segments. Restarting returns
+interrupted attempts to Pending. Staged summaries survive a restart with the
+foreground prompt intact. Activation checks the whole batch before replacing
+any messages. Full compaction links the replacement to the superseded records.
+The original message payloads are accessible by ID in `ledger.archive`.
+
+`/context` reports maintenance activity and six message-token estimates.
+**Original** expands active summaries to their original messages. **Active**
+counts the messages currently sent. **Staged** counts prepared replacement
+tokens. **Pending** counts eligible source tokens still awaiting a summary,
+including work in progress. **Protected** counts verbatim material excluded
+from the current idle plan. **Recovered** is the prompt capacity already
+reclaimed by activation. `/context log` shows recent transitions, segment IDs,
+token counts and depth. Older saves with evidence of compression retain their
+legacy archives and summaries. Their imported history stays protected from
+idle compression because those saves lack stable source IDs.
+
+At the hard threshold Chatus activates the staged summaries if that brings the
+context below the soft threshold. Otherwise it runs full compaction over the
+unchanged conversation, which reuses the cached prompt. The staged summaries
+are then superseded, and their text is appended to the compacted summary: a
+single summary tends to drop exact values that the segment summaries kept.
+The recent tail, current instructions and open tool
+exchanges stay verbatim. `/compact [focus]` requests full compaction manually.
+Backend cancellation latency and cache reuse depend on the inference server;
+[docs/context-compression-benchmark.md](docs/context-compression-benchmark.md)
+has measurements on strata.
 
 ```toml
 [context]
-auto_compact = true          # check the threshold during tool waits and before requests
-compact_threshold = 0.8      # fraction of the model's context window...
-compact_at_tokens = 0        # ...or an absolute token count (overrides when > 0)
-keep_recent_tokens = 8000    # recent messages kept verbatim (cut at a turn boundary)
-idle_compact_secs = 0        # compact after this long without activity (0 = off)...
-idle_compact_min_tokens = 32000  # ...if the context is at least this large
+auto_compact = true
+soft_compact_threshold = 0.35
+soft_compact_at_tokens = 0   # positive values override the soft fraction
+compact_threshold = 0.8
+compact_at_tokens = 0        # positive values override the hard fraction
+keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
-compact_min_tokens = 4000    # automatic compaction only if it summarises at least this much
-summary_max_tokens = 8192    # includes reasoning tokens
-summary_thinking = true      # false sends enable_thinking=false: faster decode, but on
-                             # Qwen-style templates it changes the prompt and defeats the cache
+summary_max_tokens = 8192    # full summary: half for thinking, ≤1500 words of answer
+summary_thinking = true      # summaries keep the turn's thinking level
 ```
 
 The context window size is read from the server (`/v1/models`, then `/props`).
@@ -524,19 +593,77 @@ Re-read the todo list and say in one line whether you are on track.
 
 | Key | Values |
 |---|---|
-| `when` | cron `minute hour day month weekday` in local time (`*`, `1-5`, `1,15`, `*/10`, `mon`..`sun`, `jan`..`dec`, `@hourly` `@daily` `@weekly` `@monthly`), or `every 30m` / `every 2h` / `every 1d`, `at 14:30` (daily), `at 2026-12-01 09:00` (once) |
+| `when` | cron `minute hour day month weekday` in local time (`*`, `1-5`, `1,15`, `*/10`, `mon`..`sun`, `jan`..`dec`, `@hourly` `@daily` `@weekly` `@monthly`), or `every 30m` / `every 2h` / `every 1d`, `at 14:30` (daily), `at 2026-12-01 09:00` (once), or `continuous` (below) |
 | `mode` | `queue` (default): sent when the model is idle and the input line is empty. `interrupt`: sent right away when idle; while the model is working, it goes into the very next request, after the current tool results, instead of waiting for the task to finish |
 | `missed` | `skip` (default) or `once`: a run missed while chatus was not running is sent once at startup |
 | `enabled` | `true` (default) / `false` |
 
 The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
-shows `⏰ NAME`. A message that is still waiting is not queued twice. Files are
+shows `◷ NAME`. A message that is still waiting is not queued twice. Files are
 re-read when they change, no restart needed (checked every 10 s, which is also
 the timing resolution); a message still waiting is sent as edited, or not at all
 if removed or disabled. Last runs are kept in `~/.local/state/chatus/schedule-state.json`.
 
 `/schedule` lists entries with next and last run; `/schedule run NAME` sends
 one now; `/schedule pause` / `resume`; `/schedule reload`.
+
+#### Continuous operation
+
+An entry with `when: continuous` keeps the model working: whenever it has
+finished, it gets the entry's message again after a pause, instead of
+waiting for you.
+
+```markdown
+## Autonomous operation
+- when: continuous
+- pause: 30s
+- max: 30 per hour
+
+Review your current operational state, select the next highest-value
+activity and continue pursuing your permanent objective.
+```
+
+| Key | Values |
+|---|---|
+| `pause` | time between cycles: `30s` (default), `2m`, `1h`; at least `10s` |
+| `max` | cycles per hour: `30` (default), `0` for no limit |
+
+Anything that needs the model goes first: your messages, scheduled messages
+and finished background tasks start turns of their own. The next cycle
+starts when all of these are true:
+
+- the model is idle, the input line is empty and no key was pressed for a
+  minute;
+- the pause has passed. It doubles after each turn that called no tool (up
+  to 30 minutes), grows after a failed request (1, 2, 4… minutes) and is 2
+  minutes after a message of yours;
+- fewer than `max` cycles started in the last hour;
+- no context compression is running (it gets up to 3 minutes to finish).
+
+The model sees `[Continuous operation "NAME" · cycle N]`, the message, any
+running background tasks ("do not start them again") and how the last cycle
+failed, if it did. It can call `next_cycle(minutes, reason)` (1–720) to wait
+when nothing useful can be done; a scheduled message, you or a finished
+background task can still start a turn sooner. The chat is saved before each
+cycle. The header shows the cycle and what is going on, e.g. `↻ cycle 14 ·
+waiting · next cycle 14:32:10 (pause)`.
+
+Ctrl+C holds the loop, as does `/schedule stop`; `/schedule start` goes on at
+once, and `/schedule pause` stops it with the other messages. The first cycle
+comes a minute after chatus starts, so `chatus -c` picks the loop up again
+after a restart.
+
+A heartbeat file, `~/.local/state/chatus/heartbeat/<project path>.json`, says
+what this chatus is doing: `thinking`, `tool`, `delegated` (subagents,
+background tasks), `compressing`, `waiting` (with `next_cycle_at` and any
+`wait_reason`), `held`, `paused`, `error` (`last_error`), `stalled` (busy, no
+stream, tool or compression event for 10 minutes), `idle` or `stopped` (on
+exit). It is rewritten every 10 s (`updated_at`): an older one means chatus is
+gone. It is also a lock. While a chatus whose heartbeat is current runs the
+loop, a second one in the same project leaves the loop alone. After a crash,
+the next chatus tells the model what the last heartbeat showed, so work that
+may have been half done is checked before it is repeated. A `next_cycle` wait
+carries over a restart, and so does a hold.
 
 ### System prompt
 

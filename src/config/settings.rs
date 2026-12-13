@@ -57,6 +57,10 @@ pub struct DefaultsConfig {
     /// Thinking token budget at start (strata/llama.cpp).
     #[serde(default)]
     pub reasoning_budget_tokens: Option<u32>,
+    /// Run every tool without asking, as `--yolo` does; `--ask` turns it off
+    /// for one run. Off by default.
+    #[serde(default)]
+    pub yolo: bool,
 }
 
 fn default_server() -> String {
@@ -83,6 +87,7 @@ impl Default for DefaultsConfig {
             timestamp_messages: false,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
+            yolo: false,
         }
     }
 }
@@ -345,6 +350,8 @@ pub struct ContextConfig {
     pub auto_compact: bool,
     /// Threshold as a fraction of the model's context window.
     pub compact_threshold: f64,
+    pub soft_compact_threshold: f64,
+    pub soft_compact_at_tokens: u64,
     /// Absolute threshold in tokens; overrides `compact_threshold` when > 0.
     /// Useful when the window is much larger than what is fast to prefill.
     pub compact_at_tokens: u64,
@@ -367,14 +374,18 @@ pub struct ContextConfig {
     pub max_tool_output_tokens: u64,
     /// Automatic (threshold/idle) compaction only runs if the part to be
     /// summarised is at least this large; smaller gains are not worth a
-    /// summary request. /compact ignores it.
+    /// summary request. /compact ignores it. Idle work also activates staged
+    /// summaries only once they free this much: activation makes the server
+    /// read the rest of the conversation again.
     pub compact_min_tokens: u64,
     /// Output cap for the summary request (includes reasoning tokens).
     pub summary_max_tokens: u32,
-    /// false sends chat_template_kwargs.enable_thinking=false for the summary.
-    /// Leave it on with prompt-caching servers: on Qwen-style templates the
-    /// flag changes the rendered prompt, so the whole context is prefilled
-    /// again (measured on strata: 0 tokens reused vs 3113/3127 with it on).
+    /// false sends chat_template_kwargs.enable_thinking=false for summaries
+    /// (full and idle segments). Leave it on with prompt-caching servers: on
+    /// Qwen-style templates the flag changes the rendered prompt, so the whole
+    /// context is prefilled again (measured on strata: 0 tokens reused vs
+    /// 3113/3127 with it on). Idle segments then think at most
+    /// 512 tokens (`reasoning_budget_tokens`).
     pub summary_thinking: bool,
 }
 
@@ -383,8 +394,10 @@ impl Default for ContextConfig {
         Self {
             auto_compact: true,
             compact_threshold: 0.8,
+            soft_compact_threshold: 0.35,
+            soft_compact_at_tokens: 0,
             compact_at_tokens: 0,
-            keep_recent_tokens: 8000,
+            keep_recent_tokens: 8192,
             idle_compact_secs: 0,
             idle_compact_min_tokens: 32000,
             warm_after_idle_compact: true,
@@ -398,6 +411,13 @@ impl Default for ContextConfig {
 }
 
 impl ContextConfig {
+    pub fn soft_tokens(&self, limit: Option<u64>) -> Option<u64> {
+        if self.soft_compact_at_tokens > 0 {
+            Some(self.soft_compact_at_tokens.min(limit.unwrap_or(u64::MAX)))
+        } else {
+            limit.map(|n| (n as f64 * self.soft_compact_threshold.clamp(0.0, 1.0)) as u64)
+        }
+    }
     /// Token count that triggers auto-compaction, if one can be determined.
     pub fn threshold_tokens(&self, context_limit: Option<u64>) -> Option<u64> {
         if self.compact_at_tokens > 0 {
@@ -516,6 +536,13 @@ accent = "#818cf8"
         let config: AppConfig = toml::from_str("").unwrap();
         assert!(config.servers.is_empty());
         assert_eq!(config.defaults.server, "local");
+        assert!(!config.defaults.yolo);
+    }
+
+    #[test]
+    fn yolo_can_be_the_default() {
+        let config: AppConfig = toml::from_str("[defaults]\nyolo = true\n").unwrap();
+        assert!(config.defaults.yolo);
     }
 
     #[test]

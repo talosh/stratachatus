@@ -5,6 +5,153 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.25] - 2026-12-13
+
+### Added
+
+- Continuous operation: a `SCHEDULE.md` entry with `when: continuous` is sent
+  again whenever the model has finished, after `pause` (default 30s), so it
+  keeps working toward a standing objective. Your messages, scheduled
+  messages and finished background tasks go first, and it waits while you
+  type. Turns without a tool call back off up to 30 minutes, failed requests
+  are retried 1, 2, 4… minutes later, and `max` (default 30 per hour) caps
+  the cycles. Compression in progress gets up to 3 minutes to finish.
+- `next_cycle(minutes, reason)`: the model waits when nothing useful can be
+  done (offered only while the loop runs).
+- Ctrl+C or `/schedule stop` holds the loop; `/schedule start` goes on.
+- A heartbeat file in `~/.local/state/chatus/heartbeat/` (thinking, tool,
+  delegated, compressing, waiting, held, paused, error, stalled, idle,
+  stopped) for other programs to watch. It is also a lock, so one chatus per
+  project runs the loop. After a crash, the first cycle tells the model what
+  was going on, so half-done work is checked before it is repeated.
+- The header shows the cycle and the loop's state.
+
+## [0.5.24] - 2026-12-13
+
+### Changed
+
+- Tool calls that ran show a muted ✓ (the usual console tick) instead of √,
+  also in /tasks. Scheduled messages show a plain ◷ instead of the ⏰ emoji.
+
+## [0.5.23] - 2026-12-13
+
+### Fixed
+
+- Full compaction could fail at the hard threshold with "summary ended
+  without a normal stop". The prompt set no length, and a second compaction
+  re-summarised the first summary at length: 3.4K tokens of thinking and
+  4.8K of summary reached the 8192-token cap after 84 s. The prompt now asks
+  for at most 1500 words (less for smaller `summary_max_tokens`), and
+  thinking is capped at half of `summary_max_tokens`.
+- A summary that does not end normally says why: it reached the output cap,
+  or the model called a tool.
+
+## [0.5.22] - 2026-12-13
+
+### Changed
+
+- A tool call that ran is marked with a muted `√` instead of a green `✓`,
+  and so are done tasks in `/tasks`. A pending call shows a muted `…`
+  instead of `⏳`. Denied calls keep the red `✗`.
+
+## [0.5.21] - 2026-12-13
+
+### Fixed
+
+- `use_tool(name="tool_info", ...)` is answered as `tool_info` instead of an
+  error. A model given the refusal decided `tool_info` was unavailable and
+  guessed a deferred tool's arguments.
+- The `tool_info` and `use_tool` descriptions say which to call directly.
+  The old wording ("then call it with use_tool") read as calling `tool_info`
+  through `use_tool`.
+- The deferred-tool listing shows parameter names, required first and
+  optional marked `?`, so a model that skips `tool_info` still knows them.
+
+## [0.5.20] - 2026-12-13
+
+### Fixed
+
+- Idle compression skipped every segment outside 2K–4K tokens. A tool call
+  whose results are larger is one segment, so the biggest parts of a context
+  were never compressed (a chat with 27K pending tokens had none eligible).
+  Such segments are compressed now if their request fits the window, and so
+  are leftovers of 1K–2K tokens.
+- Idle work starts during a tool call only after the call has run 10 s. One
+  segment was cancelled 12 times by tool calls ending, and each cancellation
+  delays the next turn by up to ~1.5 s on strata.
+- Idle activation waits until staged summaries free at least
+  `compact_min_tokens`. Activation makes the server read the rest of the
+  conversation again: one that freed 1.8K tokens cost a 51 s warm-up.
+
+## [0.5.19] - 2026-12-13
+
+### Added
+
+- The header shows the last request's prefill and generation speed, from the
+  server's `timings` (llama.cpp, strata) or timed by chatus (`≈`). `/usage`
+  shows the token counts behind them.
+- A third header line shows compression: where idle work and full
+  compaction start, what runs now, staged summaries and their savings,
+  tokens recovered, and the last summary's size and time.
+
+### Fixed
+
+- After idle activation or compaction the header showed `Context: —` until
+  the next reply. It shows an estimate at once, and the exact count from the
+  warm-up.
+
+## [0.5.18] - 2026-12-13
+
+### Added
+
+- `yolo = true` under `[defaults]` runs every tool without asking, as
+  `--yolo` does. `--ask` brings the prompts back for one run.
+
+## [0.5.17] - 2026-12-13
+
+### Fixed
+
+- Idle segment summaries no longer replace the server's cached conversation.
+  Each request extends the conversation with the same tools and thinking
+  level, with thinking capped at 512 tokens. In a 96K benchmark on strata the
+  foreground wait fell from 292 s to 103–120 s (0.5.14: 101 s).
+- Idle compression starts only after the server has read the current context.
+  A rejected summary is retried once, and then idle work skips that segment
+  instead of stalling until the next turn.
+- At the hard threshold, staged summaries are activated only when that brings
+  the context below the soft threshold. Otherwise full compaction reuses the
+  cached prompt and appends the staged summaries to the compacted message: in
+  the benchmark it kept all 10 recorded facts, where a single summary kept
+  0–10.
+
+### Added
+
+- An opt-in benchmark against a live server (`bench_context`), with results in
+  `docs/context-compression-benchmark.md`.
+
+## [0.5.16] - 2026-12-13
+
+### Fixed
+
+- Streamable HTTP MCP servers: when a server answers 404 to a request that
+  carried a session id (it restarted, or expired an idle session), start a new
+  session and send the request once more, as the MCP spec requires. Before,
+  every call failed with `Session not found` until chatus was restarted.
+
+## [0.5.15] - 2026-12-13
+
+### Added
+
+- Preemptible incremental context compression during idle inference periods,
+  with configurable soft and hard thresholds.
+- A persistent compression ledger with archived messages, staged summaries,
+  segment ancestry, token accounting and a transition log under `/context log`.
+
+### Fixed
+
+- Preserve current instructions and tool exchanges during compaction. Ignore
+  stale inference and maintenance events when requests or backends change.
+
 ## [0.5.14] - 2026-12-12
 
 ### Added

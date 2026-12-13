@@ -75,6 +75,75 @@ pub struct Usage {
     pub total_tokens: u32,
     #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Filled in by the client from the same chunk's `timings`, or timed
+    /// by chatus when the server sends none.
+    #[serde(skip)]
+    pub speed: Option<Speed>,
+}
+
+/// How fast one request was read and answered.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Speed {
+    /// Prompt tokens read (not served from the cache).
+    pub prefill_tokens: u64,
+    /// Tokens per second; None when nothing was read or there is no clock.
+    pub prefill_rate: Option<f64>,
+    pub gen_tokens: u64,
+    pub gen_rate: Option<f64>,
+    /// Timed by chatus, network and queueing included, not by the server.
+    pub measured: bool,
+}
+
+impl Speed {
+    /// From llama.cpp's `timings` (strata sends the same names). Read field
+    /// by field: an odd value must not cost the chunk that carries usage.
+    pub fn from_timings(t: &serde_json::Value) -> Option<Self> {
+        let num = |k: &str| {
+            t.get(k)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+        };
+        let rate = |n: &str, ms: &str, per_second: &str| {
+            num(per_second).filter(|r| *r > 0.0).or_else(|| {
+                let (n, ms) = (num(n)?, num(ms)?);
+                (n > 0.0 && ms > 0.0).then(|| n * 1000.0 / ms)
+            })
+        };
+        let s = Self {
+            prefill_tokens: num("prompt_n").unwrap_or(0.0) as u64,
+            prefill_rate: rate("prompt_n", "prompt_ms", "prompt_per_second"),
+            gen_tokens: num("predicted_n").unwrap_or(0.0) as u64,
+            gen_rate: rate("predicted_n", "predicted_ms", "predicted_per_second"),
+            measured: false,
+        };
+        (s.prefill_rate.is_some() || s.gen_rate.is_some()).then_some(s)
+    }
+
+    /// Timed by the client: the wait for the first token stands for reading
+    /// the prompt, the time from first to last token for writing.
+    pub fn measured(
+        u: &Usage,
+        sent: std::time::Instant,
+        first: std::time::Instant,
+        last: std::time::Instant,
+    ) -> Option<Self> {
+        let prefill_tokens = u64::from(
+            u.prompt_tokens
+                .saturating_sub(u.cached_tokens().unwrap_or(0)),
+        );
+        let gen_tokens = u64::from(u.completion_tokens);
+        let wait = first.saturating_duration_since(sent).as_secs_f64();
+        let writing = last.saturating_duration_since(first).as_secs_f64();
+        let s = Self {
+            prefill_tokens,
+            prefill_rate: (prefill_tokens > 0 && wait > 0.0).then(|| prefill_tokens as f64 / wait),
+            gen_tokens,
+            // The first token ends the wait; the rest were written after it.
+            gen_rate: (gen_tokens > 1 && writing > 0.0).then(|| (gen_tokens - 1) as f64 / writing),
+            measured: true,
+        };
+        (s.prefill_rate.is_some() || s.gen_rate.is_some()).then_some(s)
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -101,6 +170,9 @@ pub struct ChatResponse {
     #[serde(default)]
     pub choices: Vec<Choice>,
     pub usage: Option<Usage>,
+    /// llama.cpp / strata: speeds of the request, on the chunk with usage.
+    #[serde(default)]
+    pub timings: Option<serde_json::Value>,
     /// Prompt reading progress (llama.cpp / strata, with `return_progress`).
     #[serde(default)]
     pub prompt_progress: Option<PromptProgress>,
@@ -355,6 +427,60 @@ mod tests {
         let usage = resp.usage.unwrap();
         assert_eq!(usage.prompt_tokens, 10);
         assert_eq!(usage.total_tokens, 15);
+    }
+
+    #[test]
+    fn speed_comes_from_strata_timings() {
+        let t = serde_json::json!({"cache_n": 46_900, "prompt_n": 312, "prompt_ms": 528.8,
+            "prompt_per_second": 590.0, "predicted_n": 412, "predicted_ms": 9975.8,
+            "predicted_per_second": 41.3, "draft_n": 10});
+        let s = Speed::from_timings(&t).unwrap();
+        assert_eq!((s.prefill_tokens, s.gen_tokens), (312, 412));
+        assert_eq!((s.prefill_rate, s.gen_rate), (Some(590.0), Some(41.3)));
+        assert!(!s.measured);
+        // A fully cached prompt: strata sends null for the rate.
+        let t = serde_json::json!({"prompt_n": 0, "prompt_ms": 3.0, "prompt_per_second": null,
+            "predicted_n": 10, "predicted_ms": 500.0, "predicted_per_second": null});
+        let s = Speed::from_timings(&t).unwrap();
+        assert_eq!(s.prefill_rate, None);
+        assert_eq!(s.gen_rate, Some(20.0), "derived from n and ms");
+        assert_eq!(
+            Speed::from_timings(&serde_json::json!({"save_ms": 4})),
+            None
+        );
+    }
+
+    #[test]
+    fn odd_timings_keep_the_usage_chunk() {
+        let json = r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15},"timings":{"prompt_n":"many"}}"#;
+        let resp: ChatResponse = serde_json::from_str(json).unwrap();
+        assert!(resp.usage.is_some());
+        assert_eq!(Speed::from_timings(resp.timings.as_ref().unwrap()), None);
+    }
+
+    #[test]
+    fn measured_speed_uses_the_first_and_last_token_times() {
+        let sent = std::time::Instant::now();
+        let first = sent + std::time::Duration::from_secs(2);
+        let last = first + std::time::Duration::from_secs(10);
+        let u = Usage {
+            prompt_tokens: 1_200,
+            completion_tokens: 401,
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: Some(1_000),
+            }),
+            ..Default::default()
+        };
+        let s = Speed::measured(&u, sent, first, last).unwrap();
+        assert_eq!(s.prefill_tokens, 200);
+        assert_eq!(s.prefill_rate, Some(100.0));
+        assert_eq!(s.gen_rate, Some(40.0));
+        assert!(s.measured);
+        let one = Usage {
+            completion_tokens: 1,
+            ..Default::default()
+        };
+        assert_eq!(Speed::measured(&one, sent, first, first), None);
     }
 
     #[test]

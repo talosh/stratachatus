@@ -97,12 +97,39 @@ impl ApiClient {
         extra: serde_json::Value,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
+        self.stream_request(request, extra, tx, false).await
+    }
+
+    /// Summary text is usable only after a normal stop. In particular,
+    /// [DONE] alone cannot distinguish a length-limited partial summary.
+    pub async fn summary_stream(
+        &self,
+        request: ChatRequest,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<()> {
+        self.stream_request(
+            request,
+            serde_json::json!({"strata_checkpoint": false}),
+            tx,
+            true,
+        )
+        .await
+    }
+
+    async fn stream_request(
+        &self,
+        request: ChatRequest,
+        extra: serde_json::Value,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+        summary: bool,
+    ) -> Result<()> {
         let url = format!("{}/chat/completions", self.server.url);
         let body = full_body(&self.server.url, &request, extra)?;
         let mut req = self.http.post(&url).json(&body);
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
+        let sent = std::time::Instant::now();
         let response = req.send().await.context("failed to connect to server")?;
 
         if !response.status().is_success() {
@@ -112,7 +139,10 @@ impl ApiClient {
         }
 
         let mut stream = response.bytes_stream();
-        let mut reader = SseReader::default();
+        let mut reader = SseReader {
+            sent: Some(sent),
+            ..Default::default()
+        };
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(c) => c,
@@ -121,9 +151,40 @@ impl ApiClient {
             };
             reader.feed(&chunk, &tx)?;
         }
-        reader.end(&tx)
+        reader.end(&tx)?;
+        if summary && !reader.normal_stop {
+            return Err(SummaryIncomplete {
+                finish: reader.finish.clone(),
+            }
+            .into());
+        }
+        Ok(())
     }
 }
+
+/// The server answered, but the summary stopped for another reason than a
+/// normal end (output cap, tool call): the model's fault, not the link's.
+#[derive(Debug)]
+pub struct SummaryIncomplete {
+    /// The server's finish_reason, if it sent one.
+    pub finish: Option<String>,
+}
+
+impl std::fmt::Display for SummaryIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.finish.as_deref() {
+            Some("length") => f.write_str(
+                "the summary reached its output cap before it ended \
+                 ([context] summary_max_tokens)",
+            ),
+            Some("tool_calls") => f.write_str("the model called a tool instead of summarising"),
+            Some(other) => write!(f, "summary ended without a normal stop ({other})"),
+            None => f.write_str("summary ended without a normal stop"),
+        }
+    }
+}
+
+impl std::error::Error for SummaryIncomplete {}
 
 /// Turns the bytes of a reply into events. Works on bytes until a line is
 /// complete: a network chunk may end in the middle of a character.
@@ -132,8 +193,15 @@ struct SseReader {
     buf: Vec<u8>,
     /// A finish_reason arrived (Done was sent).
     finished: bool,
+    normal_stop: bool,
+    finish: Option<String>,
     /// The "[DONE]" line arrived.
     done_line: bool,
+    /// When the request went out, and the first and last output arrived:
+    /// the clock for servers that send no `timings`.
+    sent: Option<std::time::Instant>,
+    first: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
 }
 
 impl SseReader {
@@ -147,7 +215,7 @@ impl SseReader {
     }
 
     /// The connection closed.
-    fn end(mut self, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<()> {
+    fn end(&mut self, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<()> {
         let rest = std::mem::take(&mut self.buf);
         self.line(&String::from_utf8_lossy(&rest), tx)?;
         if !self.finished {
@@ -179,26 +247,42 @@ impl SseReader {
         if let Some(pp) = resp.prompt_progress {
             let _ = tx.send(StreamEvent::PromptProgress(pp));
         }
+        let mut output = false;
         for choice in &resp.choices {
             if let Some(ref delta) = choice.delta {
                 if let Some(ref r) = delta.reasoning_content
                     && !r.is_empty()
                 {
+                    output = true;
                     let _ = tx.send(StreamEvent::Reasoning(r.clone()));
                 }
                 if let Some(ref content) = delta.content {
+                    output |= !content.is_empty();
                     let _ = tx.send(StreamEvent::Token(content.clone()));
                 }
                 for tc in delta.tool_calls.iter().flatten() {
+                    output = true;
                     let _ = tx.send(StreamEvent::ToolCallDelta(tc.clone()));
                 }
             }
             if choice.finish_reason.is_some() && !self.finished {
                 let _ = tx.send(StreamEvent::Done);
+                self.normal_stop = choice.finish_reason.as_deref() == Some("stop");
+                self.finish = choice.finish_reason.clone();
                 self.finished = true;
             }
         }
-        if let Some(usage) = resp.usage {
+        if output {
+            let now = std::time::Instant::now();
+            self.first.get_or_insert(now);
+            self.last = Some(now);
+        }
+        if let Some(mut usage) = resp.usage {
+            usage.speed = resp
+                .timings
+                .as_ref()
+                .and_then(Speed::from_timings)
+                .or_else(|| Speed::measured(&usage, self.sent?, self.first?, self.last?));
             let _ = tx.send(StreamEvent::Usage(usage));
         }
         Ok(())
@@ -381,6 +465,53 @@ mod tests {
         assert_eq!(pp.eta_secs(), Some(4));
         assert!(matches!(evs[1], StreamEvent::PromptProgress(_)));
         assert!(matches!(&evs[2], StreamEvent::Token(t) if t == "Hi"));
+    }
+
+    #[test]
+    fn usage_carries_the_server_timings_or_the_client_clock() {
+        let usage = |evs: &[StreamEvent]| {
+            evs.iter()
+                .find_map(|e| match e {
+                    StreamEvent::Usage(u) => Some(u.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (res, evs) = read(&[
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2,\"total_tokens\":102},\"timings\":{\"prompt_n\":100,\"prompt_per_second\":800.5,\"predicted_n\":2,\"predicted_per_second\":40.0}}\n",
+            b"data: [DONE]\n",
+        ]);
+        res.unwrap();
+        let s = usage(&evs).speed.unwrap();
+        assert_eq!(
+            (s.prefill_rate, s.gen_rate, s.measured),
+            (Some(800.5), Some(40.0), false)
+        );
+
+        // No timings and no request clock (the test reader): no speed.
+        let (_, evs) = read(&[
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n",
+        ]);
+        assert!(usage(&evs).speed.is_none());
+    }
+
+    #[test]
+    fn a_cut_off_summary_says_why() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut r = SseReader::default();
+        r.feed(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"1. Primary\"},\"finish_reason\":\"length\"}]}\n",
+            &tx,
+        )
+        .unwrap();
+        assert!(!r.normal_stop);
+        let e = SummaryIncomplete { finish: r.finish };
+        assert!(e.to_string().contains("output cap"), "{e}");
+        let e = SummaryIncomplete {
+            finish: Some("tool_calls".into()),
+        };
+        assert!(e.to_string().contains("called a tool"), "{e}");
     }
 
     #[test]

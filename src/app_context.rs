@@ -10,6 +10,7 @@ use crate::api::context::{grouped, short};
 use crate::api::types::{ChatRequest, Message, ToolDefinition, Usage};
 use crate::app::{App, ChatEntry, Tint};
 use crate::compact;
+use crate::compression_ledger::Ticket;
 use crate::event::AppEvent;
 
 /// What a warm-up request prefilled.
@@ -38,6 +39,14 @@ impl CompactReason {
     }
 }
 
+/// Saved alongside the conversation, including the original tool payloads.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Segment {
+    start: usize,
+    source: Vec<Message>,
+    summary: String,
+}
+
 /// A compaction in flight.
 pub struct Compaction {
     task: tokio::task::JoinHandle<()>,
@@ -46,12 +55,15 @@ pub struct Compaction {
     during_tool_wait: bool,
     /// Send the pending request (user message / tool results) once done.
     resume: bool,
-    warm_after: bool,
+    ticket: Option<Ticket>,
+    source_ids: Vec<u64>,
+    source_hash: String,
+    revision: u64,
+    outcome: tokio::sync::oneshot::Receiver<CompactOutcome>,
     pub started: Instant,
     pub progress: watch::Receiver<SummaryProgress>,
     before_tokens: u64,
     snapshot: Vec<Message>,
-    cut: usize,
 }
 
 impl Drop for Compaction {
@@ -68,11 +80,47 @@ pub enum SummaryProgress {
     Writing(usize),
 }
 
+/// Idle work starts during a tool call only once it has run this long.
+const TOOL_WAIT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The last summary that staged a segment or compacted the context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastCompression {
+    /// An idle segment (staged), else full compaction (applied).
+    pub segment: bool,
+    /// Estimated tokens: the segment's source and its summary, or the whole
+    /// prompt before and after full compaction.
+    pub before: u64,
+    pub after: u64,
+    pub secs: u64,
+}
+
+/// What the header shows about compression.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompressionStatus {
+    pub auto: bool,
+    /// Idle work starts above this; full compaction at `full_at`.
+    pub idle_at: Option<u64>,
+    pub full_at: Option<u64>,
+    /// Running now: "compressing segment 7", "full compaction", ...
+    pub activity: Option<String>,
+    /// Above the idle threshold, but idle work waits until the server has
+    /// read this context (a reply or a warm-up).
+    pub waits_for_reply: bool,
+    pub staged: usize,
+    pub staged_savings: u64,
+    pub recovered: u64,
+    pub last: Option<LastCompression>,
+}
+
 /// Outcome of the summary request.
 #[derive(Debug)]
 pub struct CompactOutcome {
     pub result: Result<String, String>,
     pub usage: Option<Usage>,
+    /// The server answered but the summary did not end normally (output
+    /// cap, tool call). A link or server error leaves this false.
+    pub incomplete: bool,
 }
 
 impl App {
@@ -205,12 +253,8 @@ impl App {
                 let loaded = sp::load(&self.project_dir, &config_root);
                 let new_text = loaded.as_ref().map(|l| l.text.clone()).unwrap_or_default();
                 self.system_prompt_path = loaded.map(|l| l.path);
-                let changed = match self.conversation.first_mut() {
-                    Some(m) if m.role == "system" => {
-                        let changed = m.content.as_deref() != Some(new_text.as_str());
-                        m.content = Some(new_text);
-                        changed
-                    }
+                let changed = match self.conversation.first() {
+                    Some(m) if m.role == "system" => self.conversation.set_content(0, new_text),
                     _ => {
                         self.conversation.insert(
                             0,
@@ -294,26 +338,33 @@ impl App {
     }
 
     fn should_auto_compact(&self) -> bool {
-        let est = self.estimate_prompt_tokens();
-        // If the last compaction could not get below the threshold (huge
-        // tail or system prompt), wait until the context has grown by half
-        // the kept tail again instead of compacting on every step.
-        let grown = self
-            .last_compact_after
-            .is_none_or(|a| est >= a + self.config.context.keep_recent_tokens / 2);
         self.config.context.auto_compact
-            && !self.compacted_since_reply
-            && grown
-            && self.compact_threshold().is_some_and(|t| est >= t)
-            && self.worth_compacting()
+            && self
+                .compact_threshold()
+                .is_some_and(|t| self.estimate_prompt_tokens() >= t)
+            && self.history_cut().is_some()
     }
 
-    /// Whether an automatic compaction would summarise enough to pay off.
-    fn worth_compacting(&self) -> bool {
-        let snapshot = compact::complete_prefix(&self.conversation);
-        compact::split_point(snapshot, self.config.context.keep_recent_tokens).is_some_and(|cut| {
-            compact::summarisable_tokens(snapshot, cut) >= self.config.context.compact_min_tokens
-        })
+    fn history_cut(&self) -> Option<usize> {
+        self.eligibility().iter().rposition(|&e| e).map(|i| i + 1)
+    }
+
+    fn eligibility(&self) -> Vec<bool> {
+        self.ledger.eligible(
+            &self.conversation,
+            self.config.context.keep_recent_tokens.max(8192),
+        )
+    }
+
+    /// The largest segment whose request fits the window: it sends the
+    /// conversation, the segment again as an excerpt, and room to answer.
+    fn segment_room(&self) -> u64 {
+        match self.context_limit {
+            Some((n, _)) => n.saturating_sub(
+                self.estimate_prompt_tokens() + u64::from(compact::SEGMENT_MAX_TOKENS) + 1024,
+            ),
+            None => 16_384,
+        }
     }
 
     fn waiting_for_tools(&self) -> bool {
@@ -322,16 +373,28 @@ impl App {
             && compact::complete_prefix(&self.conversation).len() < self.conversation.len()
     }
 
+    pub(crate) fn idle_compaction(&self) -> bool {
+        self.compaction
+            .as_ref()
+            .is_some_and(|job| job.reason == CompactReason::Idle)
+    }
+
     pub(crate) fn compaction_blocks_input(&self) -> bool {
         self.compaction
             .as_ref()
-            .is_some_and(|job| !job.during_tool_wait)
+            .is_some_and(|job| job.reason != CompactReason::Idle && !job.during_tool_wait)
     }
 
     /// Send the next main-conversation request, compacting first when the
     /// context has reached the threshold. Every automatic continuation (user
     /// message, tool results, background results) goes through here.
     pub fn request_next(&mut self) {
+        self.preempt_maintenance();
+        self.inject_scheduled();
+        self.inject_steer();
+        if self.compaction.is_none() && self.should_auto_compact() && self.activation_suffices() {
+            self.activate_staged();
+        }
         if let Some(job) = &mut self.compaction {
             job.resume = true;
             return;
@@ -344,9 +407,31 @@ impl App {
     }
 
     fn send_next_request(&mut self) {
-        self.inject_scheduled();
-        self.inject_steer();
         self.start_streaming();
+    }
+
+    /// Activating staged summaries rewrites old history, so the next request
+    /// reads everything after the first of them again. At the hard threshold
+    /// that is worth it only when the context drops below the soft threshold.
+    /// Otherwise the full summary extends the cached prompt and supersedes
+    /// the staged ones.
+    fn activation_suffices(&self) -> bool {
+        let limit = self.context_limit.map(|(n, _)| n);
+        let target = match (
+            self.config.context.soft_tokens(limit),
+            self.compact_threshold(),
+        ) {
+            (Some(soft), Some(hard)) => soft.min(hard),
+            (soft, hard) => match soft.or(hard) {
+                Some(t) => t,
+                None => return false,
+            },
+        };
+        self.ledger.staged() > 0
+            && self
+                .estimate_prompt_tokens()
+                .saturating_sub(self.ledger.staged_savings())
+                < target
     }
 
     /// Start summarising older context. Returns false if there is nothing to
@@ -357,6 +442,9 @@ impl App {
         focus: Option<String>,
         resume: bool,
     ) -> bool {
+        if reason != CompactReason::Idle {
+            self.preempt_maintenance();
+        }
         if self.compaction.is_some() {
             if reason == CompactReason::Manual {
                 self.messages.push(ChatEntry::System(
@@ -374,9 +462,10 @@ impl App {
             }
             return false;
         }
-        let cfg = self.config.context.clone();
+        let eligible = self.eligibility();
+        self.ledger.plan(&self.conversation, &eligible);
         let snapshot = compact::complete_prefix(&self.conversation);
-        let Some(cut) = compact::split_point(snapshot, cfg.keep_recent_tokens) else {
+        let Some(limit) = self.history_cut() else {
             if reason == CompactReason::Manual {
                 self.messages.push(ChatEntry::System(
                     "Nothing to compact: the conversation already fits in the kept recent part."
@@ -388,6 +477,19 @@ impl App {
             }
             return false;
         };
+
+        let incremental = reason == CompactReason::Idle;
+        let head = compact::head_len(snapshot);
+        let (ticket, range) = if incremental {
+            let room = self.segment_room();
+            let Some((ticket, r)) = self.ledger.begin(&self.conversation, &eligible, room) else {
+                return false;
+            };
+            (Some(ticket), r)
+        } else {
+            (None, head..limit)
+        };
+        let cut = range.end;
 
         let before = self.estimate_prompt_tokens();
         let why = match (reason, self.compact_threshold()) {
@@ -401,27 +503,27 @@ impl App {
             (CompactReason::Idle, _) => format!(" — idle, {} tokens", short(before)),
             _ => format!(" — {} tokens", short(before)),
         };
-        self.messages.push(ChatEntry::System(format!(
-            "Compacting context{why}. Summarising {} older messages, keeping {} recent ones \
-             (Ctrl+C cancels)…",
-            cut - compact::head_len(snapshot),
-            self.conversation.len() - cut
-        )));
-
-        let mut request = self.build_request(
-            compact::summary_request(snapshot, focus.as_deref()),
-            Some(cfg.summary_max_tokens),
+        if !incremental {
+            self.messages.push(ChatEntry::System(format!(
+                "Compacting context{why}. Summarising {} older messages, keeping {} recent ones (Ctrl+C cancels)…",
+                cut - head, self.conversation.len() - cut
+            )));
+        }
+        let request = self.summary_chat_request(
+            snapshot,
+            incremental.then(|| range.clone()),
+            focus.as_deref(),
         );
-        request.chat_template_kwargs =
-            (!cfg.summary_thinking).then(|| serde_json::json!({ "enable_thinking": false }));
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
         self.compact_seq += 1;
         let id = self.compact_seq;
         let (progress_tx, progress) = watch::channel(SummaryProgress::Waiting);
+        let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let outcome = run_summary(client, request, progress_tx).await;
-            let _ = tx.send(AppEvent::CompactDone { id, outcome });
+            let _ = outcome_tx.send(outcome);
+            let _ = tx.send(AppEvent::CompactDone { id });
         });
         self.compaction = Some(Compaction {
             task,
@@ -429,19 +531,94 @@ impl App {
             reason,
             during_tool_wait,
             resume,
-            warm_after: reason == CompactReason::Idle
-                && cfg.warm_after_idle_compact
-                && !self.bg_tasks.has_running_tasks(),
+            ticket,
+            source_ids: if incremental {
+                vec![]
+            } else {
+                self.conversation.ids()[range.clone()].to_vec()
+            },
+            source_hash: if incremental {
+                String::new()
+            } else {
+                crate::compression_ledger::source_hash(&self.conversation, range.clone())
+            },
+            revision: self.context_revision,
+            outcome,
             started: Instant::now(),
             progress,
             before_tokens: before,
-            snapshot: snapshot.to_vec(),
-            cut,
+            snapshot: if incremental {
+                Vec::new()
+            } else {
+                snapshot.to_vec()
+            },
         });
         true
     }
 
+    /// The summary request for a compaction job. Both kinds extend the
+    /// conversation as it was last sent, with the same model, tools and
+    /// effort, so the server reads only the new instruction (and, for a
+    /// segment, the excerpt) instead of replacing its cached prompt.
+    fn summary_chat_request(
+        &self,
+        snapshot: &[Message],
+        segment: Option<std::ops::Range<usize>>,
+        focus: Option<&str>,
+    ) -> ChatRequest {
+        let cfg = &self.config.context;
+        let is_segment = segment.is_some();
+        let (messages, cap) = match segment {
+            Some(range) => (
+                compact::segment_request(snapshot, range),
+                compact::SEGMENT_MAX_TOKENS,
+            ),
+            None => (
+                compact::summary_request(
+                    snapshot,
+                    focus,
+                    compact::summary_budget(cfg.summary_max_tokens).1,
+                ),
+                cfg.summary_max_tokens,
+            ),
+        };
+        let mut request = self.build_request(messages, Some(cap));
+        if !cfg.summary_thinking {
+            request.chat_template_kwargs = Some(serde_json::json!({ "enable_thinking": false }));
+        } else {
+            // The turns' thinking level, not "off": templates that render it
+            // into the prompt (Qwen4: the first system line) would otherwise
+            // be read again from the start. A budget leaves room to answer.
+            let budget = if is_segment {
+                compact::SEGMENT_THINK_BUDGET
+            } else {
+                compact::summary_budget(cap).0
+            };
+            request.reasoning_budget_tokens = Some(
+                request
+                    .reasoning_budget_tokens
+                    .filter(|&b| b > 0)
+                    .map_or(budget, |b| b.min(budget)),
+            );
+        }
+        request
+    }
+
+    pub(crate) fn discard_compaction(&mut self) {
+        if let Some(job) = self.compaction.take()
+            && let Some(ticket) = job.ticket
+        {
+            self.ledger.cancel(ticket);
+        }
+    }
+
     pub fn cancel_compaction(&mut self) {
+        if self.idle_compaction() {
+            let checked = self.idle_checked;
+            self.preempt_maintenance();
+            self.idle_checked = checked;
+            return;
+        }
         if let Some(c) = self.compaction.take() {
             // Do not retry automatically until the model has replied again.
             self.compacted_since_reply = true;
@@ -463,19 +640,93 @@ impl App {
         }
     }
 
+    pub fn collect_compaction(&mut self, id: u64) {
+        if let Some(job) = &mut self.compaction
+            && job.id == id
+            && let Ok(outcome) = job.outcome.try_recv()
+        {
+            self.finish_compaction(id, outcome);
+        }
+    }
+
     pub fn finish_compaction(&mut self, id: u64, outcome: CompactOutcome) {
         if self.compaction.as_ref().is_none_or(|job| job.id != id) {
             return;
         }
         let job = self.compaction.take().unwrap();
-        // No retry loop: the next automatic attempt waits for a model reply.
-        self.compacted_since_reply = true;
-        let applied = self.apply_compaction(&job, outcome);
-        if job.resume {
-            self.send_next_request();
-        } else if applied && job.warm_after {
-            self.warm_cache();
+        if let Some(ticket) = job.ticket {
+            let current = job.revision == self.context_revision;
+            let rejected = match outcome.result {
+                Ok(text) if current => {
+                    let staged = self.ledger.stage(
+                        &self.conversation,
+                        ticket,
+                        compact::clean_summary(&text),
+                    );
+                    if staged && let Some(r) = self.ledger.records.get(&ticket.id) {
+                        self.last_compression = Some(LastCompression {
+                            segment: true,
+                            before: r.original_tokens,
+                            after: r.compressed_tokens,
+                            secs: job.started.elapsed().as_secs(),
+                        });
+                    }
+                    !staged
+                }
+                Err(e) if current && outcome.incomplete => {
+                    self.ledger.reject(ticket, &e);
+                    true
+                }
+                _ => {
+                    self.ledger.cancel(ticket);
+                    false
+                }
+            };
+            if rejected {
+                // Nothing else changed, so the idle check would wait for the
+                // next turn. Retry or move on now; failures are bounded per
+                // segment. Link errors keep waiting instead of spinning.
+                self.idle_checked = None;
+            }
+            return;
         }
+        if job.revision != self.context_revision {
+            return;
+        }
+        self.compacted_since_reply = true;
+        self.apply_compaction(&job, outcome);
+        if job.resume {
+            let before = self.conversation.len();
+            self.inject_scheduled();
+            self.inject_steer();
+            if self.conversation.len() != before && self.should_auto_compact() {
+                self.start_compaction(CompactReason::Threshold, None, true);
+            } else {
+                self.send_next_request();
+            }
+        }
+    }
+
+    fn activate_staged(&mut self) {
+        if self.ledger.staged() == 0 {
+            return;
+        }
+        let eligible = self.eligibility();
+        let Some(summary) = self.ledger.activate(&mut self.conversation, &eligible) else {
+            return;
+        };
+        self.last_summary = Some(summary);
+        self.request_seq += 1;
+        self.context_revision += 1;
+        self.estimate_context();
+    }
+
+    /// After the conversation shrank: show an estimate until the server
+    /// counts it (the warm-up or the next reply).
+    fn estimate_context(&mut self) {
+        self.context_used = None;
+        self.usage_conv_len = 0;
+        self.context_used = Some((self.estimate_prompt_tokens(), true));
     }
 
     fn apply_compaction(&mut self, job: &Compaction, outcome: CompactOutcome) -> bool {
@@ -502,21 +753,73 @@ impl App {
             return false;
         }
 
-        self.last_summary = Some(summary.clone());
-        let todo = self.todo_summary();
-        let kept = self.conversation.len() - job.cut;
-        self.conversation =
-            compact::compacted(&self.conversation, job.cut, &summary, todo.as_deref());
-        // Real numbers come back with the next reply; estimate until then.
-        self.context_used = None;
-        self.usage_conv_len = 0;
-        let after = self.estimate_prompt_tokens();
-        let summary_msg = &self.conversation[compact::head_len(&self.conversation)];
-        let summary_tokens = outcome.usage.map_or_else(
-            || compact::est_tokens(summary_msg),
-            |u| u64::from(u.completion_tokens),
+        let Some(start) = self
+            .conversation
+            .ids()
+            .iter()
+            .position(|id| Some(id) == job.source_ids.first())
+        else {
+            return false;
+        };
+        let range = start..start + job.source_ids.len();
+        if self.conversation.ids().get(range.clone()) != Some(job.source_ids.as_slice())
+            || crate::compression_ledger::source_hash(&self.conversation, range.clone())
+                != job.source_hash
+        {
+            return false;
+        }
+        let eligible = self.eligibility();
+        let positions: Vec<_> = range.filter(|&i| eligible[i]).collect();
+        let source_tokens: u64 = positions
+            .iter()
+            .map(|&i| compact::est_tokens(&self.conversation[i]))
+            .sum();
+        // Staged segment summaries hold exact values a single summary tends to
+        // drop (measured: 10/10 facts vs 0–10/10 across samples); keep them.
+        let parts = self.ledger.staged_within(&self.conversation, &positions);
+        let summary = if parts.is_empty() {
+            summary
+        } else {
+            let mut text = format!(
+                "{summary}\n\nDetails condensed earlier from parts of the replaced \
+                 messages, oldest first:"
+            );
+            for (i, part) in parts.iter().enumerate() {
+                text.push_str(&format!("\n\n[part {}]\n{}", i + 1, part.trim()));
+            }
+            text
+        };
+        let replacement = compact::full_summary(&summary, self.todo_summary().as_deref());
+        let cost = compact::est_tokens(&replacement);
+        if cost >= source_tokens * 3 / 4 {
+            self.messages.push(ChatEntry::System(
+                "Compaction discarded: insufficient token savings.".into(),
+            ));
+            return false;
+        }
+        let kept = self.conversation.len() - positions.len();
+        self.ledger.consolidate(
+            &mut self.conversation,
+            &positions,
+            replacement,
+            summary.clone(),
         );
+        self.context_revision += 1;
+        self.last_summary = Some(summary);
+        self.request_seq += 1;
+        // Real numbers come back with the warm-up or the next reply.
+        self.estimate_context();
+        let after = self.estimate_prompt_tokens();
+        let summary_tokens = outcome
+            .usage
+            .map_or(cost, |u| u64::from(u.completion_tokens));
         self.last_compact_after = Some(after);
+        self.last_compression = Some(LastCompression {
+            segment: false,
+            before: job.before_tokens,
+            after,
+            secs: secs as u64,
+        });
         self.messages.push(ChatEntry::System(format!(
             "Context compacted ({}): ≈{} → ≈{} tokens in {secs:.0}s; summary {} tokens, {kept} \
              recent messages kept verbatim. /context shows the breakdown, /context summary the text.",
@@ -571,7 +874,9 @@ impl App {
 
     /// After a compaction: prefill the whole (new, shorter) conversation.
     fn warm_cache(&mut self) {
-        let request = self.build_request(self.conversation.clone(), Some(1));
+        self.warm_revision = self.context_revision;
+        self.warm_len = self.conversation.len();
+        let request = self.build_request(self.conversation.to_vec(), Some(1));
         self.send_warm_up(request, WarmKind::Conversation);
     }
 
@@ -606,9 +911,17 @@ impl App {
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
         let started = Instant::now();
-        tokio::spawn(async move {
+        self.warm_seq += 1;
+        let id = self.warm_seq;
+        self.warm_task = Some(tokio::spawn(async move {
             let (stx, mut srx) = mpsc::unbounded_channel();
-            let res = client.chat_stream(request, stx).await;
+            let res = client
+                .chat_stream_with(
+                    request,
+                    serde_json::json!({"strata_checkpoint": false}),
+                    stx,
+                )
+                .await;
             let mut prompt = None;
             while let Ok(ev) = srx.try_recv() {
                 if let StreamEvent::Usage(u) = ev {
@@ -616,22 +929,42 @@ impl App {
                 }
             }
             let _ = tx.send(AppEvent::CacheWarmed {
+                id,
                 kind,
                 secs: started.elapsed().as_secs_f64(),
                 prompt_tokens: prompt,
                 error: res.err().map(|e| e.to_string()),
             });
-        });
+        }));
     }
 
     pub fn on_cache_warmed(
         &mut self,
+        id: u64,
         kind: WarmKind,
         secs: f64,
         prompt_tokens: Option<u32>,
         error: Option<String>,
     ) {
+        if id != self.warm_seq {
+            return;
+        }
+        self.warm_task = None;
         self.warming = false;
+        if kind == WarmKind::Conversation
+            && error.is_none()
+            && self.warm_revision == self.context_revision
+        {
+            self.served_revision = Some(self.context_revision);
+            // The warm-up sent the whole conversation: its count is exact.
+            if let Some(n) = prompt_tokens
+                && self.context_used.is_none_or(|(_, est)| est)
+                && self.warm_len <= self.conversation.len()
+            {
+                self.context_used = Some((u64::from(n), false));
+                self.usage_conv_len = self.warm_len;
+            }
+        }
         if std::mem::take(&mut self.warm_again) {
             self.warm_prefix();
         }
@@ -653,31 +986,154 @@ impl App {
         self.messages.push(ChatEntry::System(text));
     }
 
-    /// Called periodically; compacts when the session has been idle long enough.
-    pub fn maybe_idle_compact(&mut self) {
-        if self.compaction.is_some() {
-            return;
+    pub(crate) fn cancel_warm(&mut self) {
+        if let Some(task) = self.warm_task.take() {
+            task.abort();
+            self.warm_seq += 1;
         }
-        let detached_tools = !self.busy() && self.bg_tasks.has_running_tasks();
-        let foreground_tools = self.waiting_for_tools()
-            && self.pending_permission.is_none()
-            && self.subagents_pending == 0;
-        if (foreground_tools || detached_tools) && self.should_auto_compact() {
-            self.start_compaction(CompactReason::Threshold, None, false);
-            return;
-        }
+        self.warming = false;
+        self.warm_again = false;
+    }
 
-        let cfg = &self.config.context;
-        if cfg.idle_compact_secs == 0
-            || self.compacted_since_reply
-            || self.busy()
-            || self.last_activity.elapsed().as_secs() < cfg.idle_compact_secs
-            || self.estimate_prompt_tokens() < cfg.idle_compact_min_tokens
-            || !self.worth_compacting()
+    pub(crate) fn preempt_maintenance(&mut self) {
+        self.cancel_warm();
+        if let Some(job) = self
+            .compaction
+            .as_mut()
+            .filter(|j| j.reason == CompactReason::Idle)
+        {
+            // Closing before draining linearizes cancellation against the
+            // worker publishing a finished result. No wait on foreground input.
+            job.outcome.close();
+            let id = job.id;
+            self.collect_compaction(id);
+            self.discard_compaction();
+            self.idle_checked = None;
+        }
+    }
+
+    pub(crate) fn change_context_backend(&mut self) {
+        if self.busy() || self.compaction_blocks_input() {
+            self.stop_turn();
+        } else {
+            self.preempt_maintenance();
+        }
+        self.activate_staged();
+        self.context_revision += 1;
+        self.context_used = None;
+        self.last_token_usage = None;
+        self.usage_conv_len = 0;
+    }
+
+    /// Evaluate at event boundaries after queued foreground work was dispatched.
+    pub fn maybe_idle_compact(&mut self) {
+        if !self.config.context.auto_compact
+            || self.compaction.is_some()
+            || self.warming
+            || self.subagents_pending > 0
+            || self.btw.as_ref().is_some_and(|b| !b.finished())
+            || self.clear_task.as_ref().is_some_and(|t| !t.is_finished())
+            || !self.streaming_buffer.is_empty()
+            || !self.assembling_tool_calls.is_empty()
+            || (self.busy() && !self.waiting_for_tools())
+            || self.tool_just_started()
         {
             return;
         }
-        self.start_compaction(CompactReason::Idle, None, false);
+        let threshold = self
+            .config
+            .context
+            .soft_tokens(self.context_limit.map(|(n, _)| n));
+        let served = self.served_revision == Some(self.context_revision);
+        let mark = (
+            self.request_seq,
+            self.context_revision,
+            self.conversation.generation(),
+            self.ledger.staged(),
+            threshold,
+            served,
+        );
+        if self.idle_checked == Some(mark) {
+            return;
+        }
+        self.idle_checked = Some(mark);
+        if served
+            && threshold.is_some_and(|n| self.estimate_prompt_tokens() >= n)
+            && self.start_compaction(CompactReason::Idle, None, false)
+        {
+            return;
+        }
+        let eligible = self.eligibility();
+        self.ledger.plan(&self.conversation, &eligible);
+        // Activation changes early messages: the server reads everything
+        // after them again (51 s for 59K on strata), so small gains wait.
+        if self.ledger.staged() > 0
+            && self.ledger.staged_savings() >= self.config.context.compact_min_tokens
+        {
+            let before = self.context_revision;
+            self.activate_staged();
+            if self.context_revision != before && self.config.context.warm_after_idle_compact {
+                self.warm_cache();
+            }
+        }
+    }
+
+    /// Background work in progress: a segment, full compaction or warm-up.
+    pub fn maintenance(&self) -> Option<String> {
+        match &self.compaction {
+            Some(job) => Some(match job.ticket {
+                Some(t) => format!("compressing segment {}", t.id),
+                None => format!("full compaction ({})", job.reason.label()),
+            }),
+            None => self.warming.then(|| "warming cache".into()),
+        }
+    }
+
+    pub fn compression_status(&self) -> CompressionStatus {
+        let limit = self.context_limit.map(|(n, _)| n);
+        let auto = self.config.context.auto_compact;
+        let idle_at = self.config.context.soft_tokens(limit);
+        let activity = self.maintenance();
+        let served = self.served_revision == Some(self.context_revision);
+        CompressionStatus {
+            auto,
+            idle_at,
+            full_at: self.compact_threshold(),
+            waits_for_reply: auto
+                && activity.is_none()
+                && !served
+                && !self.busy()
+                && idle_at.is_some_and(|n| self.estimate_prompt_tokens() >= n),
+            activity,
+            staged: self.ledger.staged(),
+            staged_savings: self.ledger.staged_savings(),
+            recovered: self.ledger.recovered(),
+            last: self.last_compression,
+        }
+    }
+
+    /// Most tool calls end before a segment would. Cancelling one then
+    /// delays the next turn: strata finishes the prefill step it is in.
+    fn tool_just_started(&self) -> bool {
+        self.waiting_for_tools()
+            && self
+                .running_tool
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() < TOOL_WAIT_GRACE)
+    }
+
+    pub(crate) fn ledger_report(&self) -> String {
+        let activity = self.maintenance().map_or("Idle".into(), |a| {
+            let mut c = a.chars();
+            c.next()
+                .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+        });
+        format!(
+            "{} · Maintenance: {activity} · {} staged · /context log",
+            self.ledger
+                .statistics(&self.conversation, &self.eligibility()),
+            self.ledger.staged()
+        )
     }
 
     /// /context: Claude Code-style breakdown with a 10×20 grid (one cell =
@@ -703,9 +1159,9 @@ impl App {
             ("Messages", Tint::Fg, 0),
             ("Tool calls & results", Tint::Denied, 0),
         ];
-        for m in &conv[head..] {
+        for (i, m) in conv.iter().enumerate().skip(head) {
             let t = compact::est_tokens(m);
-            let idx = if compact::is_summary(m) {
+            let idx = if self.ledger.is_output(conv.ids()[i]) {
                 3
             } else if compact::is_memory_block(m) || m.role == "system" {
                 4
@@ -714,7 +1170,9 @@ impl App {
             } else {
                 5
             };
-            cats[idx].2 += t;
+            let recalled = compact::recalled_tokens(m).min(t);
+            cats[4].2 += recalled;
+            cats[idx].2 += t - recalled;
         }
         let raw: u64 = cats.iter().map(|c| c.2).sum();
         let (total, exact) = match self.context_used {
@@ -818,20 +1276,16 @@ impl App {
             (true, None) => "auto-compact on, but no threshold (window size unknown)".into(),
             (false, _) => "auto-compact off".into(),
         };
-        let idle = if cfg.idle_compact_secs > 0 {
-            format!(
-                "; idle compaction after {}s above {} tokens",
-                cfg.idle_compact_secs,
-                grouped(cfg.idle_compact_min_tokens)
-            )
-        } else {
-            String::new()
-        };
+        let idle = cfg
+            .soft_tokens(limit)
+            .filter(|_| cfg.auto_compact)
+            .map(|n| format!(", idle segments at {} tokens", grouped(n)))
+            .unwrap_or_default();
         lines.push(vec![(
             format!(
                 "  {}{mode}{idle}; keeps ≈{} recent tokens. {} messages.{}",
                 if exact { "" } else { "Estimated (chars/4). " },
-                short(cfg.keep_recent_tokens),
+                short(cfg.keep_recent_tokens.max(8192)),
                 conv.len(),
                 if self.compaction.is_some() {
                     " Compaction running."
@@ -841,6 +1295,7 @@ impl App {
             ),
             Tint::Muted,
         )]);
+        lines.push(vec![(self.ledger_report(), Tint::Fg)]);
         lines
     }
 }
@@ -953,10 +1408,17 @@ async fn run_summary(
         }
         (text, usage)
     };
-    // Joined, not spawned, so that cancelling also stops the server.
-    let (sent, (text, usage)) = tokio::join!(client.chat_stream(request, stx), collect);
+    // Dropping the job drops the HTTP reader. Engine release is backend-specific.
+    let (sent, (text, usage)) = tokio::join!(client.summary_stream(request, stx), collect);
+    let incomplete = sent
+        .as_ref()
+        .is_err_and(|e| e.is::<crate::api::client::SummaryIncomplete>());
     let result = sent.map(|()| text).map_err(|e| e.to_string());
-    CompactOutcome { result, usage }
+    CompactOutcome {
+        result,
+        usage,
+        incomplete,
+    }
 }
 
 #[cfg(test)]
@@ -995,6 +1457,8 @@ mod tests {
             push(&mut app, "user", 4000);
             push(&mut app, "assistant", 4000);
         }
+        // As after a finished reply: the server holds this context.
+        app.served_revision = Some(app.context_revision);
         app
     }
 
@@ -1021,6 +1485,7 @@ mod tests {
             CompactOutcome {
                 result: result.map(str::to_owned).map_err(str::to_owned),
                 usage: None,
+                incomplete: false,
             },
         );
     }
@@ -1074,12 +1539,12 @@ mod tests {
         assert!(app.estimate_prompt_tokens() > 5000);
         assert!(app.should_auto_compact());
         app.compacted_since_reply = true;
-        assert!(!app.should_auto_compact(), "never twice without a reply");
+        assert!(app.should_auto_compact());
         app.compacted_since_reply = false;
         app.last_compact_after = Some(app.estimate_prompt_tokens());
         assert!(
-            !app.should_auto_compact(),
-            "last compaction ineffective: wait for growth"
+            app.should_auto_compact(),
+            "hard threshold bypasses cooldown"
         );
         app.config.context.auto_compact = false;
         app.last_compact_after = None;
@@ -1087,10 +1552,10 @@ mod tests {
     }
 
     #[test]
-    fn small_gain_is_not_auto_compacted() {
+    fn hard_threshold_ignores_old_minimum() {
         let mut app = long_app();
         app.config.context.compact_min_tokens = 50_000;
-        assert!(!app.should_auto_compact());
+        assert!(app.should_auto_compact());
         app.config.context.idle_compact_secs = 1;
         app.last_activity = Instant::now() - std::time::Duration::from_secs(5);
         app.maybe_idle_compact(); // needs no runtime: returns before spawning
@@ -1114,6 +1579,7 @@ mod tests {
             done: false,
         });
         let head = compact::head_len(&app.conversation);
+        let before = app.estimate_prompt_tokens();
         let last = app.conversation.last().unwrap().content.clone();
         assert!(app.start_compaction(CompactReason::Manual, None, false));
         finish_summary(&mut app, Ok("<think>plan</think>THE SUMMARY"));
@@ -1124,7 +1590,7 @@ mod tests {
         assert_eq!(app.conversation.last().unwrap().content, last);
         assert!(app.conversation.len() < head + 10);
         assert!(app.compacted_since_reply);
-        assert!(app.estimate_prompt_tokens() < 5000);
+        assert!(app.estimate_prompt_tokens() < before);
     }
 
     #[tokio::test]
@@ -1159,7 +1625,7 @@ mod tests {
         app.input_buffer = "next question".into();
         app.submit_message();
         assert_eq!(app.conversation.len(), before);
-        assert_eq!(app.input_buffer, "next question");
+        assert_eq!(app.queued_input, ["next question"]);
     }
 
     #[tokio::test]
@@ -1178,6 +1644,7 @@ mod tests {
         assert!(app.busy());
         assert!(!app.waiting_for_response);
 
+        app.config.context.auto_compact = false;
         app.handle_tool_result("call-1".into(), "done".into(), true);
         assert!(app.waiting_for_response);
         assert_eq!(app.conversation[app.conversation.len() - 2], tool_call);
@@ -1188,18 +1655,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_activation_waits_for_savings_worth_a_reread() {
+        for (min, activates) in [(u64::MAX, false), (1_000, true)] {
+            let mut app = app_with_staged_segment().await;
+            app.config.context.compact_min_tokens = min;
+            app.config.context.warm_after_idle_compact = false;
+            let before = app.conversation.len();
+            for _ in 0..50 {
+                if app.compaction.is_none() {
+                    app.maybe_idle_compact();
+                }
+                if app.compaction.is_none() {
+                    break;
+                }
+                finish_summary(&mut app, Ok("Done."));
+            }
+            assert!(app.compaction.is_none());
+            assert_eq!(app.ledger.staged() == 0, activates, "min {min}");
+            assert_eq!(app.conversation.len() < before, activates, "min {min}");
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_work_lets_a_short_tool_call_finish_first() {
+        let mut app = app_waiting_for_tool();
+        app.config.context.soft_compact_at_tokens = 2000;
+        app.running_tool = Some(("shell".into(), Instant::now()));
+        app.maybe_idle_compact();
+        assert!(app.compaction.is_none(), "most tool calls end sooner");
+        app.running_tool = Some((
+            "shell".into(),
+            Instant::now() - TOOL_WAIT_GRACE - std::time::Duration::from_secs(1),
+        ));
+        app.maybe_idle_compact();
+        assert_eq!(app.compaction.as_ref().unwrap().reason, CompactReason::Idle);
+    }
+
+    #[tokio::test]
     async fn threshold_compaction_keeps_a_tool_result_that_arrives_first() {
         let mut app = app_waiting_for_tool();
+        app.config.context.soft_compact_at_tokens = 2000;
         app.maybe_idle_compact();
-        assert_eq!(
-            app.compaction.as_ref().unwrap().reason,
-            CompactReason::Threshold
-        );
+        assert_eq!(app.compaction.as_ref().unwrap().reason, CompactReason::Idle);
         app.set_input("use this output".into());
         app.send_now();
         app.handle_tool_result("call-1".into(), "done".into(), true);
         assert!(!app.waiting_for_response);
-        let tool_round = app.conversation[app.conversation.len() - 2..].to_vec();
+        let n = app.conversation.len();
+        let tool_round = app.conversation[n - 3..n - 1].to_vec();
 
         finish_summary(&mut app, Ok("summary"));
         assert!(app.waiting_for_response);
@@ -1244,6 +1747,7 @@ mod tests {
             CompactOutcome {
                 result: Ok("stale".into()),
                 usage: None,
+                incomplete: false,
             },
         );
         assert!(app.compaction.is_some());
@@ -1270,7 +1774,423 @@ mod tests {
         let job = app.compaction.as_ref().unwrap();
         assert!(job.resume);
         assert!(!job.during_tool_wait);
-        assert_eq!(job.snapshot, app.conversation);
+        assert_eq!(job.snapshot, app.conversation.to_vec());
+    }
+
+    #[tokio::test]
+    async fn preemption_keeps_finished_segments_and_ignores_late_results() {
+        let mut app = long_app();
+        for _ in 0..4 {
+            push(&mut app, "user", 4000);
+            push(&mut app, "assistant", 4000);
+        }
+        app.config.context.soft_compact_at_tokens = 3000;
+        app.config.context.compact_at_tokens = 100_000;
+        let original = app.conversation.clone();
+        app.maybe_idle_compact();
+        finish_summary(&mut app, Ok("The first turn is complete."));
+        assert_eq!(app.ledger.staged(), 1);
+        app.maybe_idle_compact();
+        let stale = app.compaction.as_ref().unwrap().id;
+        app.request_next();
+        assert!(app.waiting_for_response);
+        assert!(app.compaction.is_none());
+        app.finish_compaction(
+            stale,
+            CompactOutcome {
+                result: Ok("late".into()),
+                usage: None,
+                incomplete: false,
+            },
+        );
+        assert_eq!(app.ledger.staged(), 1);
+        assert_eq!(app.conversation, original);
+    }
+
+    /// Idle work with one staged segment, and more pending, in a context far
+    /// above the soft threshold.
+    async fn app_with_staged_segment() -> App {
+        let mut app = long_app();
+        for _ in 0..4 {
+            push(&mut app, "user", 4000);
+            push(&mut app, "assistant", 4000);
+        }
+        app.config.context.soft_compact_at_tokens = 3000;
+        app.config.context.compact_at_tokens = 100_000;
+        app.maybe_idle_compact();
+        finish_summary(&mut app, Ok("The first turn is complete."));
+        assert_eq!(app.ledger.staged(), 1);
+        app
+    }
+
+    fn ticket_id(app: &App) -> Option<u64> {
+        Some(app.compaction.as_ref()?.ticket?.id)
+    }
+
+    #[tokio::test]
+    async fn idle_work_waits_until_the_server_has_read_the_context() {
+        let mut app = long_app();
+        app.config.context.soft_compact_at_tokens = 3000;
+        app.config.context.compact_at_tokens = 100_000;
+        app.served_revision = None; // e.g. a chat restored from disk
+        app.maybe_idle_compact();
+        assert!(app.compaction.is_none(), "would read the whole chat cold");
+        app.warm_cache();
+        let id = app.warm_seq;
+        app.context_used = Some((9_000, true));
+        app.on_cache_warmed(id, WarmKind::Conversation, 1.0, Some(12_000), None);
+        assert_eq!(
+            app.context_used,
+            Some((12_000, false)),
+            "the warm-up counted it"
+        );
+        app.maybe_idle_compact();
+        assert_eq!(app.compaction.as_ref().unwrap().reason, CompactReason::Idle);
+        app.preempt_maintenance();
+        // A warm-up for an older revision does not count.
+        app.served_revision = None;
+        app.warm_cache();
+        app.context_revision += 1;
+        let id = app.warm_seq;
+        app.on_cache_warmed(id, WarmKind::Conversation, 1.0, Some(12_000), None);
+        assert_eq!(app.served_revision, None);
+    }
+
+    #[tokio::test]
+    async fn segment_request_extends_the_turn_prompt() {
+        let app = app_with_staged_segment().await;
+        let turn = app.build_request(app.conversation.to_vec(), None);
+        let snapshot = compact::complete_prefix(&app.conversation);
+        let segment = app.summary_chat_request(snapshot, Some(1..3), None);
+        let rendered = |r: &ChatRequest| {
+            (
+                serde_json::to_string(&r.tools).unwrap(),
+                r.model.clone(),
+                r.reasoning_effort.clone(),
+                r.chat_template_kwargs.clone(),
+            )
+        };
+        assert_eq!(rendered(&segment), rendered(&turn));
+        assert!(
+            segment.tools.is_some(),
+            "tools are part of the cached prompt"
+        );
+        assert_eq!(segment.messages.len(), turn.messages.len() + 1);
+        assert_eq!(
+            serde_json::to_value(&segment.messages[..turn.messages.len()]).unwrap(),
+            serde_json::to_value(&turn.messages).unwrap(),
+            "the conversation as last sent comes first"
+        );
+        assert_eq!(segment.max_tokens, Some(compact::SEGMENT_MAX_TOKENS));
+        assert_eq!(
+            segment.reasoning_budget_tokens,
+            Some(compact::SEGMENT_THINK_BUDGET)
+        );
+        // Full compaction: half the cap for thinking, a word limit for the rest.
+        let full = app.summary_chat_request(snapshot, None, None);
+        assert_eq!(full.max_tokens, Some(8192));
+        assert_eq!(full.reasoning_budget_tokens, Some(4096));
+        let prompt = full.messages.last().unwrap().content.as_deref().unwrap();
+        assert!(prompt.contains("under 1500 words"), "{prompt}");
+        let mut app = app;
+        app.thinking_budget = Some(200);
+        let small = app.summary_chat_request(snapshot_of(&app), Some(1..3), None);
+        assert_eq!(
+            small.reasoning_budget_tokens,
+            Some(200),
+            "a smaller budget wins"
+        );
+        app.config.context.summary_thinking = false;
+        let off = app.summary_chat_request(snapshot_of(&app), Some(1..3), None);
+        assert_eq!(
+            off.chat_template_kwargs,
+            Some(serde_json::json!({ "enable_thinking": false }))
+        );
+    }
+
+    fn snapshot_of(app: &App) -> &[Message] {
+        compact::complete_prefix(&app.conversation)
+    }
+
+    #[tokio::test]
+    async fn hard_threshold_summarises_the_cached_prompt_instead_of_activating() {
+        let mut app = app_with_staged_segment().await;
+        app.preempt_maintenance();
+        let original = app.conversation.clone();
+        // One staged segment cannot bring the context under the soft threshold.
+        app.config.context.compact_at_tokens = 5000;
+        push(&mut app, "user", 100);
+        app.request_next();
+        let job = app.compaction.as_ref().expect("full compaction started");
+        assert_eq!(job.reason, CompactReason::Threshold);
+        assert!(
+            app.conversation.starts_with(&original),
+            "history unchanged, so the summary request reuses the cached prompt"
+        );
+        finish_summary(&mut app, Ok("Everything so far."));
+        assert_eq!(app.ledger.staged(), 0);
+        let carried = app
+            .conversation
+            .iter()
+            .find(|m| compact::is_summary(m))
+            .unwrap();
+        let text = carried.content.as_deref().unwrap();
+        assert!(
+            text.contains("Everything so far.")
+                && text.contains("[part 1]\nThe first turn is complete."),
+            "staged detail is carried into the full summary: {text}"
+        );
+        assert!(app.ledger.records.values().any(|r| {
+            r.state == crate::compression_ledger::State::Superseded
+                && r.summary.as_deref() == Some("The first turn is complete.")
+        }));
+        assert!(app.waiting_for_response);
+    }
+
+    #[tokio::test]
+    async fn hard_threshold_activates_staged_summaries_that_suffice() {
+        let mut app = app_with_staged_segment().await;
+        app.preempt_maintenance();
+        let estimate = app.estimate_prompt_tokens();
+        app.config.context.compact_at_tokens = estimate - 100;
+        app.config.context.soft_compact_at_tokens = estimate - 100;
+        app.request_next();
+        assert!(app.compaction.is_none(), "no full compaction needed");
+        assert_eq!(app.ledger.staged(), 0);
+        assert!(app.conversation.iter().any(compact::is_summary));
+        assert!(app.estimate_prompt_tokens() < estimate - 100);
+        assert!(app.waiting_for_response);
+        // The header shows the smaller context at once, as an estimate.
+        assert!(matches!(app.context_used, Some((n, true)) if n < estimate - 100));
+        let status = app.compression_status();
+        assert!(status.recovered > 0 && status.staged == 0, "{status:?}");
+        assert!(status.last.is_some_and(|l| l.segment && l.after < l.before));
+    }
+
+    #[tokio::test]
+    async fn rejected_segment_is_retried_then_skipped_without_waiting_for_a_turn() {
+        let mut app = app_with_staged_segment().await;
+        app.maybe_idle_compact();
+        let first = ticket_id(&app).expect("idle work continues after staging");
+        finish_summary(&mut app, Ok(&"word ".repeat(1000)));
+        assert!(app.compaction.is_none());
+        app.maybe_idle_compact();
+        assert_eq!(
+            ticket_id(&app),
+            Some(first),
+            "retried in the same idle period"
+        );
+        app.finish_compaction(
+            app.compact_seq,
+            CompactOutcome {
+                result: Err("summary ended without a normal stop".into()),
+                usage: None,
+                incomplete: true,
+            },
+        );
+        app.maybe_idle_compact();
+        let next = ticket_id(&app).expect("moves on to the next segment");
+        assert_ne!(next, first);
+        // A link error waits for the conversation to change instead of spinning.
+        app.finish_compaction(
+            app.compact_seq,
+            CompactOutcome {
+                result: Err("failed to connect to server".into()),
+                usage: None,
+                incomplete: false,
+            },
+        );
+        app.maybe_idle_compact();
+        assert!(app.compaction.is_none());
+        assert_eq!(app.ledger.staged(), 1);
+    }
+
+    #[tokio::test]
+    async fn archived_and_staged_segments_round_trip_with_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = long_app();
+        let store = || crate::resume::ChatStore::new(dir.path(), dir.path());
+        app.chat_store = Some(store());
+        app.config.context.soft_compact_at_tokens = 2000;
+        app.maybe_idle_compact();
+        finish_summary(&mut app, Ok("Historical summary."));
+        let source = app.ledger.records[&1].source_hash.clone();
+        app.save_chat();
+        app.chat_store = None;
+        let mut saved = store();
+        app.restore_chat(saved.load_last().unwrap().unwrap());
+        assert_eq!(app.ledger.records[&1].source_hash, source);
+        app.chat_store = Some(saved);
+        app.activate_staged();
+        app.save_chat();
+        app.chat_store = None;
+        app.restore_chat(store().load_last().unwrap().unwrap());
+        assert_eq!(app.ledger.records[&1].source_hash, source);
+        assert!(!app.ledger.archive.is_empty());
+        assert_eq!(app.ledger.staged(), 0);
+        assert!(app.conversation.iter().any(compact::is_summary));
+    }
+
+    /// Opt-in, single-slot Strata test. Uses only synthetic conversation data.
+    #[tokio::test]
+    #[ignore = "requires the configured Strata server on localhost:8080"]
+    async fn live_strata_stage_preempt_and_activate() {
+        use std::time::Duration;
+        let path = dirs::config_dir().unwrap().join("chatus/config.toml");
+        let mut cfg = AppConfig::load(&path).unwrap();
+        let server = cfg
+            .servers
+            .values()
+            .find(|s| s.url == "http://127.0.0.1:8080/v1")
+            .unwrap()
+            .clone();
+        let client = ApiClient::new(server.clone());
+        cfg.defaults.model = client
+            .list_models()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        cfg.context.soft_compact_at_tokens = 1000;
+        cfg.context.compact_at_tokens = 80_000;
+        cfg.context.warm_after_idle_compact = false;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(cfg, McpConfig::default(), tx, None).unwrap();
+        app.api_client = client;
+        app.conversation.clear();
+        for i in 0..10 {
+            app.conversation.push(compact::user(format!("Record {i}. Preserve the deployment code ORCHID and port 7319. {}",
+                "Each rehearsal used the same staging environment and produced the expected response. ".repeat(51))));
+            let mut m = compact::user(format!(
+                "Verified ORCHID on port 7319. {}",
+                "The deployment checklist records a successful rehearsal and a clean rollback. "
+                    .repeat(51)
+            ));
+            m.role = "assistant".into();
+            app.conversation.push(m);
+        }
+        let before = app.conversation.clone();
+        let timeout = Duration::from_secs(180);
+        let http = reqwest::Client::new();
+        let metrics = || async {
+            let mut req = http
+                .get("http://127.0.0.1:8080/metrics")
+                .timeout(Duration::from_secs(4));
+            if let Some(key) = &server.api_key {
+                req = req.bearer_auth(key);
+            }
+            req.send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let reuse = |m: &serde_json::Value| {
+            let r = &m["requests"][0];
+            (
+                r["reused"].as_u64().unwrap_or(0),
+                r["prompt_tokens"].as_u64().unwrap_or(0),
+            )
+        };
+        // Idle work starts only once the server holds the context: after a
+        // reply, or after this warm-up (as after an idle activation).
+        app.maybe_idle_compact();
+        assert!(app.compaction.is_none());
+        app.warm_cache();
+        let Some(AppEvent::CacheWarmed {
+            id,
+            kind,
+            secs,
+            prompt_tokens,
+            error,
+        }) = tokio::time::timeout(timeout, rx.recv()).await.unwrap()
+        else {
+            panic!("expected warm-up")
+        };
+        assert_eq!(error, None);
+        app.on_cache_warmed(id, kind, secs, prompt_tokens, error);
+        app.maybe_idle_compact();
+        let Some(AppEvent::CompactDone { id }) =
+            tokio::time::timeout(timeout, rx.recv()).await.unwrap()
+        else {
+            panic!("expected completed summary")
+        };
+        app.collect_compaction(id);
+        assert_eq!(app.ledger.staged(), 1, "{:?}", app.ledger.log);
+        let record = app
+            .ledger
+            .records
+            .values()
+            .find(|r| r.summary.is_some())
+            .unwrap();
+        let summary = record.summary.as_ref().unwrap();
+        assert!(
+            summary.contains("ORCHID") && summary.contains("7319"),
+            "{summary}"
+        );
+        let (reused, prompt) = reuse(&metrics().await);
+        println!(
+            "model={} source={} summary={} estimated tokens; retained both reference facts; \
+             first segment reused {reused} of {prompt} prompt tokens",
+            app.active_model, record.original_tokens, record.compressed_tokens
+        );
+        assert!(
+            reused * 2 > prompt,
+            "segment requests must extend the cached conversation: {reused}/{prompt}"
+        );
+        app.maybe_idle_compact();
+        tokio::time::timeout(timeout, async {
+            loop {
+                let m = metrics().await;
+                if m["live"]["generated"].as_u64().unwrap_or(0) > 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("server never reported active decode");
+        let started = Instant::now();
+        app.preempt_maintenance();
+        let m = tokio::time::timeout(timeout, async {
+            loop {
+                let m = metrics().await;
+                if m["live"]["state"] == "idle" {
+                    break m;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("server did not release the request");
+        let finish = m["requests"][0]["finish"].as_str().unwrap_or("");
+        let (reused, prompt) = reuse(&m);
+        println!(
+            "disconnect to server-reported idle: {:.0} ms; server finish={finish}; \
+             second segment reused {reused} of {prompt} prompt tokens",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+        assert!(
+            reused * 2 > prompt,
+            "segment requests must extend the cached conversation: {reused}/{prompt}"
+        );
+        assert!(
+            matches!(finish, "cancel" | "disconnect"),
+            "unexpected termination: {finish}"
+        );
+        assert_eq!(app.conversation, before);
+        assert_eq!(app.ledger.staged(), 1);
+        app.activate_staged();
+        assert!(app.conversation.len() < before.len());
+        assert!(
+            app.ledger
+                .validate_saved(&app.conversation, &app.conversation.identity)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1350,7 +2270,7 @@ mod tests {
         assert!(head >= 1, "slot 0 is always a system message");
         let warm = app.build_request(app.conversation[..head].to_vec(), Some(1));
         push(&mut app, "user", 20);
-        let turn = app.build_request(app.conversation.clone(), None);
+        let turn = app.build_request(app.conversation.to_vec(), None);
         let ser = |r: &ChatRequest| {
             (
                 serde_json::to_string(&r.tools).unwrap(),

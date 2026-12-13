@@ -15,7 +15,8 @@
 //! when    cron `min hour dom month dow` (local time; `*`, `a-b`, `a,b`,
 //!         `*/n`, `a-b/n`, mon..sun, jan..dec; @hourly @daily @weekly
 //!         @monthly), `every 30m` / `every 2h` / `every 1d`, `at 14:30`
-//!         (daily), `at 2026-12-01 09:00` (once)
+//!         (daily), `at 2026-12-01 09:00` (once), or `continuous`: sent
+//!         again whenever the model has finished (see `crate::autonomy`)
 //! mode    queue (default): sent when the model is idle and the input line
 //!         is empty. interrupt: sent at the next request boundary even while
 //!         the model is working (after the current tool results), or at once
@@ -23,6 +24,8 @@
 //! missed  skip (default) | once: a run missed while chatus was not
 //!         running is sent once at startup.
 //! enabled true (default) | false
+//! pause   continuous only: time between cycles (default 30s, at least 10s)
+//! max     continuous only: cycles per hour (default 30; 0 = no limit)
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,7 +53,14 @@ pub enum When {
     Every(Duration),
     Daily(NaiveTime),
     Once(NaiveDateTime),
+    /// After every completed turn: the continuous operation loop.
+    Continuous,
 }
+
+pub const DEFAULT_PAUSE: Duration = Duration::from_secs(30);
+/// Scheduled messages are checked every 10 s.
+pub const MIN_PAUSE: Duration = Duration::from_secs(10);
+pub const DEFAULT_MAX_PER_HOUR: u32 = 30;
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -63,12 +73,20 @@ pub struct Entry {
     pub enabled: bool,
     pub body: String,
     pub source: PathBuf,
+    /// Continuous: time between cycles.
+    pub pause: Duration,
+    /// Continuous: cycles per hour, 0 = no limit.
+    pub max_per_hour: u32,
 }
 
 impl Entry {
     /// Identity for state (last run): file + heading.
     pub fn key(&self) -> String {
         format!("{}#{}", self.source.display(), self.name)
+    }
+
+    pub fn continuous(&self) -> bool {
+        self.when == When::Continuous
     }
 }
 
@@ -220,6 +238,9 @@ impl Cron {
 pub fn parse_when(s: &str) -> Result<When, String> {
     let t = s.trim();
     let lower = t.to_ascii_lowercase();
+    if matches!(lower.as_str(), "continuous" | "continuously") {
+        return Ok(When::Continuous);
+    }
     if let Some(rest) = lower.strip_prefix("every ") {
         let rest = rest.trim();
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -259,6 +280,35 @@ pub fn parse_when(s: &str) -> Result<When, String> {
     Cron::parse(t).map(When::Cron)
 }
 
+/// `30s`, `2m`, `1h`, `90 sec`, `5 minutes`.
+pub fn parse_span(s: &str) -> Result<Duration, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let digits: String = t.chars().take_while(char::is_ascii_digit).collect();
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("'{s}': expected e.g. 30s, 2m or 1h"))?;
+    let secs = match t[digits.len()..].trim() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hour" | "hours" => 3600,
+        _ => return Err(format!("'{s}': unit must be s, m or h")),
+    };
+    Ok(Duration::from_secs(n * secs))
+}
+
+/// `30`, `30/h`, `30 per hour`.
+fn parse_per_hour(s: &str) -> Result<u32, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let n = t
+        .strip_suffix("per hour")
+        .or_else(|| t.strip_suffix("/hour"))
+        .or_else(|| t.strip_suffix("/h"))
+        .unwrap_or(&t)
+        .trim();
+    n.parse()
+        .map_err(|_| format!("max '{s}': expected e.g. 30 per hour"))
+}
+
 fn local(dt: NaiveDateTime) -> Option<DateTime<Local>> {
     // DST gaps: take the earliest valid instant.
     Local.from_local_datetime(&dt).earliest()
@@ -284,6 +334,7 @@ impl When {
                 local(cand)
             }
             When::Once(dt) => local(*dt).filter(|t| *t > after),
+            When::Continuous => None,
             When::Every(d) => {
                 let step = chrono::Duration::from_std(*d).ok()?;
                 let mut t = anchor + step;
@@ -334,7 +385,7 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
                 break;
             };
             let k = k.trim().to_ascii_lowercase();
-            if !["when", "mode", "missed", "enabled"].contains(&k.as_str()) {
+            if !["when", "mode", "missed", "enabled", "pause", "max"].contains(&k.as_str()) {
                 break;
             }
             settings.insert(k, v.trim().trim_matches('`').to_string());
@@ -392,6 +443,41 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             errors.push(ctx("no message text".into()));
             continue;
         }
+        let continuous = when == When::Continuous;
+        if !continuous && (settings.contains_key("pause") || settings.contains_key("max")) {
+            errors.push(ctx("pause and max are for 'when: continuous' only".into()));
+            continue;
+        }
+        if continuous && mode == Mode::Interrupt {
+            errors.push(ctx(
+                "a continuous entry is sent when the model has finished; mode interrupt does not apply"
+                    .into(),
+            ));
+            continue;
+        }
+        let pause = match settings.get("pause").map(|p| parse_span(p)) {
+            None => DEFAULT_PAUSE,
+            Some(Ok(p)) if p >= MIN_PAUSE => p,
+            Some(Ok(_)) => {
+                errors.push(ctx(format!(
+                    "pause must be at least {}s",
+                    MIN_PAUSE.as_secs()
+                )));
+                continue;
+            }
+            Some(Err(e)) => {
+                errors.push(ctx(e));
+                continue;
+            }
+        };
+        let max_per_hour = match settings.get("max").map(|m| parse_per_hour(m)) {
+            None => DEFAULT_MAX_PER_HOUR,
+            Some(Ok(n)) => n,
+            Some(Err(e)) => {
+                errors.push(ctx(e));
+                continue;
+            }
+        };
         entries.push(Entry {
             name,
             when,
@@ -401,6 +487,8 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             enabled,
             body,
             source: source.to_path_buf(),
+            pause,
+            max_per_hour,
         });
     }
     (entries, errors)
@@ -466,6 +554,28 @@ impl Scheduler {
                 self.errors.extend(err);
             }
         }
+        // One loop: a second enabled continuous entry is reported, not run.
+        let mut first: Option<String> = None;
+        let errors = &mut self.errors;
+        self.entries.retain(|e| {
+            if !(e.continuous() && e.enabled) {
+                return true;
+            }
+            match &first {
+                None => {
+                    first = Some(e.name.clone());
+                    true
+                }
+                Some(f) => {
+                    errors.push(format!(
+                        "{} '{}': only one continuous entry runs ('{f}' does)",
+                        e.source.display(),
+                        e.name
+                    ));
+                    false
+                }
+            }
+        });
         let mut next = HashMap::new();
         for e in &self.entries {
             let key = e.key();
@@ -577,6 +687,11 @@ impl Scheduler {
             })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// The enabled continuous entry, if any (paused or not).
+    pub fn continuous(&self) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.continuous() && e.enabled)
     }
 
     pub fn find(&self, name: &str) -> Option<&Entry> {
@@ -735,6 +850,55 @@ mod tests {
             "headings in code blocks stay in the body"
         );
         assert!(err[2].contains("duplicate"));
+    }
+
+    #[test]
+    fn continuous_entries() {
+        let text = "## Loop\n- when: continuous\n- pause: 2m\n- max: 12 per hour\n\nGo on.\n\n\
+## Plain\n- when: continuously\n\nAgain.\n\n\
+## Fast\n- when: continuous\n- pause: 5s\n\nx\n\n\
+## Pushy\n- when: continuous\n- mode: interrupt\n\nx\n\n\
+## Hourly\n- when: every 1h\n- pause: 1m\n\nx\n";
+        let (e, err) = parse(text, Path::new("/p/SCHEDULE.md"));
+        assert_eq!(e.len(), 2, "{err:?}");
+        assert!(e[0].continuous());
+        assert_eq!(e[0].pause, Duration::from_secs(120));
+        assert_eq!(e[0].max_per_hour, 12);
+        assert_eq!(e[0].body, "Go on.");
+        assert_eq!((e[1].pause, e[1].max_per_hour), (DEFAULT_PAUSE, 30));
+        assert!(err[0].contains("'Fast'") && err[0].contains("at least 10s"));
+        assert!(err[1].contains("'Pushy'") && err[1].contains("interrupt"));
+        assert!(err[2].contains("'Hourly'") && err[2].contains("are for 'when: continuous' only"));
+        assert_eq!(parse_per_hour("20/h"), Ok(20));
+        assert_eq!(parse_per_hour("0"), Ok(0));
+        assert!(parse_per_hour("lots").is_err());
+        assert_eq!(parse_span("90 sec"), Ok(Duration::from_secs(90)));
+        assert!(parse_span("2d").is_err());
+        // Never due by the clock: the app starts it after a reply.
+        let now = Local::now();
+        assert_eq!(When::Continuous.next_after(now, now), None);
+    }
+
+    #[test]
+    fn only_one_continuous_entry_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("global.md");
+        let b = d.path().join(FILE_NAME);
+        std::fs::write(&a, "## A\n- when: continuous\n\na\n").unwrap();
+        std::fs::write(
+            &b,
+            "## Off\n- when: continuous\n- enabled: false\n\nx\n\n## B\n- when: continuous\n\nb\n",
+        )
+        .unwrap();
+        let mut s = Scheduler::load(vec![a, b], None, Local::now());
+        assert_eq!(s.continuous().unwrap().name, "A");
+        assert!(s.find("Off").is_some(), "a disabled one is listed");
+        assert!(s.find("B").is_none());
+        assert!(s.errors[0].contains("only one continuous entry runs ('A' does)"));
+        assert!(
+            s.take_due(Local::now() + chrono::Duration::days(1))
+                .is_empty()
+        );
     }
 
     #[test]

@@ -551,9 +551,10 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 status,
             } => {
                 let (symbol, color) = match status.as_str() {
-                    "allowed" | "ok" => ("✓", theme.tool_ok),
+                    // Success is the usual case: quiet. A refusal stands out.
+                    "allowed" | "ok" => ("✓", theme.muted),
                     "denied" => ("✗", theme.tool_denied),
-                    _ => ("⏳", theme.muted),
+                    _ => ("…", theme.muted),
                 };
                 lines.push(Line::from(vec![
                     Span::styled(format!("⚙ {name} "), Style::default().fg(theme.tool_name)),
@@ -638,18 +639,10 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                     let spans: Vec<Span> = row
                         .iter()
                         .map(|(text, tint)| {
-                            let color = match tint {
-                                crate::app::Tint::Fg => theme.fg,
-                                crate::app::Tint::Muted => theme.muted,
-                                crate::app::Tint::Accent => theme.accent,
-                                crate::app::Tint::Ok => theme.tool_ok,
-                                crate::app::Tint::Denied => theme.tool_denied,
-                                crate::app::Tint::Tool => theme.tool_name,
-                                crate::app::Tint::User => theme.user_text,
-                                crate::app::Tint::Thinking => theme.thinking_header,
-                                crate::app::Tint::Border => theme.border,
-                            };
-                            Span::styled(text.clone(), Style::default().fg(color))
+                            Span::styled(
+                                text.clone(),
+                                Style::default().fg(super::tint(theme, *tint)),
+                            )
                         })
                         .collect();
                     lines.push(Line::from(spans));

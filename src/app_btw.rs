@@ -73,6 +73,7 @@ impl App {
                     .into(),
             );
         };
+        self.preempt_maintenance();
         let mut messages = complete_prefix(&self.conversation).to_vec();
         messages.push(Message {
             role: "user".into(),

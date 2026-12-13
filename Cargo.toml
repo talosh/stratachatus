@@ -1,6 +1,6 @@
 [package]
 name = "stratachatus"
-version = "0.5.14"
+version = "0.5.25"
 edition = "2024"
 description = "chatus: a terminal chat and coding agent for local LLM servers (Strata, llama.cpp, Ollama)"
 license = "MIT"
@@ -13,9 +13,10 @@ name = "chatus"
 path = "src/main.rs"
 
 [lints.rust]
-unexpected_cfgs = { level = "allow", check-cfg = ['cfg(tarpaulin_include)'] }
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(tarpaulin_include)', 'cfg(bench_old)'] }
 
 [dependencies]
+ring = "0.17"
 tokio = { version = "1", features = ["full"] }
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 crossterm = "0.28"

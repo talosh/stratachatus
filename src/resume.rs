@@ -40,12 +40,23 @@ pub struct SavedChat {
     context_used: Option<(u64, bool)>,
     usage_conv_len: usize,
     last_summary: Option<String>,
+    #[serde(default)]
+    identity: Option<crate::compression_ledger::Identity>,
+    #[serde(default)]
+    ledger: crate::compression_ledger::Ledger,
+    #[serde(default)]
+    archive: Vec<crate::app_context::Segment>,
+    #[serde(default)]
+    staged: Vec<crate::app_context::Segment>,
     compacted_since_reply: bool,
     last_compact_after: Option<u64>,
 }
 
 /// What a save is for; unchanged = nothing to save.
 type Mark = (
+    u64,
+    u64,
+    u64,
     usize,
     usize,
     usize,
@@ -128,6 +139,15 @@ impl ChatStore {
                         .into(),
                 );
             };
+            if let Some(identity) = &chat.identity {
+                chat.ledger
+                    .validate_saved(&chat.conversation, identity)
+                    .map_err(|e| err(&e))?;
+            } else if !chat.ledger.records.is_empty() {
+                return Err(err(
+                    &"compression ledger is missing its message identity map",
+                ));
+            }
             self.open = Some((path, lock));
             return Ok(Some(chat));
         }
@@ -186,7 +206,9 @@ impl App {
         SavedChat {
             project,
             saved_at: chrono::Utc::now().timestamp(),
-            conversation: self.conversation.clone(),
+            conversation: self.conversation.to_vec(),
+            identity: Some(self.conversation.identity.clone()),
+            ledger: self.ledger.clone(),
             messages: self.messages.clone(),
             server: self.active_server_name.clone(),
             model: self.active_model.clone(),
@@ -204,6 +226,8 @@ impl App {
             context_used: self.context_used,
             usage_conv_len: self.usage_conv_len,
             last_summary: self.last_summary.clone(),
+            archive: self.legacy_archive.clone(),
+            staged: self.legacy_staged.clone(),
             compacted_since_reply: self.compacted_since_reply,
             last_compact_after: self.last_compact_after,
         }
@@ -215,6 +239,9 @@ impl App {
             return;
         };
         let mark: Mark = (
+            self.conversation.generation(),
+            self.ledger.revision,
+            self.context_revision,
             self.conversation.len(),
             self.messages.len(),
             self.queued_input.len(),
@@ -227,10 +254,12 @@ impl App {
         );
         let started = self.conversation.iter().any(|m| m.role != "system");
         if started && store.mark.as_ref() != Some(&mark) {
-            store.mark = Some(mark);
             let chat = self.saved_chat(store.project.clone());
             match store.write(&chat) {
-                Ok(()) => store.failed = false,
+                Ok(()) => {
+                    store.failed = false;
+                    store.mark = Some(mark);
+                }
                 Err(e) if !store.failed => {
                     store.failed = true;
                     self.messages.push(ChatEntry::System(format!(
@@ -245,6 +274,7 @@ impl App {
 
     /// The last save, on the way out.
     pub fn save_chat_on_quit(&mut self) {
+        self.preempt_maintenance();
         if self.busy() {
             self.answer_open_tool_calls(CLOSED);
             self.stop_turn();
@@ -271,7 +301,19 @@ impl App {
                     .to_string(),
             );
         }
-        self.conversation = chat.conversation;
+        self.discard_compaction();
+        self.cancel_warm();
+        self.context_revision += 1;
+        self.idle_checked = None;
+        self.conversation = chat.conversation.into();
+        self.ledger = chat.ledger;
+        if let Some(identity) = chat.identity {
+            self.conversation.identity = identity;
+        } else if chat.last_summary.is_some() || !chat.archive.is_empty() || !chat.staged.is_empty()
+        {
+            self.ledger.legacy_ids.extend(self.conversation.ids());
+        }
+        self.ledger.recover();
         self.messages = chat.messages;
 
         let known = self.config.servers.values().find(|s| s.name == chat.server);
@@ -294,6 +336,8 @@ impl App {
         self.context_used = chat.context_used;
         self.usage_conv_len = chat.usage_conv_len;
         self.last_summary = chat.last_summary;
+        self.legacy_archive = chat.archive;
+        self.legacy_staged = chat.staged;
         self.compacted_since_reply = chat.compacted_since_reply;
         self.last_compact_after = chat.last_compact_after;
 

@@ -1,11 +1,31 @@
-//! Scheduled messages (SCHEDULE.md) in the app: when they are sent, and
-//! the /schedule command. Parsing and timing live in `crate::schedule`.
+//! Scheduled messages (SCHEDULE.md) in the app: when they are sent, the
+//! continuous operation loop, and the /schedule command. Parsing and timing
+//! live in `crate::schedule`, the loop's rules in `crate::autonomy`.
+
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 
 use crate::api::types::Message;
-use crate::app::{App, ChatEntry};
+use crate::app::{App, ChatEntry, Tint};
+use crate::autonomy::{self, Heartbeat, Lock, Origin, State};
 use crate::schedule::{Entry, Mode, Scheduler};
+
+/// "40s", "3m", "2h05m".
+fn span(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// The wall-clock time of `at`.
+fn wall(at: Instant, now: Instant) -> chrono::DateTime<Local> {
+    let ahead = at.saturating_duration_since(now);
+    Local::now() + chrono::Duration::from_std(ahead).unwrap_or_default()
+}
 
 impl App {
     /// The model is not working and nothing is waiting on the user.
@@ -21,7 +41,7 @@ impl App {
     }
 
     fn scheduled_shown(e: &Entry) -> ChatEntry {
-        ChatEntry::User(format!("⏰ {}\n{}", e.name, e.body))
+        ChatEntry::User(format!("◷ {}\n{}", e.name, e.body))
     }
 
     /// Re-read edited files. Messages already waiting follow the edit: new
@@ -53,11 +73,19 @@ impl App {
             note.push_str(&format!("\n! {e}"));
         }
         self.messages.push(ChatEntry::System(note));
+        self.auto_follow_schedule();
     }
 
     /// Called every few seconds and after each reply: reload changed files,
-    /// collect due entries, send what can be sent now.
+    /// collect due entries, send what can be sent now, then the next
+    /// continuous cycle if it is time. Writes the heartbeat.
     pub fn schedule_tick(&mut self) {
+        self.schedule_send();
+        self.auto_tick();
+        self.auto_heartbeat(false);
+    }
+
+    fn schedule_send(&mut self) {
         self.schedule_refresh();
         let now = Local::now();
         let Some(s) = self.scheduler.as_mut() else {
@@ -78,12 +106,351 @@ impl App {
             let mut entries = std::mem::take(&mut self.schedule_inject);
             let first = entries.remove(0);
             self.schedule_inject = entries; // the rest join the same request
+            self.auto.next_origin = Some(Origin::Scheduled);
             self.send_user_text(Self::scheduled_text(&first), Self::scheduled_shown(&first));
             return;
         }
         if self.input_buffer.trim().is_empty() && !self.schedule_queue.is_empty() {
             let e = self.schedule_queue.remove(0);
+            self.auto.next_origin = Some(Origin::Scheduled);
             self.send_user_text(Self::scheduled_text(&e), Self::scheduled_shown(&e));
+        }
+    }
+
+    // --- continuous operation ---------------------------------------------
+
+    /// The continuous entry, when this chatus runs the loop.
+    pub fn auto_entry(&self) -> Option<&Entry> {
+        if !self.auto.mine() {
+            return None;
+        }
+        self.scheduler.as_ref()?.continuous()
+    }
+
+    /// Take or let go of the loop as SCHEDULE.md now says.
+    pub fn auto_follow_schedule(&mut self) {
+        let entry = self
+            .scheduler
+            .as_ref()
+            .and_then(|s| s.continuous())
+            .cloned();
+        match (entry, self.auto.lock) {
+            (None, Lock::Mine) => {
+                self.auto_shutdown();
+                self.auto.release();
+                self.messages
+                    .push(ChatEntry::System("Continuous operation is off.".into()));
+            }
+            (None, _) => self.auto.lock = Lock::None,
+            (Some(_), Lock::Mine) => {}
+            (Some(e), _) => {
+                self.auto_take(&e, true);
+            }
+        }
+    }
+
+    /// Take the loop unless another running chatus has it. `announce`: say
+    /// when the first cycle comes.
+    fn auto_take(&mut self, e: &Entry, announce: bool) -> bool {
+        let now = Local::now();
+        let prev = self.auto.path.as_deref().and_then(autonomy::read);
+        if let Some(p) = prev.as_ref().filter(|p| p.held_elsewhere(now)) {
+            self.auto.lock = Lock::Other(p.pid);
+            self.messages.push(ChatEntry::System(format!(
+                "Continuous operation '{}' runs in another chatus (pid {}); this one only \
+                 answers you.",
+                e.name, p.pid
+            )));
+            return false;
+        }
+        self.auto.take(prev.as_ref(), Instant::now(), now);
+        if !announce {
+            return true;
+        }
+        let note = if self.auto.held {
+            format!(
+                "Continuous operation '{}' is held, as it was before: /schedule start goes on.",
+                e.name
+            )
+        } else {
+            format!(
+                "Continuous operation '{}': the first cycle starts in a minute, then {} after \
+                 each reply (Ctrl+C or /schedule stop holds it).",
+                e.name,
+                span(e.pause)
+            )
+        };
+        self.messages.push(ChatEntry::System(note));
+        self.auto_heartbeat(false);
+        true
+    }
+
+    /// Ctrl+C: the user takes over until /schedule start.
+    pub fn auto_hold(&mut self, by: &str) {
+        if self.auto_entry().is_none() || self.auto.held {
+            return;
+        }
+        self.auto.held = true;
+        self.messages.push(ChatEntry::System(format!(
+            "Continuous operation held ({by}): /schedule start goes on."
+        )));
+        self.auto_heartbeat(false);
+    }
+
+    /// After every event: a turn that ended plans the next cycle.
+    pub fn auto_observe(&mut self) {
+        let Some(pause) = self.auto_entry().map(|e| e.pause) else {
+            return;
+        };
+        let busy = !self.idle();
+        let ended = self.auto.observe(busy, Instant::now(), pause);
+        self.auto_heartbeat(!ended);
+    }
+
+    /// Start the next cycle when everything allows it (see `crate::autonomy`).
+    fn auto_tick(&mut self) {
+        let Some(e) = self.auto_entry().cloned() else {
+            return;
+        };
+        let now = Instant::now();
+        let paused = self.scheduler.as_ref().is_some_and(|s| s.paused);
+        if paused
+            || !self.schedule_idle()
+            || !self.input_buffer.trim().is_empty()
+            || !self.schedule_queue.is_empty()
+            || !self.schedule_inject.is_empty()
+            || now.saturating_duration_since(self.auto.human) < autonomy::HUMAN_QUIET
+            || !self.auto.ready(now, e.max_per_hour)
+        {
+            return;
+        }
+        // Compression in progress gets a few minutes to finish first.
+        if self.maintenance().is_some()
+            && let Some((at, _)) = self.auto.next(now, e.max_per_hour)
+            && now < at + autonomy::MAINTENANCE_GRACE
+        {
+            return;
+        }
+        self.send_continuation(&e, now);
+    }
+
+    fn send_continuation(&mut self, e: &Entry, now: Instant) {
+        // Checkpoint: the chat as it is before the cycle.
+        self.save_chat();
+        self.auto.checkpoint = Some(Local::now());
+        self.auto.started_cycle(now);
+        let n = self.auto.cycle;
+        let mut notes = Vec::new();
+        if let Some(r) = self.auto.restart_note.take() {
+            notes.push(r);
+        }
+        if let Some(err) = &self.auto.last_error {
+            notes.push(format!("The last cycle failed: {err}"));
+        }
+        let bg = self.bg_tasks.running_labels();
+        if !bg.is_empty() {
+            notes.push(format!(
+                "Background tasks still running (do not start them again): {}.",
+                bg.join(", ")
+            ));
+        }
+        let mut shown = format!("↻ {} · cycle {n}", e.name);
+        for note in &notes {
+            shown.push_str(&format!("\n{note}"));
+        }
+        notes.push(format!(
+            "If nothing useful can be done now, call {} with the minutes to wait and why, \
+             then end your turn.",
+            autonomy::NEXT_CYCLE
+        ));
+        let text = format!(
+            "[Continuous operation \"{}\" · cycle {n}]\n{}\n\n{}",
+            e.name,
+            e.body,
+            notes.join("\n")
+        );
+        self.send_user_text(text, ChatEntry::System(shown));
+    }
+
+    /// next_cycle(minutes, reason).
+    pub fn handle_next_cycle(&mut self, arguments: &str) -> (String, bool) {
+        if self.auto_entry().is_none() {
+            return (
+                "Continuous operation is off: there is no next cycle to wait for.".into(),
+                false,
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+        let minutes = v.get("minutes").and_then(|m| {
+            m.as_u64()
+                .or_else(|| m.as_f64().filter(|f| *f > 0.0).map(|f| f.ceil() as u64))
+                .or_else(|| m.as_str()?.trim().parse().ok())
+        });
+        let Some(minutes) = minutes else {
+            return ("next_cycle: give minutes (1 to 720).".into(), false);
+        };
+        let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("");
+        self.auto
+            .ask_wait(minutes, reason, Instant::now(), Local::now());
+        let at = self
+            .auto
+            .wait
+            .as_ref()
+            .map(|w| w.at.format("%H:%M").to_string());
+        (
+            format!(
+                "The next cycle starts at {} unless a scheduled message, the user or a \
+                 finished background task comes first. End your turn now.",
+                at.unwrap_or_default()
+            ),
+            true,
+        )
+    }
+
+    /// What this chatus is doing, for the heartbeat and the header.
+    pub fn auto_state(&self, now: Instant) -> (State, String) {
+        let max = self.auto_entry().map_or(0, |e| e.max_per_hour);
+        if !self.idle() {
+            let still = now.saturating_duration_since(self.auto.progress);
+            if self.pending_permission.is_some() {
+                return (State::Waiting, "for a permission answer".into());
+            }
+            if still >= autonomy::STALL {
+                return (State::Stalled, format!("no progress for {}", span(still)));
+            }
+            if self.subagents_pending > 0 {
+                return (
+                    State::Delegated,
+                    format!("{} subagents", self.subagents_pending),
+                );
+            }
+            if let Some((name, t)) = &self.running_tool {
+                return (State::Tool, format!("{name} {}", span(t.elapsed())));
+            }
+            if self.compaction_blocks_input() {
+                return (State::Compressing, self.maintenance().unwrap_or_default());
+            }
+            return (State::Thinking, String::new());
+        }
+        if self.compaction.is_some()
+            && let Some(m) = self.maintenance()
+        {
+            return (State::Compressing, m);
+        }
+        if self.scheduler.as_ref().is_some_and(|s| s.paused) {
+            return (State::Paused, "/schedule resume".into());
+        }
+        if self.auto.held {
+            return (State::Held, "/schedule start".into());
+        }
+        let next = self.auto.next(now, max);
+        let at = |t: Instant| wall(t, now).format("%H:%M:%S").to_string();
+        let mut next_text = match &next {
+            Some((t, why)) if *t > now => format!("next cycle {} ({why})", at(*t)),
+            Some(_) if !self.input_buffer.trim().is_empty() => {
+                "next cycle when the input line is empty".into()
+            }
+            Some(_) => "next cycle due".into(),
+            None => String::new(),
+        };
+        if self.warming {
+            // A prefill of the prompt, not compression.
+            next_text = format!("warming the cache · {next_text}");
+        }
+        if self.auto.errors() > 0
+            && let Some(e) = &self.auto.last_error
+        {
+            return (State::Error, format!("{e} · {next_text}"));
+        }
+        let bg = self.bg_tasks.active_count();
+        if bg > 0 {
+            return (
+                State::Delegated,
+                format!("{bg} background tasks · {next_text}"),
+            );
+        }
+        if next.is_some() {
+            (State::Waiting, next_text)
+        } else {
+            (State::Idle, String::new())
+        }
+    }
+
+    /// The header's loop status: text and colour. None without a loop.
+    pub fn auto_header(&self) -> Option<(String, Tint)> {
+        match self.auto.lock {
+            Lock::None => None,
+            Lock::Other(pid) => Some((format!("↻ loop in pid {pid}"), Tint::Muted)),
+            Lock::Mine => {
+                let (state, detail) = self.auto_state(Instant::now());
+                let tint = match state {
+                    State::Error | State::Stalled => Tint::Denied,
+                    State::Held | State::Paused => Tint::Accent,
+                    _ => Tint::Muted,
+                };
+                let mut text = format!("↻ cycle {} · {}", self.auto.cycle, state.label());
+                if !detail.is_empty() {
+                    text.push_str(&format!(" · {detail}"));
+                }
+                Some((text, tint))
+            }
+        }
+    }
+
+    /// Write the heartbeat file; with `on_change`, only when the state is
+    /// not the one written last.
+    pub fn auto_heartbeat(&mut self, on_change: bool) {
+        if !self.auto.mine() {
+            return;
+        }
+        let now = Instant::now();
+        let (state, detail) = self.auto_state(now);
+        if on_change && self.auto.written.is_some_and(|(s, _)| s == state) {
+            return;
+        }
+        self.write_heartbeat(state, detail, now);
+    }
+
+    fn write_heartbeat(&mut self, state: State, detail: String, now: Instant) {
+        let Some(path) = self.auto.path.clone() else {
+            return;
+        };
+        let max = self.auto_entry().map_or(0, |e| e.max_per_hour);
+        let hb = Heartbeat {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            project: self.project_dir.clone(),
+            updated_at: Some(autonomy::time_text(Local::now())),
+            state,
+            detail,
+            held: self.auto.held,
+            paused: self.scheduler.as_ref().is_some_and(|s| s.paused),
+            cycle: self.auto.cycle,
+            next_cycle_at: self
+                .auto
+                .next(now, max)
+                .map(|(t, _)| autonomy::time_text(wall(t, now))),
+            wait_until: self.auto.wait.as_ref().map(|w| autonomy::time_text(w.at)),
+            wait_reason: self.auto.wait.as_ref().map(|w| w.reason.clone()),
+            cycles_last_hour: self.auto.cycles_last_hour(now),
+            last_error: self.auto.last_error.clone(),
+            checkpoint_at: self.auto.checkpoint.map(autonomy::time_text),
+        };
+        if let Err(e) = autonomy::write(&path, &hb)
+            && self.auto.written.is_none()
+        {
+            self.messages.push(ChatEntry::System(format!(
+                "The heartbeat file {} could not be written: {e}",
+                path.display()
+            )));
+        }
+        self.auto.written = Some((state, now));
+    }
+
+    /// On the way out: the heartbeat says this chatus has stopped.
+    pub fn auto_shutdown(&mut self) {
+        if self.auto.mine() {
+            self.write_heartbeat(State::Stopped, String::new(), Instant::now());
         }
     }
 
@@ -122,10 +489,24 @@ impl App {
                 s.paused = false;
                 return "Schedule resumed.".into();
             }
+            "stop" => {
+                if self.auto_entry().is_none() {
+                    return "No continuous operation runs here.".into();
+                }
+                if self.auto.held {
+                    return "Continuous operation is already held: /schedule start goes on.".into();
+                }
+                self.auto_hold("/schedule stop");
+                return String::new();
+            }
+            "start" => return self.auto_start(),
             "run" => {
                 let Some(e) = s.find(rest).cloned() else {
                     return format!("/schedule run: no entry named '{rest}'");
                 };
+                if e.continuous() {
+                    return self.auto_start();
+                }
                 s.mark_run(&e, Local::now());
                 match e.mode {
                     Mode::Interrupt => self.schedule_inject.push(e),
@@ -136,12 +517,41 @@ impl App {
             }
             other => {
                 return format!(
-                    "/schedule: unknown subcommand '{other}' (list, run NAME, pause, resume, reload)"
+                    "/schedule: unknown subcommand '{other}' (list, run NAME, pause, resume, \
+                     stop, start, reload)"
                 );
             }
         }
         let s = self.scheduler.as_ref().expect("checked above");
         self.schedule_report(s)
+    }
+
+    /// /schedule start: take the loop if free, and go on now.
+    fn auto_start(&mut self) -> String {
+        let Some(e) = self
+            .scheduler
+            .as_ref()
+            .and_then(|s| s.continuous())
+            .cloned()
+        else {
+            return "SCHEDULE.md has no enabled entry with 'when: continuous'.".into();
+        };
+        if !self.auto.mine() && !self.auto_take(&e, false) {
+            return String::new(); // auto_take said who has it
+        }
+        let now = Instant::now();
+        self.auto.held = false;
+        self.auto.wait = None;
+        if self.auto.due.is_some() || self.idle() {
+            self.auto.due = Some((now, autonomy::Why::Pause));
+        }
+        // An explicit start: no minute of quiet keys first.
+        self.auto.human = now.checked_sub(autonomy::HUMAN_QUIET).unwrap_or(now);
+        if let Some(s) = self.scheduler.as_mut() {
+            s.paused = false;
+        }
+        self.auto_heartbeat(false);
+        format!("Continuous operation '{}' goes on.", e.name)
     }
 
     fn schedule_report(&self, s: &Scheduler) -> String {
@@ -164,6 +574,10 @@ impl App {
             out.push_str("  none\n");
         }
         for e in &s.entries {
+            if e.continuous() {
+                out.push_str(&self.continuous_report(e));
+                continue;
+            }
             let next = match (e.enabled, s.next_run(e)) {
                 (false, _) => "disabled".to_string(),
                 (true, Some(t)) => fmt_rel(t),
@@ -198,9 +612,44 @@ impl App {
         }
         out.push_str(&format!(
             "\nFiles (edits are picked up automatically): {}\n\
-             /schedule run NAME · pause · resume · reload",
+             /schedule run NAME · pause · resume · reload · stop · start (continuous)",
             s.files_display()
         ));
+        out
+    }
+
+    fn continuous_report(&self, e: &Entry) -> String {
+        let limit = match e.max_per_hour {
+            0 => "no hourly limit".to_string(),
+            n => format!("max {n}/h"),
+        };
+        let mut out = format!(
+            "  {} — continuous · pause {} · {limit}",
+            e.name,
+            span(e.pause)
+        );
+        let now = Instant::now();
+        match self.auto.lock {
+            _ if !e.enabled => out.push_str(" · disabled\n"),
+            Lock::Other(pid) => out.push_str(&format!(" · runs in chatus pid {pid}\n")),
+            Lock::None => out.push('\n'),
+            Lock::Mine => {
+                let (state, detail) = self.auto_state(now);
+                out.push_str(&format!(
+                    " · cycle {} ({} in the last hour) · {}",
+                    self.auto.cycle,
+                    self.auto.cycles_last_hour(now),
+                    state.label()
+                ));
+                if !detail.is_empty() {
+                    out.push_str(&format!(": {detail}"));
+                }
+                out.push('\n');
+                if let Some(p) = &self.auto.path {
+                    out.push_str(&format!("    heartbeat: {}\n", p.display()));
+                }
+            }
+        }
         out
     }
 }
@@ -208,6 +657,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_schedule::autonomy;
     use crate::config::mcp_config::McpConfig;
     use crate::config::settings::AppConfig;
 
@@ -300,6 +750,186 @@ mod tests {
         s.mark_run(&q, Local::now() - chrono::Duration::days(2));
         app.schedule_tick();
         assert_eq!(app.schedule_queue.len(), 1);
+    }
+
+    const LOOP: &str =
+        "## Loop\n- when: continuous\n- pause: 30s\n- max: 2 per hour\n\nKeep going.\n";
+
+    /// An app running the loop, its next cycle due now.
+    fn looping() -> (App, tempfile::TempDir) {
+        let (mut app, d) = app_with_file(LOOP);
+        app.auto_follow_schedule();
+        assert!(app.auto.mine());
+        let past = Instant::now() - Duration::from_secs(120);
+        app.auto.human = past;
+        app.auto.due = Some((past, autonomy::Why::Startup));
+        (app, d)
+    }
+
+    /// The model answers without a tool call.
+    fn reply(app: &mut App) {
+        app.on_idle();
+        app.handle_stream_event(crate::api::client::StreamEvent::Token("ok".into()));
+        app.handle_stream_event(crate::api::client::StreamEvent::Done);
+        app.on_idle();
+    }
+
+    #[tokio::test]
+    async fn the_loop_sends_its_message_again_after_each_reply() {
+        let (mut app, _d) = looping();
+        assert!(app.messages.iter().any(|m| matches!(m, ChatEntry::System(t)
+                if t.contains("Continuous operation 'Loop': the first cycle starts in a minute"))),);
+        let names: Vec<String> = app
+            .all_tool_definitions()
+            .iter()
+            .map(|d| d.function.name.clone())
+            .collect();
+        assert!(names.contains(&"next_cycle".to_string()));
+        app.schedule_tick();
+        let turns = user_turns(&app);
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].contains("[Continuous operation \"Loop\" · cycle 1]\nKeep going."));
+        assert!(turns[0].contains("call next_cycle with the minutes to wait"));
+        assert!(
+            matches!(app.messages.last(), Some(ChatEntry::System(t)) if t == "↻ Loop · cycle 1")
+        );
+        assert_eq!(app.auto_state(Instant::now()).0, State::Thinking);
+        reply(&mut app);
+        let (state, detail) = app.auto_state(Instant::now());
+        assert_eq!(state, State::Waiting);
+        assert!(
+            detail.starts_with("next cycle ") && detail.ends_with("(pause)"),
+            "{detail}"
+        );
+        app.schedule_tick();
+        assert_eq!(user_turns(&app).len(), 1, "not before the pause");
+        app.auto.due = Some((Instant::now(), autonomy::Why::Pause));
+        app.schedule_tick();
+        assert_eq!(user_turns(&app).len(), 2);
+        reply(&mut app);
+        // max: 2 per hour.
+        app.auto.due = Some((Instant::now(), autonomy::Why::Pause));
+        app.schedule_tick();
+        assert_eq!(user_turns(&app).len(), 2);
+        assert!(app.auto_state(Instant::now()).1.contains("(hourly limit)"));
+        assert!(app.handle_schedule_command(None).contains(
+            "Loop — continuous · pause 30s · max 2/h · cycle 2 (2 in the last hour) · waiting: next cycle"
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_user_and_other_messages_go_first() {
+        let (mut app, _d) = looping();
+        app.input_buffer = "typing".into();
+        app.schedule_tick();
+        assert!(user_turns(&app).is_empty(), "the user is typing");
+        app.input_buffer.clear();
+        app.auto.human = Instant::now();
+        app.schedule_tick();
+        assert!(
+            user_turns(&app).is_empty(),
+            "a key was pressed a moment ago"
+        );
+        app.auto.human -= Duration::from_secs(120);
+        app.schedule_queue.push(entry(&app, "Loop"));
+        app.schedule_queue[0].when = crate::schedule::When::Every(Duration::from_secs(60));
+        app.schedule_tick();
+        let turns = user_turns(&app);
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].starts_with("[Scheduled message"), "{}", turns[0]);
+        // That turn counts: the next cycle follows the pause after it.
+        reply(&mut app);
+        assert!(app.auto.next(Instant::now(), 0).unwrap().0 > Instant::now());
+    }
+
+    #[tokio::test]
+    async fn next_cycle_waits_and_ctrl_c_holds_the_loop() {
+        let (mut app, _d) = looping();
+        let (out, ok) = app.handle_next_cycle(r#"{"minutes": "45", "reason": "market closed"}"#);
+        assert!(ok && out.contains("End your turn now"), "{out}");
+        assert_eq!(app.auto.wait.as_ref().unwrap().reason, "market closed");
+        let (_, ok) = app.handle_next_cycle("{}");
+        assert!(!ok);
+        app.auto.wait = None;
+        app.schedule_tick();
+        assert_eq!(user_turns(&app).len(), 1);
+        app.abort_streaming();
+        assert!(app.auto.held);
+        assert!(matches!(app.messages.last(), Some(ChatEntry::System(t))
+            if t == "Continuous operation held (Ctrl+C): /schedule start goes on."));
+        app.on_idle();
+        app.auto.due = Some((
+            Instant::now() - Duration::from_secs(1),
+            autonomy::Why::Pause,
+        ));
+        app.schedule_tick();
+        assert_eq!(user_turns(&app).len(), 1, "held");
+        assert_eq!(app.auto_state(Instant::now()).0, State::Held);
+        assert_eq!(app.auto_header().unwrap().1, Tint::Accent);
+        let out = app.handle_schedule_command(Some("start"));
+        assert_eq!(out, "Continuous operation 'Loop' goes on.");
+        app.schedule_tick();
+        assert_eq!(user_turns(&app).len(), 2);
+        app.on_idle();
+        app.handle_schedule_command(Some("stop"));
+        assert!(app.auto.held);
+        assert!(
+            app.handle_schedule_command(Some("stop"))
+                .contains("already held")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_cycle_is_retried_later_and_told() {
+        let (mut app, _d) = looping();
+        app.schedule_tick();
+        app.on_idle();
+        app.handle_stream_failed("502 Bad Gateway".into());
+        app.on_idle();
+        let (state, detail) = app.auto_state(Instant::now());
+        assert_eq!(state, State::Error);
+        assert!(
+            detail.starts_with("502 Bad Gateway · next cycle"),
+            "{detail}"
+        );
+        assert!(detail.ends_with("(retry after an error)"), "{detail}");
+        app.auto.due = Some((Instant::now(), autonomy::Why::Pause));
+        app.schedule_tick();
+        assert!(user_turns(&app)[1].contains("The last cycle failed: 502 Bad Gateway"));
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_is_written_and_the_loop_ends_with_its_entry() {
+        let (mut app, d) = app_with_file(LOOP);
+        let hb = d.path().join("hb.json");
+        app.auto.path = Some(hb.clone());
+        app.auto_follow_schedule();
+        let beat = autonomy::read(&hb).unwrap();
+        assert_eq!((beat.pid, beat.state), (std::process::id(), State::Waiting));
+        assert!(beat.next_cycle_at.is_some());
+        std::fs::write(
+            d.path().join("SCHEDULE.md"),
+            "## Loop\n- when: continuous\n- enabled: false\n\nx\n",
+        )
+        .unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(d.path().join("SCHEDULE.md"))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(2))
+            .unwrap();
+        app.schedule_tick();
+        assert!(!app.auto.mine());
+        assert_eq!(autonomy::read(&hb).unwrap().state, State::Stopped);
+        assert!(
+            app.all_tool_definitions()
+                .iter()
+                .all(|d| d.function.name != "next_cycle")
+        );
+        assert!(
+            app.handle_schedule_command(None)
+                .contains("Loop — continuous · pause 30s · max 30/h · disabled")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

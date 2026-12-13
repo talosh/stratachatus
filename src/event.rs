@@ -15,9 +15,9 @@ pub enum AppEvent {
         turn: u64,
         event: Box<AppEvent>,
     },
-    Stream(StreamEvent),
+    Stream(u64, StreamEvent),
     /// The reply could not be completed.
-    StreamFailed(String),
+    StreamFailed(u64, String),
     SubagentFailed {
         index: usize,
         error: String,
@@ -70,16 +70,16 @@ pub enum AppEvent {
     /// Summary request for a compaction finished.
     CompactDone {
         id: u64,
-        outcome: crate::app_context::CompactOutcome,
     },
     /// Post-compaction cache warm-up finished.
     CacheWarmed {
+        id: u64,
         kind: crate::app_context::WarmKind,
         secs: f64,
         prompt_tokens: Option<u32>,
         error: Option<String>,
     },
-    /// Periodic tick for idle compaction.
+    /// Periodic tick for schedules and skill updates.
     IdleTick,
     /// Bracketed paste from the terminal.
     Paste(String),

@@ -91,8 +91,30 @@ impl Catalog {
             .get("name")
             .and_then(|n| n.as_str())
             .ok_or("use_tool: missing \"name\"")?;
-        if name == USE_TOOL || name == TOOL_INFO {
-            return Err(format!("use_tool cannot call {name}; call it directly"));
+        if name == TOOL_INFO {
+            // tool_info wrapped in use_tool: the intent is clear, so answer it
+            // instead of refusing (a model talked itself out of retrying).
+            let target = match v.get("arguments") {
+                Some(serde_json::Value::Object(a)) => a.get("name").cloned(),
+                Some(serde_json::Value::String(s)) => Some(
+                    serde_json::from_str::<serde_json::Value>(s)
+                        .ok()
+                        .and_then(|a| a.get("name").cloned())
+                        .unwrap_or_else(|| json!(s)),
+                ),
+                _ => None,
+            };
+            return Ok(Some(ToolCall {
+                id: tc.id.clone(),
+                call_type: tc.call_type.clone(),
+                function: FunctionCall {
+                    name: TOOL_INFO.into(),
+                    arguments: json!({"name": target.unwrap_or_default()}).to_string(),
+                },
+            }));
+        }
+        if name == USE_TOOL {
+            return Err("use_tool cannot call itself: give the deferred tool's name".into());
         }
         if self.find(name).is_none() {
             return Err(format!(
@@ -128,14 +150,42 @@ fn summary(desc: &str) -> String {
     crate::web::clip(first, 70)
 }
 
+/// "(prompt, cwd?, sandbox?, timeout_secs?)": required parameters first, so
+/// a model that skips tool_info still knows what to send.
+fn signature(parameters: &serde_json::Value) -> String {
+    const MAX: usize = 8;
+    let props = parameters.get("properties").and_then(|p| p.as_object());
+    let required: Vec<&str> = parameters
+        .get("required")
+        .and_then(|r| r.as_array())
+        .map(|r| r.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let mut names: Vec<String> = required
+        .iter()
+        .filter(|r| props.is_some_and(|p| p.contains_key(**r)))
+        .map(|r| r.to_string())
+        .collect();
+    for k in props.into_iter().flat_map(|p| p.keys()) {
+        if !required.contains(&k.as_str()) {
+            names.push(format!("{k}?"));
+        }
+    }
+    if names.len() > MAX {
+        names.truncate(MAX);
+        names.push("…".into());
+    }
+    format!("({})", names.join(", "))
+}
+
 fn meta_definitions(deferred: &[ToolDefinition]) -> Vec<ToolDefinition> {
     let names: Vec<&str> = deferred.iter().map(|d| d.function.name.as_str()).collect();
     let listing: String = deferred
         .iter()
         .map(|d| {
             format!(
-                "\n- {}: {}",
+                "\n- {}{}: {}",
                 d.function.name,
+                signature(&d.function.parameters),
                 summary(&d.function.description)
             )
         })
@@ -146,8 +196,10 @@ fn meta_definitions(deferred: &[ToolDefinition]) -> Vec<ToolDefinition> {
             function: FunctionDefinition {
                 name: TOOL_INFO.into(),
                 description: format!(
-                    "Show the parameters of a tool not listed above; then call it with \
-                     use_tool. Available:{listing}"
+                    "Call this tool directly, not through use_tool, to see the full \
+                     parameters of a deferred tool listed below. Then call that tool with \
+                     use_tool(name, arguments). Deferred tools (? marks optional \
+                     parameters):{listing}"
                 ),
                 parameters: json!({
                     "type": "object",
@@ -160,7 +212,9 @@ fn meta_definitions(deferred: &[ToolDefinition]) -> Vec<ToolDefinition> {
             tool_type: "function".into(),
             function: FunctionDefinition {
                 name: USE_TOOL.into(),
-                description: "Call a tool listed under tool_info.".into(),
+                description: "Call a deferred tool (one listed in tool_info's description) \
+                              with its arguments. Not for tool_info itself: call that directly."
+                    .into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -239,10 +293,19 @@ mod tests {
         assert_eq!(names, ["shell", "mcp_kept_y", "tool_info", "use_tool"]);
         let info = &c.request_tools()[2].function.description;
         assert!(
-            info.contains("- research: Hand a hard question to an agent"),
+            info.contains("- research(q?): Hand a hard question to an agent"),
             "{info}"
         );
-        assert!(info.contains("- mcp_web_x: MCP tool"));
+        assert!(info.contains("- mcp_web_x(q?): MCP tool"));
+    }
+
+    #[test]
+    fn signature_puts_required_parameters_first() {
+        let p = json!({"type": "object", "required": ["prompt"], "properties": {
+            "timeout_secs": {"type": "integer"}, "prompt": {"type": "string"},
+            "sandbox": {"type": "string"}, "cwd": {"type": "string"}}});
+        assert_eq!(signature(&p), "(prompt, cwd?, sandbox?, timeout_secs?)");
+        assert_eq!(signature(&json!({"type": "object"})), "()");
     }
 
     #[test]
@@ -291,6 +354,16 @@ mod tests {
             c.unwrap_use_tool(&call("use_tool", r#"{"name":"use_tool"}"#))
                 .is_err()
         );
+        // tool_info wrapped in use_tool is answered as tool_info.
+        for args in [
+            r#"{"name":"tool_info","arguments":{"name":"research"}}"#,
+            r#"{"name":"tool_info","arguments":"{\"name\":\"research\"}"}"#,
+            r#"{"name":"tool_info","arguments":"research"}"#,
+        ] {
+            let inner = c.unwrap_use_tool(&call("use_tool", args)).unwrap().unwrap();
+            assert_eq!(inner.function.name, "tool_info", "{args}");
+            assert!(c.info(&inner.function.arguments).1, "{args}");
+        }
         assert!(c.unwrap_use_tool(&call("use_tool", "garbage")).is_err());
     }
 }
