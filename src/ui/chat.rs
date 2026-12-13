@@ -370,28 +370,26 @@ fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme, width:
         .fg(theme.queued)
         .add_modifier(Modifier::BOLD);
     let text = Style::default().fg(theme.queued);
-    let groups = [
-        (&app.steer_input, "next request: "),
-        (&app.queued_input, "queued: "),
-    ];
-    for (items, tag) in groups {
-        for item in items.iter() {
-            labelled_block(
-                lines,
-                Span::styled(format!("{tag:>14}"), label),
-                item,
-                text,
-                width,
-            );
-        }
+    for item in app.steer_input.iter() {
+        labelled_block(
+            lines,
+            Span::styled(format!("{:>14}", "next request: "), label),
+            item,
+            text,
+            width,
+        );
     }
-    // Quiet italic hint under the block, aligned with the message text.
-    lines.push(Line::from(Span::styled(
-        format!("{:14}Ctrl+X Ctrl+S to send now", ""),
-        Style::default()
-            .fg(theme.muted)
-            .add_modifier(Modifier::ITALIC),
-    )));
+    // Queued messages: their text, then one quiet line saying what they are
+    // and how to send them now, hung under the text.
+    for item in app.queued_input.iter() {
+        labelled_block(lines, Span::raw(format!("{:14}", "")), item, text, width);
+    }
+    if !app.queued_input.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("{:14}\u{23bf}  Queued \u{b7} ctrl+x ctrl+s to send now", ""),
+            Style::default().fg(theme.muted),
+        )));
+    }
 }
 
 /// "Reading prompt 12.3k / 48.0k (25%, 2k cached) · ~1m 20s left".
@@ -992,8 +990,9 @@ mod tests {
         assert!(at("── btw") < at("src/main.rs"));
         assert!(at("src/main.rs") < at("Esc to close"));
         assert!(at("Esc to close") < at("next request: also this"));
-        assert!(at("next request: also this") < at("queued: later please"));
-        assert!(at("queued: later please") < at("Ctrl+X Ctrl+S to send now"));
+        assert!(at("next request: also this") < at("later please"));
+        assert!(at("later please") < at("\u{23bf}  Queued \u{b7} ctrl+x ctrl+s to send now"));
+        assert!(!out.contains("queued:"));
         app.close_btw();
         assert!(!render(&app, 90, 20).contains("btw"));
     }

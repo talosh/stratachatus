@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.27] - 2026-12-13
+
+### Fixed
+
+- A `next_cycle` wait no longer outlives a turn that ends without asking
+  again. When a scheduled message, your message or a background result
+  starts a turn and the model does not call `next_cycle`, the loop goes on
+  after the usual pause, instead of sitting idle until the old time. A turn
+  whose request failed keeps the wait.
+- Memory extraction at `/exit` starts again after chatus was reinstalled
+  while it ran. It used to fail with "No such file or directory", because
+  the running binary's path then reads "… (deleted)"; it now runs the
+  binary installed at that path.
+
+### Changed
+
+- Queued messages look like this, with the label under the text:
+  `⎿  Queued · ctrl+x ctrl+s to send now`. The hint shows only when
+  something is queued, not for messages already going into the next request.
+
 ## [0.5.26] - 2026-12-13
 
 ### Changed

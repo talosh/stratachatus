@@ -10,7 +10,8 @@
 //! - the pause after the last turn has passed. It doubles after each turn
 //!   that called no tool, grows after failed requests, is 2 minutes after a
 //!   turn the user started, and runs to the time the model set with
-//!   `next_cycle`;
+//!   `next_cycle`. That wait ends with the next turn (scheduled, the user's,
+//!   a background result) that finishes without calling `next_cycle` again;
 //! - fewer than `max` cycles started in the last hour;
 //! - no context compression is running. Compression gets up to 3 minutes.
 //!
@@ -307,6 +308,13 @@ impl Autonomy {
     /// The turn ended: when may the next cycle start?
     fn plan(&mut self, now: Instant, pause: Duration) {
         let turn = std::mem::take(&mut self.turn);
+        // A wait asked for earlier holds only until a turn ends without
+        // asking again: a scheduled message, the user or a background result
+        // may have changed what there is to do. A failed request decided
+        // nothing, so the wait stays.
+        if !turn.waited && turn.failed.is_none() {
+            self.wait = None;
+        }
         match &turn.failed {
             Some(e) => {
                 self.errors += 1;
@@ -407,7 +415,8 @@ pub fn tool_definition() -> crate::api::types::ToolDefinition {
             description: "Continuous operation: when nothing useful can be done now, wait \
                           before the next cycle. It does not block: call it, then end your \
                           turn. A scheduled message, the user or a finished background task \
-                          can start a turn sooner."
+                          can start a turn sooner; such a turn ends the wait unless it calls \
+                          next_cycle again."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -615,6 +624,36 @@ mod tests {
         assert_eq!(a.next(later, 3), Some((now + HOUR, Why::Cap)));
         assert_eq!(a.next(later, 4).unwrap().1, Why::Pause);
         assert!(a.wait.is_none() && a.due.is_some());
+    }
+
+    #[test]
+    fn a_turn_that_does_not_ask_again_ends_the_wait() {
+        let mut a = Autonomy::default();
+        let now = Instant::now();
+        let wall = Local::now();
+        a.turn_started(Origin::Continuation);
+        a.ask_wait(60, "quiet market", now, wall);
+        ended(&mut a, now);
+        assert_eq!(wait_of(&a, now).as_secs(), 3600);
+
+        // A failed scheduled turn decided nothing: the wait stays.
+        a.turn_started(Origin::Scheduled);
+        a.failed("timeout");
+        ended(&mut a, now);
+        assert!(a.wait.is_some());
+
+        // A scheduled turn that asks again keeps waiting, to its new time.
+        a.turn_started(Origin::Scheduled);
+        a.ask_wait(30, "still quiet", now, wall);
+        ended(&mut a, now);
+        assert_eq!(a.next(now, 0).unwrap().1, Why::Asked("still quiet".into()));
+
+        // One that does not ask goes back to the pause.
+        a.turn_started(Origin::Scheduled);
+        a.count_tools(3);
+        ended(&mut a, now);
+        assert!(a.wait.is_none());
+        assert_eq!(a.next(now, 0), Some((now + PAUSE, Why::Pause)));
     }
 
     #[test]
