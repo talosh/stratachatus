@@ -271,6 +271,14 @@ impl Ledger {
             .map(|s| s.original_tokens.saturating_sub(s.compressed_tokens))
             .sum()
     }
+    /// Estimated tokens the committed summaries replaced, net of their size.
+    pub fn recovered(&self) -> u64 {
+        self.records
+            .values()
+            .filter(|s| s.state == Committed)
+            .map(|s| s.original_tokens.saturating_sub(s.compressed_tokens))
+            .sum()
+    }
     fn outputs(&self) -> BTreeMap<u64, &Record> {
         self.records
             .values()
@@ -757,6 +765,7 @@ mod tests {
         assert!(l.stage(&h, t, "Short result.".into()));
         let s = &l.records[&t.id];
         assert_eq!(l.staged_savings(), s.original_tokens - s.compressed_tokens);
+        assert_eq!(l.recovered(), 0, "staged is not recovered yet");
     }
 
     fn fixture() -> (History, Ledger, Vec<bool>) {

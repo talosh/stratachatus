@@ -260,6 +260,23 @@ chatus --ask    # ask before running tools, even with yolo = true in the config
 To skip the prompts every time, set `yolo = true` under `[defaults]` in
 `~/.config/chatus/config.toml`.
 
+The header shows the model and server, then the context in use with the
+last request's prefill and generation speed, then compression:
+
+```
+Context: 62.3k / 98.3k (63.3%) · last 62.3k in (59.1k cached) / 1.4k out · prefill 3.1k @ 839 t/s · gen 102 t/s
+Compression: idle from 34.4k, full at 78.6k · compressing segment 31 · 2 staged −9.8k · recovered 55.9k · last segment 2.9k→212 in 14s
+```
+
+Speeds come from the server's `timings` (llama.cpp, strata). Prefill counts
+only the tokens read, not those served from the prompt cache. Servers without
+`timings` are timed by chatus and marked `≈` (network and queueing included).
+The compression line shows where idle work and full compaction start, what
+runs now, summaries staged and the tokens they will free, the tokens already
+recovered, and the last summary. `waits for a reply` means idle work starts
+once the server has read this context. Parts that do not fit the terminal
+width are left off from the end.
+
 Chats are saved as they go, in `~/.local/state/chatus/chats/<folder>/` (the
 last 20 per folder, readable by you only). `--continue` reopens the last one
 with everything the model had: messages, tool calls and results, model,
@@ -290,7 +307,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
 | `/schedule [run NAME\|pause\|resume\|reload]` | Scheduled messages from `SCHEDULE.md` |
-| `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens |
+| `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens, last speed |
 | `/stop` | Stop the model and its tools (or a compaction) |
 | `/always [pattern]`, `/allow`, `/deny` | Answer a permission prompt (see Tools) |
 | `/rules [remove N]` | What is always allowed in this folder; remove a rule |

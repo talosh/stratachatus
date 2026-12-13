@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.19] - 2026-12-13
+
+### Added
+
+- The header shows the last request's prefill and generation speed, from the
+  server's `timings` (llama.cpp, strata) or timed by chatus (`≈`). `/usage`
+  shows the token counts behind them.
+- A third header line shows compression: where idle work and full
+  compaction start, what runs now, staged summaries and their savings,
+  tokens recovered, and the last summary's size and time.
+
+### Fixed
+
+- After idle activation or compaction the header showed `Context: —` until
+  the next reply. It shows an estimate at once, and the exact count from the
+  warm-up.
+
 ## [0.5.18] - 2026-12-13
 
 ### Added

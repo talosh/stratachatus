@@ -638,18 +638,10 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                     let spans: Vec<Span> = row
                         .iter()
                         .map(|(text, tint)| {
-                            let color = match tint {
-                                crate::app::Tint::Fg => theme.fg,
-                                crate::app::Tint::Muted => theme.muted,
-                                crate::app::Tint::Accent => theme.accent,
-                                crate::app::Tint::Ok => theme.tool_ok,
-                                crate::app::Tint::Denied => theme.tool_denied,
-                                crate::app::Tint::Tool => theme.tool_name,
-                                crate::app::Tint::User => theme.user_text,
-                                crate::app::Tint::Thinking => theme.thinking_header,
-                                crate::app::Tint::Border => theme.border,
-                            };
-                            Span::styled(text.clone(), Style::default().fg(color))
+                            Span::styled(
+                                text.clone(),
+                                Style::default().fg(super::tint(theme, *tint)),
+                            )
                         })
                         .collect();
                     lines.push(Line::from(spans));

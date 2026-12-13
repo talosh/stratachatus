@@ -129,6 +129,7 @@ impl ApiClient {
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
+        let sent = std::time::Instant::now();
         let response = req.send().await.context("failed to connect to server")?;
 
         if !response.status().is_success() {
@@ -138,7 +139,10 @@ impl ApiClient {
         }
 
         let mut stream = response.bytes_stream();
-        let mut reader = SseReader::default();
+        let mut reader = SseReader {
+            sent: Some(sent),
+            ..Default::default()
+        };
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(c) => c,
@@ -178,6 +182,11 @@ struct SseReader {
     normal_stop: bool,
     /// The "[DONE]" line arrived.
     done_line: bool,
+    /// When the request went out, and the first and last output arrived:
+    /// the clock for servers that send no `timings`.
+    sent: Option<std::time::Instant>,
+    first: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
 }
 
 impl SseReader {
@@ -223,17 +232,21 @@ impl SseReader {
         if let Some(pp) = resp.prompt_progress {
             let _ = tx.send(StreamEvent::PromptProgress(pp));
         }
+        let mut output = false;
         for choice in &resp.choices {
             if let Some(ref delta) = choice.delta {
                 if let Some(ref r) = delta.reasoning_content
                     && !r.is_empty()
                 {
+                    output = true;
                     let _ = tx.send(StreamEvent::Reasoning(r.clone()));
                 }
                 if let Some(ref content) = delta.content {
+                    output |= !content.is_empty();
                     let _ = tx.send(StreamEvent::Token(content.clone()));
                 }
                 for tc in delta.tool_calls.iter().flatten() {
+                    output = true;
                     let _ = tx.send(StreamEvent::ToolCallDelta(tc.clone()));
                 }
             }
@@ -243,7 +256,17 @@ impl SseReader {
                 self.finished = true;
             }
         }
-        if let Some(usage) = resp.usage {
+        if output {
+            let now = std::time::Instant::now();
+            self.first.get_or_insert(now);
+            self.last = Some(now);
+        }
+        if let Some(mut usage) = resp.usage {
+            usage.speed = resp
+                .timings
+                .as_ref()
+                .and_then(Speed::from_timings)
+                .or_else(|| Speed::measured(&usage, self.sent?, self.first?, self.last?));
             let _ = tx.send(StreamEvent::Usage(usage));
         }
         Ok(())
@@ -424,6 +447,35 @@ mod tests {
         assert_eq!(pp.eta_secs(), Some(4));
         assert!(matches!(evs[1], StreamEvent::PromptProgress(_)));
         assert!(matches!(&evs[2], StreamEvent::Token(t) if t == "Hi"));
+    }
+
+    #[test]
+    fn usage_carries_the_server_timings_or_the_client_clock() {
+        let usage = |evs: &[StreamEvent]| {
+            evs.iter()
+                .find_map(|e| match e {
+                    StreamEvent::Usage(u) => Some(u.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (res, evs) = read(&[
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2,\"total_tokens\":102},\"timings\":{\"prompt_n\":100,\"prompt_per_second\":800.5,\"predicted_n\":2,\"predicted_per_second\":40.0}}\n",
+            b"data: [DONE]\n",
+        ]);
+        res.unwrap();
+        let s = usage(&evs).speed.unwrap();
+        assert_eq!(
+            (s.prefill_rate, s.gen_rate, s.measured),
+            (Some(800.5), Some(40.0), false)
+        );
+
+        // No timings and no request clock (the test reader): no speed.
+        let (_, evs) = read(&[
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n",
+        ]);
+        assert!(usage(&evs).speed.is_none());
     }
 
     #[test]

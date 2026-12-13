@@ -80,6 +80,36 @@ pub enum SummaryProgress {
     Writing(usize),
 }
 
+/// The last summary that staged a segment or compacted the context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastCompression {
+    /// An idle segment (staged), else full compaction (applied).
+    pub segment: bool,
+    /// Estimated tokens: the segment's source and its summary, or the whole
+    /// prompt before and after full compaction.
+    pub before: u64,
+    pub after: u64,
+    pub secs: u64,
+}
+
+/// What the header shows about compression.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompressionStatus {
+    pub auto: bool,
+    /// Idle work starts above this; full compaction at `full_at`.
+    pub idle_at: Option<u64>,
+    pub full_at: Option<u64>,
+    /// Running now: "compressing segment 7", "full compaction", ...
+    pub activity: Option<String>,
+    /// Above the idle threshold, but idle work waits until the server has
+    /// read this context (a reply or a warm-up).
+    pub waits_for_reply: bool,
+    pub staged: usize,
+    pub staged_savings: u64,
+    pub recovered: u64,
+    pub last: Option<LastCompression>,
+}
+
 /// Outcome of the summary request.
 #[derive(Debug)]
 pub struct CompactOutcome {
@@ -606,9 +636,20 @@ impl App {
             let current = job.revision == self.context_revision;
             let rejected = match outcome.result {
                 Ok(text) if current => {
-                    !self
-                        .ledger
-                        .stage(&self.conversation, ticket, compact::clean_summary(&text))
+                    let staged = self.ledger.stage(
+                        &self.conversation,
+                        ticket,
+                        compact::clean_summary(&text),
+                    );
+                    if staged && let Some(r) = self.ledger.records.get(&ticket.id) {
+                        self.last_compression = Some(LastCompression {
+                            segment: true,
+                            before: r.original_tokens,
+                            after: r.compressed_tokens,
+                            secs: job.started.elapsed().as_secs(),
+                        });
+                    }
+                    !staged
                 }
                 Err(e) if current && outcome.incomplete => {
                     self.ledger.reject(ticket, &e);
@@ -655,8 +696,15 @@ impl App {
         self.last_summary = Some(summary);
         self.request_seq += 1;
         self.context_revision += 1;
+        self.estimate_context();
+    }
+
+    /// After the conversation shrank: show an estimate until the server
+    /// counts it (the warm-up or the next reply).
+    fn estimate_context(&mut self) {
         self.context_used = None;
         self.usage_conv_len = 0;
+        self.context_used = Some((self.estimate_prompt_tokens(), true));
     }
 
     fn apply_compaction(&mut self, job: &Compaction, outcome: CompactOutcome) -> bool {
@@ -737,14 +785,19 @@ impl App {
         self.context_revision += 1;
         self.last_summary = Some(summary);
         self.request_seq += 1;
-        // Real numbers come back with the next reply; estimate until then.
-        self.context_used = None;
-        self.usage_conv_len = 0;
+        // Real numbers come back with the warm-up or the next reply.
+        self.estimate_context();
         let after = self.estimate_prompt_tokens();
         let summary_tokens = outcome
             .usage
             .map_or(cost, |u| u64::from(u.completion_tokens));
         self.last_compact_after = Some(after);
+        self.last_compression = Some(LastCompression {
+            segment: false,
+            before: job.before_tokens,
+            after,
+            secs: secs as u64,
+        });
         self.messages.push(ChatEntry::System(format!(
             "Context compacted ({}): ≈{} → ≈{} tokens in {secs:.0}s; summary {} tokens, {kept} \
              recent messages kept verbatim. /context shows the breakdown, /context summary the text.",
@@ -800,6 +853,7 @@ impl App {
     /// After a compaction: prefill the whole (new, shorter) conversation.
     fn warm_cache(&mut self) {
         self.warm_revision = self.context_revision;
+        self.warm_len = self.conversation.len();
         let request = self.build_request(self.conversation.to_vec(), Some(1));
         self.send_warm_up(request, WarmKind::Conversation);
     }
@@ -880,6 +934,14 @@ impl App {
             && self.warm_revision == self.context_revision
         {
             self.served_revision = Some(self.context_revision);
+            // The warm-up sent the whole conversation: its count is exact.
+            if let Some(n) = prompt_tokens
+                && self.context_used.is_none_or(|(_, est)| est)
+                && self.warm_len <= self.conversation.len()
+            {
+                self.context_used = Some((u64::from(n), false));
+                self.usage_conv_len = self.warm_len;
+            }
         }
         if std::mem::take(&mut self.warm_again) {
             self.warm_prefix();
@@ -989,21 +1051,46 @@ impl App {
         }
     }
 
+    /// Background work in progress: a segment, full compaction or warm-up.
+    pub fn maintenance(&self) -> Option<String> {
+        match &self.compaction {
+            Some(job) => Some(match job.ticket {
+                Some(t) => format!("compressing segment {}", t.id),
+                None => format!("full compaction ({})", job.reason.label()),
+            }),
+            None => self.warming.then(|| "warming cache".into()),
+        }
+    }
+
+    pub fn compression_status(&self) -> CompressionStatus {
+        let limit = self.context_limit.map(|(n, _)| n);
+        let auto = self.config.context.auto_compact;
+        let idle_at = self.config.context.soft_tokens(limit);
+        let activity = self.maintenance();
+        let served = self.served_revision == Some(self.context_revision);
+        CompressionStatus {
+            auto,
+            idle_at,
+            full_at: self.compact_threshold(),
+            waits_for_reply: auto
+                && activity.is_none()
+                && !served
+                && !self.busy()
+                && idle_at.is_some_and(|n| self.estimate_prompt_tokens() >= n),
+            activity,
+            staged: self.ledger.staged(),
+            staged_savings: self.ledger.staged_savings(),
+            recovered: self.ledger.recovered(),
+            last: self.last_compression,
+        }
+    }
+
     pub(crate) fn ledger_report(&self) -> String {
-        let activity = self
-            .compaction
-            .as_ref()
-            .map(|job| match job.ticket {
-                Some(t) => format!("Compressing segment {}", t.id),
-                None => "Full compaction".into(),
-            })
-            .unwrap_or_else(|| {
-                if self.warming {
-                    "Warming cache".into()
-                } else {
-                    "Idle".into()
-                }
-            });
+        let activity = self.maintenance().map_or("Idle".into(), |a| {
+            let mut c = a.chars();
+            c.next()
+                .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+        });
         format!(
             "{} · Maintenance: {activity} · {} staged · /context log",
             self.ledger
@@ -1676,7 +1763,13 @@ mod tests {
         assert!(app.compaction.is_none(), "would read the whole chat cold");
         app.warm_cache();
         let id = app.warm_seq;
+        app.context_used = Some((9_000, true));
         app.on_cache_warmed(id, WarmKind::Conversation, 1.0, Some(12_000), None);
+        assert_eq!(
+            app.context_used,
+            Some((12_000, false)),
+            "the warm-up counted it"
+        );
         app.maybe_idle_compact();
         assert_eq!(app.compaction.as_ref().unwrap().reason, CompactReason::Idle);
         app.preempt_maintenance();
@@ -1787,6 +1880,11 @@ mod tests {
         assert!(app.conversation.iter().any(compact::is_summary));
         assert!(app.estimate_prompt_tokens() < estimate - 100);
         assert!(app.waiting_for_response);
+        // The header shows the smaller context at once, as an estimate.
+        assert!(matches!(app.context_used, Some((n, true)) if n < estimate - 100));
+        let status = app.compression_status();
+        assert!(status.recovered > 0 && status.staged == 0, "{status:?}");
+        assert!(status.last.is_some_and(|l| l.segment && l.after < l.before));
     }
 
     #[tokio::test]

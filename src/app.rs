@@ -146,6 +146,11 @@ pub struct App {
     pub todo_items: Vec<TodoItem>,
     pub server_healthy: Option<bool>,
     pub last_token_usage: Option<Usage>,
+    /// Speed of the last main request that reported one; kept while the
+    /// next one runs.
+    pub last_speed: Option<crate::api::types::Speed>,
+    /// The last summary that staged or compacted something.
+    pub last_compression: Option<crate::app_context::LastCompression>,
     /// Context window of the active model and the endpoint that reported it.
     pub context_limit: Option<(u64, &'static str)>,
     /// Tokens the conversation occupies after the last reply (its prompt +
@@ -166,6 +171,8 @@ pub struct App {
     pub(crate) warm_seq: u64,
     /// Context revision of the conversation warm-up in flight.
     pub(crate) warm_revision: u64,
+    /// Messages the last conversation warm-up sent.
+    pub(crate) warm_len: usize,
     /// Context revision the server last read in full in this process (a
     /// finished reply or conversation warm-up). Idle summaries extend that
     /// cached prompt; before it, each would read the whole conversation cold
@@ -467,6 +474,8 @@ impl App {
             todo_items: Vec::new(),
             server_healthy: None,
             last_token_usage: None,
+            last_speed: None,
+            last_compression: None,
             context_limit: None,
             context_used: None,
             usage_conv_len: 0,
@@ -481,6 +490,7 @@ impl App {
             warm_task: None,
             warm_seq: 0,
             warm_revision: 0,
+            warm_len: 0,
             served_revision: None,
             compacted_since_reply: false,
             last_compact_after: None,
@@ -582,6 +592,7 @@ impl App {
     /// answer arrives as AppEvent::ContextLimit.
     pub fn refresh_context_limit(&mut self) {
         self.context_limit = None;
+        self.last_speed = None; // another model or server
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
         let server = self.active_server_name.clone();
@@ -645,6 +656,9 @@ impl App {
         }
         if est {
             out.push_str("  (server sent no usage stats; estimated at 4 chars per token)\n");
+        }
+        if let Some(s) = self.last_speed {
+            out.push_str(&format!("  Last speed:     {}\n", speed_report(&s)));
         }
         out.push_str(&format!("  Messages:       {}", self.conversation.len()));
         out
@@ -920,6 +934,7 @@ impl App {
                 self.usage_conv_len = 0;
                 self.last_compact_after = None;
                 self.last_summary = None;
+                self.last_compression = None;
                 self.compacted_since_reply = false;
                 self.context_revision += 1;
                 self.ledger = Default::default();
@@ -1699,6 +1714,9 @@ impl App {
                     u64::from(usage.prompt_tokens + usage.completion_tokens),
                     false,
                 ));
+                if usage.speed.is_some() {
+                    self.last_speed = usage.speed;
+                }
                 self.last_token_usage = Some(usage);
             }
             StreamEvent::Done => {
@@ -1730,6 +1748,7 @@ impl App {
                 completion_tokens: completion,
                 total_tokens: prompt_estimate + completion,
                 prompt_tokens_details: None,
+                speed: None,
             });
             self.context_used = Some(((prompt_estimate + completion) as u64, true));
         } else if let Some(ref u) = self.last_token_usage {
@@ -2838,6 +2857,23 @@ fn extract_mdc_globs(frontmatter: &str) -> Vec<String> {
     globs
 }
 
+/// "prefill 312 tokens at 590.0 t/s, generation 412 tokens at 41.3 t/s (...)".
+fn speed_report(s: &crate::api::types::Speed) -> String {
+    use crate::api::context::grouped;
+    let rate = |r: Option<f64>| r.map_or("—".to_string(), |r| format!("{r:.1} t/s"));
+    format!(
+        "prefill {} tokens at {}, generation {} tokens at {} ({})",
+        grouped(s.prefill_tokens),
+        rate(s.prefill_rate),
+        grouped(s.gen_tokens),
+        rate(s.gen_rate),
+        if s.measured {
+            "timed by chatus, network and waiting included"
+        } else {
+            "the server's timings"
+        }
+    )
+}
 #[cfg(test)]
 mod app_tests {
     use super::*;
@@ -3150,9 +3186,21 @@ mod app_tests {
             prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
                 cached_tokens: Some(11_000),
             }),
+            speed: None,
         });
         app.context_used = Some((12_500, false));
+        app.last_speed = Some(crate::api::types::Speed {
+            prefill_tokens: 1_000,
+            prefill_rate: Some(650.0),
+            gen_tokens: 500,
+            gen_rate: None,
+            measured: false,
+        });
         let r = app.usage_report();
+        assert!(
+            r.contains("prefill 1,000 tokens at 650.0 t/s, generation 500 tokens at —"),
+            "{r}"
+        );
         assert!(r.contains("262,144 tokens (from /models)"), "{r}");
         assert!(r.contains("12,500 tokens (4.8%)"), "{r}");
         assert!(r.contains("Free:           249,644"), "{r}");
@@ -3171,7 +3219,17 @@ mod app_tests {
             ..Default::default()
         };
         app.context_used = Some((7, true)); // estimate from an earlier Done
+        let speed = crate::api::types::Speed {
+            gen_rate: Some(40.0),
+            ..Default::default()
+        };
+        app.handle_stream_event(StreamEvent::Usage(crate::api::types::Usage {
+            speed: Some(speed),
+            ..usage.clone()
+        }));
+        assert_eq!(app.last_speed, Some(speed));
         app.handle_stream_event(StreamEvent::Usage(usage));
+        assert_eq!(app.last_speed, Some(speed), "kept until a new one");
         assert_eq!(app.context_used, Some((150, false)));
         let u = app.last_token_usage.as_ref().unwrap();
         assert_eq!(u.prompt_tokens, 100);

@@ -12,6 +12,22 @@ use ratatui::style::Style;
 use crate::app::App;
 use crate::config::theme::Theme;
 
+/// The theme color for a tint chosen outside the UI.
+fn tint(theme: &Theme, tint: crate::app::Tint) -> ratatui::style::Color {
+    use crate::app::Tint;
+    match tint {
+        Tint::Fg => theme.fg,
+        Tint::Muted => theme.muted,
+        Tint::Accent => theme.accent,
+        Tint::Ok => theme.tool_ok,
+        Tint::Denied => theme.tool_denied,
+        Tint::Tool => theme.tool_name,
+        Tint::User => theme.user_text,
+        Tint::Thinking => theme.thinking_header,
+        Tint::Border => theme.border,
+    }
+}
+
 fn wrap_indent(indent: usize, width: usize) -> usize {
     // Leave room for text, including double-width characters.
     indent.min(width / 2).min(width.saturating_sub(2))
@@ -32,7 +48,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     let v_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(header::HEIGHT),
             Constraint::Min(1),
             Constraint::Length(prompt_height),
             Constraint::Length(menu_height),
@@ -76,7 +92,7 @@ mod tests {
             Some((255, 255, 255)),
             None,
         );
-        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 13)).unwrap();
         terminal.draw(|f| draw(f, &app, &theme)).unwrap();
         let buffer = terminal.backend().buffer();
         assert!(buffer.content().iter().all(|cell| cell.bg == Color::Reset));
