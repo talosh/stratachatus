@@ -385,6 +385,13 @@ fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme, width:
             );
         }
     }
+    // Quiet italic hint under the block, aligned with the message text.
+    lines.push(Line::from(Span::styled(
+        format!("{:14}Ctrl+X Ctrl+S to send now", ""),
+        Style::default()
+            .fg(theme.muted)
+            .add_modifier(Modifier::ITALIC),
+    )));
 }
 
 /// "Reading prompt 12.3k / 48.0k (25%, 2k cached) · ~1m 20s left".
@@ -986,6 +993,7 @@ mod tests {
         assert!(at("src/main.rs") < at("Esc to close"));
         assert!(at("Esc to close") < at("next request: also this"));
         assert!(at("next request: also this") < at("queued: later please"));
+        assert!(at("queued: later please") < at("Ctrl+X Ctrl+S to send now"));
         app.close_btw();
         assert!(!render(&app, 90, 20).contains("btw"));
     }
