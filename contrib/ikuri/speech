@@ -4,7 +4,7 @@
 # IKURI_PLAY=file.raw (s16le, 16 kHz): a recording in a simulated room instead of microphone and loudspeaker, for tests.
 S=/nvme/speechlab; K=/nvme/ikuri; T=$K/logs/live; F=$T/voice.fifo
 MIC=${IKURI_MIC:-plughw:CARD=C615,DEV=0}; OUT=${IKURI_OUT:-plughw:CARD=Intel,DEV=0}; L=${IKURI_LANG-en,uk}
-umask 077; mkdir -p $T
+umask 077; mkdir -p $T; exec > $T/speech.log 2>&1   # what people say stays in this folder, not in the system journal
 up() { curl -s -m 2 "http://127.0.0.1:$1/status" >/dev/null; }
 up 8097 && { echo "another voice server is on :8097 (ikuri.service, or ikuri-live?)"; exit 1; }
 rm -f $F; mkfifo $F
