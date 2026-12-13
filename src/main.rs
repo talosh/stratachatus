@@ -8,7 +8,12 @@ mod app_schedule;
 mod app_skills;
 mod app_tools;
 mod background_extract;
+#[allow(
+    dead_code,
+    reason = "shared with the library, which also exposes legacy compaction helpers"
+)]
 mod compact;
+mod compression_ledger;
 mod config;
 mod event;
 mod history;
@@ -490,7 +495,10 @@ async fn main() -> Result<()> {
             };
             match event {
                 AppEvent::Turn { .. } => {} // unwrapped above
-                AppEvent::StreamFailed(e) => app.handle_stream_failed(e),
+                AppEvent::StreamFailed(id, e) if id == app.request_seq => {
+                    app.handle_stream_failed(e)
+                }
+                AppEvent::StreamFailed(..) => {}
                 AppEvent::SubagentFailed { index, error } => {
                     app.handle_subagent_failed(index, error);
                 }
@@ -563,7 +571,9 @@ async fn main() -> Result<()> {
                     } else {
                         match key.code {
                             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                if app.compaction.is_some() {
+                                if app.compaction.is_some()
+                                    && !(app.busy() && app.idle_compaction())
+                                {
                                     app.cancel_compaction();
                                 } else if app.busy() {
                                     app.abort_streaming();
@@ -630,7 +640,8 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                AppEvent::Stream(stream_event) => {
+                AppEvent::Stream(id, _) if id != app.request_seq => {}
+                AppEvent::Stream(_, stream_event) => {
                     app.last_activity = std::time::Instant::now();
                     let done = matches!(stream_event, crate::api::client::StreamEvent::Done);
                     app.handle_stream_event(stream_event);
@@ -661,20 +672,20 @@ async fn main() -> Result<()> {
                 ev @ (AppEvent::McpConnected { .. } | AppEvent::McpError { .. }) => {
                     app.handle_mcp_event(ev, true).await;
                 }
-                AppEvent::CompactDone { id, outcome } => {
+                AppEvent::CompactDone { id } => {
                     app.last_activity = std::time::Instant::now();
-                    app.finish_compaction(id, outcome);
+                    app.collect_compaction(id);
                 }
                 AppEvent::CacheWarmed {
+                    id,
                     kind,
                     secs,
                     prompt_tokens,
                     error,
                 } => {
-                    app.on_cache_warmed(kind, secs, prompt_tokens, error);
+                    app.on_cache_warmed(id, kind, secs, prompt_tokens, error);
                 }
                 AppEvent::IdleTick => {
-                    app.maybe_idle_compact();
                     app.schedule_tick();
                     app.skills_poll();
                 }
@@ -784,6 +795,9 @@ async fn main() -> Result<()> {
         if app.should_quit {
             app.save_chat_on_quit();
             break;
+        }
+        if event_rx.is_empty() {
+            app.maybe_idle_compact();
         }
         app.save_chat();
     }

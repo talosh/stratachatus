@@ -42,7 +42,9 @@ impl App {
         }
         let text = skills::prompt_section(&self.skills, &self.project_dir, &skills_user_dir());
         match at {
-            Some(i) => self.conversation[i].content = Some(text),
+            Some(i) => {
+                self.conversation.set_content(i, text);
+            }
             None => self.conversation.insert(
                 head,
                 Message {

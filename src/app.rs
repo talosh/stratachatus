@@ -49,7 +49,7 @@ impl TurnTx {
 
 pub struct App {
     pub messages: Vec<ChatEntry>,
-    pub conversation: Vec<Message>,
+    pub conversation: crate::compression_ledger::History,
     pub input_buffer: String,
     /// Cursor in `input_buffer` as a byte offset (clamped on every use, so
     /// direct writes to the buffer cannot make it invalid).
@@ -156,6 +156,14 @@ pub struct App {
     pub usage_conv_len: usize,
     pub compaction: Option<crate::app_context::Compaction>,
     pub(crate) compact_seq: u64,
+    pub(crate) request_seq: u64,
+    pub(crate) context_revision: u64,
+    pub(crate) ledger: crate::compression_ledger::Ledger,
+    pub(crate) legacy_staged: Vec<crate::app_context::Segment>,
+    pub(crate) legacy_archive: Vec<crate::app_context::Segment>,
+    pub(crate) idle_checked: Option<(u64, u64, u64, usize, Option<u64>)>,
+    pub(crate) warm_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) warm_seq: u64,
     /// Set by a compaction, cleared by the next model reply: no automatic
     /// compaction twice in a row.
     pub compacted_since_reply: bool,
@@ -390,7 +398,7 @@ impl App {
         let thinking_budget = config.defaults.reasoning_budget_tokens;
         Ok(Self {
             messages: Vec::new(),
-            conversation,
+            conversation: conversation.into(),
             input_buffer: String::new(),
             input_cursor: 0,
             history: crate::history::InputHistory::new(crate::history::DEFAULT_MAX_ENTRIES),
@@ -457,6 +465,14 @@ impl App {
             usage_conv_len: 0,
             compaction: None,
             compact_seq: 0,
+            request_seq: 0,
+            context_revision: 0,
+            ledger: Default::default(),
+            legacy_staged: Vec::new(),
+            legacy_archive: Vec::new(),
+            idle_checked: None,
+            warm_task: None,
+            warm_seq: 0,
             compacted_since_reply: false,
             last_compact_after: None,
             last_summary: None,
@@ -663,16 +679,7 @@ impl App {
             self.handle_slash_command(&input);
             return;
         }
-        if self.compaction_blocks_input() {
-            self.set_input(input);
-            self.messages.push(ChatEntry::System(
-                "Context compaction in progress — your message is kept in the input line. \
-                 Wait for it to finish or /stop it."
-                    .into(),
-            ));
-            return;
-        }
-        if self.busy() {
+        if self.busy() || self.compaction_blocks_input() {
             // Shown pinned below the chat until sent (ui::chat).
             self.queued_input.push(input);
             return;
@@ -684,6 +691,7 @@ impl App {
     /// recall, ultrathink, archiving, then the request. `shown` is what the
     /// chat displays.
     pub fn send_user_text(&mut self, input: String, shown: ChatEntry) {
+        self.preempt_maintenance();
         self.last_activity = std::time::Instant::now();
         if self.memory_session_id.is_none()
             && let Some(ref svc) = self.memory
@@ -843,6 +851,7 @@ impl App {
             }
             "/clear" => {
                 self.stop_turn();
+                self.save_chat();
                 self.queued_input.clear();
                 self.steer_input.clear();
                 self.btw = None; // it was about the old conversation
@@ -901,6 +910,13 @@ impl App {
                 self.last_token_usage = None;
                 self.usage_conv_len = 0;
                 self.last_compact_after = None;
+                self.last_summary = None;
+                self.compacted_since_reply = false;
+                self.context_revision += 1;
+                self.ledger = Default::default();
+                self.legacy_staged.clear();
+                self.legacy_archive.clear();
+                self.idle_checked = None;
                 self.messages
                     .push(ChatEntry::System("Conversation cleared.".into()));
                 self.skills.reload_if_changed();
@@ -922,6 +938,18 @@ impl App {
             "/system" => {
                 let text = self.handle_system_command(arg);
                 self.messages.push(ChatEntry::System(text));
+            }
+            "/context" if arg == Some("log") => {
+                self.messages.push(ChatEntry::System(format!(
+                    "{}\n{}",
+                    self.ledger_report(),
+                    self.ledger
+                        .log
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )));
             }
             "/context" if arg == Some("summary") => {
                 let text = match self.last_summary {
@@ -950,6 +978,7 @@ impl App {
             }
             "/model" => {
                 if let Some(model) = arg {
+                    self.change_context_backend();
                     self.active_model = model.to_string();
                     self.refresh_context_limit();
                     self.messages
@@ -979,6 +1008,7 @@ impl App {
             "/server" => {
                 if let Some(name) = arg {
                     if let Some(server) = self.config.servers.get(name).cloned() {
+                        self.change_context_backend();
                         self.api_client.set_server(server.clone());
                         self.active_server_name = server.name.clone();
                         self.server_healthy = None;
@@ -1262,7 +1292,7 @@ impl App {
 
     /// Nothing is going on: a new request may be sent.
     pub fn idle(&self) -> bool {
-        !self.busy() && self.compaction.is_none()
+        !self.busy() && !self.compaction_blocks_input()
     }
 
     fn turn_tx(&self) -> TurnTx {
@@ -1275,7 +1305,8 @@ impl App {
     /// Stop the work in progress, if any, and leave the conversation valid.
     /// What was already shown of the reply is kept.
     pub fn stop_turn(&mut self) {
-        self.compaction = None;
+        self.preempt_maintenance();
+        self.discard_compaction();
         self.turn += 1;
         self.turn_tasks.abort_all();
         while self.turn_tasks.try_join_next().is_some() {}
@@ -1575,11 +1606,15 @@ impl App {
 
     #[cfg(not(tarpaulin_include))]
     pub(crate) fn start_streaming(&mut self) {
+        self.preempt_maintenance();
+        self.request_seq += 1;
+        let id = self.request_seq;
+        self.last_token_usage = None;
         self.waiting_for_response = true;
         self.prompt_progress = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
-        let request = self.build_request(self.conversation.clone(), None);
+        let request = self.build_request(self.conversation.to_vec(), None);
         let tx = self.turn_tx();
         let client = ApiClient::new(self.api_client.server().clone());
         while self.turn_tasks.try_join_next().is_some() {}
@@ -1587,12 +1622,12 @@ impl App {
             let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
             let forward = async {
                 while let Some(event) = stream_rx.recv().await {
-                    tx.send(AppEvent::Stream(event));
+                    tx.send(AppEvent::Stream(id, event));
                 }
             };
             let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
             if let Err(e) = sent {
-                tx.send(AppEvent::StreamFailed(format!("{e:#}")));
+                tx.send(AppEvent::StreamFailed(id, format!("{e:#}")));
             }
         });
     }
@@ -2484,6 +2519,7 @@ impl App {
 
     #[cfg(not(tarpaulin_include))]
     fn start_subagent_streaming(&mut self, index: usize) {
+        self.preempt_maintenance();
         let tool_defs = self.catalog(Scope::Subagent).request_tools();
         let state = &mut self.subagent_states[index];
         state.set_phase(crate::subagent::Phase::Waiting);

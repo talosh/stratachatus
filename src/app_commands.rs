@@ -34,7 +34,7 @@ const COMMANDS: &[Command] = &[
     ),
     c("/model", "[name]", "list models or switch"),
     c("/server", "[name]", "list servers or switch"),
-    c("/context", "[summary]", "what fills the context window"),
+    c("/context", "[summary|log]", "what fills the context window"),
     c("/compact", "[focus]", "summarise older messages now"),
     c(
         "/btw",
@@ -232,7 +232,7 @@ impl App {
                 None
             }
             "/btw" => self.start_btw(arg),
-            "/stop" if self.compaction.is_some() => {
+            "/stop" if self.compaction.is_some() && !(self.busy() && self.idle_compaction()) => {
                 self.cancel_compaction();
                 None
             }

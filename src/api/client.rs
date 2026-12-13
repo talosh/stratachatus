@@ -97,6 +97,32 @@ impl ApiClient {
         extra: serde_json::Value,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
+        self.stream_request(request, extra, tx, false).await
+    }
+
+    /// Summary text is usable only after a normal stop. In particular,
+    /// [DONE] alone cannot distinguish a length-limited partial summary.
+    pub async fn summary_stream(
+        &self,
+        request: ChatRequest,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<()> {
+        self.stream_request(
+            request,
+            serde_json::json!({"strata_checkpoint": false}),
+            tx,
+            true,
+        )
+        .await
+    }
+
+    async fn stream_request(
+        &self,
+        request: ChatRequest,
+        extra: serde_json::Value,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+        summary: bool,
+    ) -> Result<()> {
         let url = format!("{}/chat/completions", self.server.url);
         let body = full_body(&self.server.url, &request, extra)?;
         let mut req = self.http.post(&url).json(&body);
@@ -121,7 +147,11 @@ impl ApiClient {
             };
             reader.feed(&chunk, &tx)?;
         }
-        reader.end(&tx)
+        reader.end(&tx)?;
+        if summary && !reader.normal_stop {
+            anyhow::bail!("summary ended without a normal stop");
+        }
+        Ok(())
     }
 }
 
@@ -132,6 +162,7 @@ struct SseReader {
     buf: Vec<u8>,
     /// A finish_reason arrived (Done was sent).
     finished: bool,
+    normal_stop: bool,
     /// The "[DONE]" line arrived.
     done_line: bool,
 }
@@ -147,7 +178,7 @@ impl SseReader {
     }
 
     /// The connection closed.
-    fn end(mut self, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<()> {
+    fn end(&mut self, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<()> {
         let rest = std::mem::take(&mut self.buf);
         self.line(&String::from_utf8_lossy(&rest), tx)?;
         if !self.finished {
@@ -195,6 +226,7 @@ impl SseReader {
             }
             if choice.finish_reason.is_some() && !self.finished {
                 let _ = tx.send(StreamEvent::Done);
+                self.normal_stop = choice.finish_reason.as_deref() == Some("stop");
                 self.finished = true;
             }
         }

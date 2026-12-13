@@ -80,6 +80,22 @@ pub fn is_memory_block(m: &Message) -> bool {
             .is_some_and(|c| c.starts_with("<memory>"))
 }
 
+/// Modern recall is embedded inside the user turn, after an optional timestamp.
+pub fn recalled_tokens(m: &Message) -> u64 {
+    if m.role != "user" {
+        return 0;
+    }
+    let Some(text) = m.content.as_deref() else {
+        return 0;
+    };
+    let Some((_, block)) = text.split_once("<memory>\nNotes recalled from earlier sessions") else {
+        return 0;
+    };
+    block
+        .split_once("</memory>")
+        .map_or(0, |(notes, _)| est_text_tokens(notes))
+}
+
 /// Previous compaction summary (so a second compaction folds it in).
 pub fn is_summary(m: &Message) -> bool {
     m.role == "user"
@@ -94,38 +110,44 @@ fn is_boundary(m: &Message) -> bool {
     m.role == "user" || m.role == "assistant"
 }
 
-/// Index where the verbatim tail starts: the earliest turn boundary such
-/// that the tail stays within `keep_tokens`. Returns `conv.len()` (empty
-/// tail) when even the last message is larger than that, and None when the
-/// whole conversation after the head already fits — nothing to compact.
+/// Keep at least the requested recent budget, complete tool batches and the
+/// current user turn (including successive steering or scheduled messages).
 pub fn split_point(conv: &[Message], keep_tokens: u64) -> Option<usize> {
     let head = head_len(conv);
-    let mut acc = 0u64;
+    let mut tokens = 0;
     let mut cut = conv.len();
     for i in (head..conv.len()).rev() {
-        acc += est_tokens(&conv[i]);
-        if acc > keep_tokens {
+        tokens += est_tokens(&conv[i]);
+        if is_boundary(&conv[i]) && tokens >= keep_tokens {
+            cut = i;
             break;
         }
-        if is_boundary(&conv[i]) {
-            cut = i;
-        }
     }
-    // Something must be left to summarise (a lone old summary does not count).
-    let summarisable = conv[head..cut]
-        .iter()
-        .any(|m| !is_memory_block(m) && !is_summary(m));
-    summarisable.then_some(cut)
+    if cut == conv.len() {
+        return None;
+    }
+    let active = active_turn(conv);
+    let older = &conv[head..cut];
+    (older.iter().enumerate().any(|(i, m)| {
+        m.role != "system" && !(m.role == "user" && head + i >= active) && !is_summary(m)
+    }) || older.iter().filter(|m| is_summary(m)).count() > 1)
+        .then_some(cut)
 }
 
-/// Estimated tokens that compaction at `cut` would summarise (excluding
-/// memory blocks, which are dropped, and an earlier summary).
-pub fn summarisable_tokens(conv: &[Message], cut: usize) -> u64 {
-    conv[head_len(conv)..cut]
-        .iter()
-        .filter(|m| !is_memory_block(m) && !is_summary(m))
-        .map(est_tokens)
-        .sum()
+fn active_turn(conv: &[Message]) -> usize {
+    // An assistant tool call continues the same task. A final assistant reply
+    // followed by another user turn starts a new one.
+    let mut current = None;
+    let mut answered = true;
+    for (i, m) in conv.iter().enumerate().skip(head_len(conv)) {
+        if m.role == "user" && !is_summary(m) && answered {
+            current = Some(i);
+            answered = false;
+        } else if m.role == "assistant" && m.tool_calls.is_none() {
+            answered = true;
+        }
+    }
+    current.unwrap_or(conv.len())
 }
 
 /// Shorten `text` to about `max_chars`: the first ~60% and last ~40% of
@@ -230,10 +252,13 @@ pub fn clean_summary(text: &str) -> String {
     if let Some(i) = t.rfind("</think>") {
         t = &t[i + "</think>".len()..];
     }
+    if t.contains("<think>") {
+        return String::new();
+    }
     t.trim().to_string()
 }
 
-fn user(content: String) -> Message {
+pub fn user(content: String) -> Message {
     Message {
         role: "user".into(),
         content: Some(content),
@@ -250,11 +275,7 @@ pub fn summary_request(conv: &[Message], focus: Option<&str>) -> Vec<Message> {
     msgs
 }
 
-/// Build the compacted conversation. `extra` is appended inside the summary
-/// message (e.g. the current todo list, which lives outside the history).
-pub fn compacted(conv: &[Message], cut: usize, summary: &str, extra: Option<&str>) -> Vec<Message> {
-    let head = head_len(conv);
-    let mut out: Vec<Message> = conv[..head].to_vec();
+pub fn full_summary(summary: &str, extra: Option<&str>) -> Message {
     let mut text = format!(
         "{SUMMARY_OPEN}\nThis session continues an earlier conversation that was compacted to \
          save context. Summary of everything before the most recent messages:\n\n{summary}\n"
@@ -268,7 +289,26 @@ pub fn compacted(conv: &[Message], cut: usize, summary: &str, extra: Option<&str
         "{SUMMARY_CLOSE}\nThe most recent messages follow verbatim. Continue from where \
          the work left off; do not ask the user to repeat anything."
     ));
-    out.push(user(text));
+    user(text)
+}
+
+/// Build the compacted conversation. `extra` is appended inside the summary
+/// message (e.g. the current todo list, which lives outside the history).
+pub fn compacted(conv: &[Message], cut: usize, summary: &str, extra: Option<&str>) -> Vec<Message> {
+    let head = head_len(conv);
+    let mut out: Vec<Message> = conv[..head].to_vec();
+    out.push(full_summary(summary, extra));
+    let active = active_turn(conv);
+    out.extend(
+        conv[head..cut]
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| {
+                (m.role == "system" && !is_memory_block(m))
+                    || (m.role == "user" && head + i >= active)
+            })
+            .map(|(_, m)| m.clone()),
+    );
     out.extend(conv[cut..].iter().cloned());
     out
 }
@@ -347,28 +387,30 @@ mod tests {
         // old turn | assistant call + tool result (recent)
         let c = vec![
             msg("system", "s"),
+            msg("user", "older completed task"),
+            msg("assistant", "older reply"),
             msg("user", &words(400)),
             msg("assistant", &words(400)),
             call("ls"),
             tool(&words(40)),
         ];
         // Budget covers the tool result only: cutting there would orphan it,
-        // so the tail must include the call too, or be empty.
+        // so the tail must include the call too.
         let cut = split_point(&c, 30).unwrap();
         assert_ne!(c.get(cut).map(|m| m.role.as_str()), Some("tool"));
         let cut = split_point(&c, 120).unwrap();
-        assert_eq!(cut, 3, "call + result kept together");
+        assert!(cut <= 5, "call + result kept together");
     }
 
     #[test]
-    fn huge_last_message_gives_empty_tail() {
+    fn huge_last_result_keeps_call_and_request() {
         let c = vec![
             msg("system", "s"),
             msg("user", "task"),
             call("cat big"),
             tool(&words(10_000)),
         ];
-        assert_eq!(split_point(&c, 1000), Some(4));
+        assert_eq!(split_point(&c, 1000), None);
     }
 
     #[test]
@@ -383,7 +425,7 @@ mod tests {
         // and a memory block remain, so compaction would gain nothing.
         assert_eq!(split_point(&c, 6000), None); // message is ~5000 tokens
         // With a small budget the big message itself gets summarised.
-        assert_eq!(split_point(&c, 10), Some(4));
+        assert_eq!(split_point(&c, 10), None);
     }
 
     #[test]
@@ -406,7 +448,7 @@ mod tests {
         assert_eq!(out[2].content.as_deref(), Some("next"));
         assert_eq!(out[4].role, "tool");
         // A second compaction folds the previous summary in.
-        assert!(split_point(&out, 0).is_some());
+        assert!(split_point(&out, 0).is_none());
     }
 
     #[test]

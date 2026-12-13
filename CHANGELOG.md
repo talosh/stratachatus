@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.15] - 2026-12-13
+
+### Added
+
+- Preemptible incremental context compression during idle inference periods,
+  with configurable soft and hard thresholds.
+- A persistent compression ledger with archived messages, staged summaries,
+  segment ancestry, token accounting and a transition log under `/context log`.
+
+### Fixed
+
+- Preserve current instructions and tool exchanges during compaction. Ignore
+  stale inference and maintenance events when requests or backends change.
+
 ## [0.5.14] - 2026-12-12
 
 ### Added

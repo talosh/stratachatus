@@ -345,6 +345,8 @@ pub struct ContextConfig {
     pub auto_compact: bool,
     /// Threshold as a fraction of the model's context window.
     pub compact_threshold: f64,
+    pub soft_compact_threshold: f64,
+    pub soft_compact_at_tokens: u64,
     /// Absolute threshold in tokens; overrides `compact_threshold` when > 0.
     /// Useful when the window is much larger than what is fast to prefill.
     pub compact_at_tokens: u64,
@@ -383,8 +385,10 @@ impl Default for ContextConfig {
         Self {
             auto_compact: true,
             compact_threshold: 0.8,
+            soft_compact_threshold: 0.35,
+            soft_compact_at_tokens: 0,
             compact_at_tokens: 0,
-            keep_recent_tokens: 8000,
+            keep_recent_tokens: 8192,
             idle_compact_secs: 0,
             idle_compact_min_tokens: 32000,
             warm_after_idle_compact: true,
@@ -398,6 +402,13 @@ impl Default for ContextConfig {
 }
 
 impl ContextConfig {
+    pub fn soft_tokens(&self, limit: Option<u64>) -> Option<u64> {
+        if self.soft_compact_at_tokens > 0 {
+            Some(self.soft_compact_at_tokens.min(limit.unwrap_or(u64::MAX)))
+        } else {
+            limit.map(|n| (n as f64 * self.soft_compact_threshold.clamp(0.0, 1.0)) as u64)
+        }
+    }
     /// Token count that triggers auto-compaction, if one can be determined.
     pub fn threshold_tokens(&self, context_limit: Option<u64>) -> Option<u64> {
         if self.compact_at_tokens > 0 {

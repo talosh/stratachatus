@@ -347,31 +347,49 @@ Run `/tasks` to see every task with its status in the chat.
 
 ### Context compaction
 
-When the conversation grows past a threshold, older messages are replaced by a
-model-written summary; the system prompt and the most recent messages stay
-verbatim. Use `/compact [focus]` while waiting on a tool, or let auto-compaction
-start during a tool wait when the context is already over the threshold. Active
-tool calls and their results are kept verbatim. If the tools finish first, the
-next model request waits for compaction.
+Chatus checks for idle inference capacity after processing foreground events.
+Above the soft threshold it summarises eligible older messages in independent
+segments of roughly 2K–4K estimated tokens, targeting 256–512 summary tokens.
+A tool or permission wait can accommodate several segments. Foreground
+inference cancels unfinished idle work. Completed summaries can be staged and
+activated together. The chat save file includes staged summaries and an
+`archive` of the original messages with tool calls and results.
 
-The summary request appends one instruction to the completed conversation
-history, so servers with a prompt-prefix cache (llama.cpp, strata) can reuse that
-prefix. After an idle compaction with no running background jobs, the new
-context is sent once with a 1-token reply to warm the cache.
+Each saved chat has a compression ledger. A segment records its stable ID,
+ordered source message IDs, SHA-256 source hash, estimated token counts,
+compression depth, archive references and parent segments. Restarting returns
+interrupted attempts to Pending. Staged summaries survive a restart with the
+foreground prompt intact. Activation checks the whole batch before replacing
+any messages. Full compaction links the replacement to the superseded records.
+The original message payloads are accessible by ID in `ledger.archive`.
+
+`/context` reports maintenance activity and six message-token estimates.
+**Original** expands active summaries to their original messages. **Active**
+counts the messages currently sent. **Staged** counts prepared replacement
+tokens. **Pending** counts eligible source tokens still awaiting a summary,
+including work in progress. **Protected** counts verbatim material excluded
+from the current idle plan. **Recovered** is the prompt capacity already
+reclaimed by activation. `/context log` shows recent transitions, segment IDs,
+token counts and depth. Older saves with evidence of compression retain their
+legacy archives and summaries. Their imported history stays protected from
+idle compression because those saves lack stable source IDs.
+
+At the hard threshold Chatus attempts full compaction before sending the next
+request. The recent tail, current instructions and open tool exchanges stay
+verbatim. `/compact [focus]` requests full compaction manually.
+Backend cancellation latency and cache reuse depend on the inference server.
 
 ```toml
 [context]
-auto_compact = true          # check the threshold during tool waits and before requests
-compact_threshold = 0.8      # fraction of the model's context window...
-compact_at_tokens = 0        # ...or an absolute token count (overrides when > 0)
-keep_recent_tokens = 8000    # recent messages kept verbatim (cut at a turn boundary)
-idle_compact_secs = 0        # compact after this long without activity (0 = off)...
-idle_compact_min_tokens = 32000  # ...if the context is at least this large
+auto_compact = true
+soft_compact_threshold = 0.35
+soft_compact_at_tokens = 0   # positive values override the soft fraction
+compact_threshold = 0.8
+compact_at_tokens = 0        # positive values override the hard fraction
+keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
-compact_min_tokens = 4000    # automatic compaction only if it summarises at least this much
-summary_max_tokens = 8192    # includes reasoning tokens
-summary_thinking = true      # false sends enable_thinking=false: faster decode, but on
-                             # Qwen-style templates it changes the prompt and defeats the cache
+summary_max_tokens = 8192    # full summary, including reasoning
+summary_thinking = true      # full summary requests
 ```
 
 The context window size is read from the server (`/v1/models`, then `/props`).
