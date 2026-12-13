@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.21] - 2026-12-13
+
+### Fixed
+
+- `use_tool(name="tool_info", ...)` is answered as `tool_info` instead of an
+  error. A model given the refusal decided `tool_info` was unavailable and
+  guessed a deferred tool's arguments.
+- The `tool_info` and `use_tool` descriptions say which to call directly.
+  The old wording ("then call it with use_tool") read as calling `tool_info`
+  through `use_tool`.
+- The deferred-tool listing shows parameter names, required first and
+  optional marked `?`, so a model that skips `tool_info` still knows them.
+
 ## [0.5.20] - 2026-12-13
 
 ### Fixed

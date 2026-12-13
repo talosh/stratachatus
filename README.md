@@ -198,9 +198,12 @@ not allow `echo hi; rm x`.
 Writing to `.git/` or `.chatus/` inside the project asks, too.
 
 **Deferred tools.** The tool list is part of the prompt prefix the server
-caches, so it never changes mid-session. Rarely used tools are only listed by
-name in `tool_info`; the model reads a definition with `tool_info` and calls the
-tool with `use_tool(name, arguments)`:
+caches, so it never changes mid-session. Rarely used tools are listed in
+`tool_info` by name and parameter names, such as
+`mcp_agents_codex_task(prompt, cwd?, sandbox?, timeout_secs?)`. The model reads
+a full definition with `tool_info` and calls the tool with
+`use_tool(name, arguments)`. A `tool_info` call wrapped in `use_tool` is
+answered as `tool_info`:
 
 ```toml
 [tools]
