@@ -80,6 +80,9 @@ pub enum SummaryProgress {
     Writing(usize),
 }
 
+/// Idle work starts during a tool call only once it has run this long.
+const TOOL_WAIT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The last summary that staged a segment or compacted the context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastCompression {
@@ -353,6 +356,17 @@ impl App {
         )
     }
 
+    /// The largest segment whose request fits the window: it sends the
+    /// conversation, the segment again as an excerpt, and room to answer.
+    fn segment_room(&self) -> u64 {
+        match self.context_limit {
+            Some((n, _)) => n.saturating_sub(
+                self.estimate_prompt_tokens() + u64::from(compact::SEGMENT_MAX_TOKENS) + 1024,
+            ),
+            None => 16_384,
+        }
+    }
+
     fn waiting_for_tools(&self) -> bool {
         self.busy()
             && !self.waiting_for_response
@@ -467,7 +481,8 @@ impl App {
         let incremental = reason == CompactReason::Idle;
         let head = compact::head_len(snapshot);
         let (ticket, range) = if incremental {
-            let Some((ticket, r)) = self.ledger.begin(&self.conversation, &eligible) else {
+            let room = self.segment_room();
+            let Some((ticket, r)) = self.ledger.begin(&self.conversation, &eligible, room) else {
                 return false;
             };
             (Some(ticket), r)
@@ -1014,6 +1029,7 @@ impl App {
             || !self.streaming_buffer.is_empty()
             || !self.assembling_tool_calls.is_empty()
             || (self.busy() && !self.waiting_for_tools())
+            || self.tool_just_started()
         {
             return;
         }
@@ -1042,7 +1058,11 @@ impl App {
         }
         let eligible = self.eligibility();
         self.ledger.plan(&self.conversation, &eligible);
-        if self.ledger.staged() > 0 {
+        // Activation changes early messages: the server reads everything
+        // after them again (51 s for 59K on strata), so small gains wait.
+        if self.ledger.staged() > 0
+            && self.ledger.staged_savings() >= self.config.context.compact_min_tokens
+        {
             let before = self.context_revision;
             self.activate_staged();
             if self.context_revision != before && self.config.context.warm_after_idle_compact {
@@ -1083,6 +1103,16 @@ impl App {
             recovered: self.ledger.recovered(),
             last: self.last_compression,
         }
+    }
+
+    /// Most tool calls end before a segment would. Cancelling one then
+    /// delays the next turn: strata finishes the prefill step it is in.
+    fn tool_just_started(&self) -> bool {
+        self.waiting_for_tools()
+            && self
+                .running_tool
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() < TOOL_WAIT_GRACE)
     }
 
     pub(crate) fn ledger_report(&self) -> String {
@@ -1615,6 +1645,43 @@ mod tests {
             app.conversation.last().unwrap().tool_call_id.as_deref(),
             Some("call-1")
         );
+    }
+
+    #[tokio::test]
+    async fn idle_activation_waits_for_savings_worth_a_reread() {
+        for (min, activates) in [(u64::MAX, false), (1_000, true)] {
+            let mut app = app_with_staged_segment().await;
+            app.config.context.compact_min_tokens = min;
+            app.config.context.warm_after_idle_compact = false;
+            let before = app.conversation.len();
+            for _ in 0..50 {
+                if app.compaction.is_none() {
+                    app.maybe_idle_compact();
+                }
+                if app.compaction.is_none() {
+                    break;
+                }
+                finish_summary(&mut app, Ok("Done."));
+            }
+            assert!(app.compaction.is_none());
+            assert_eq!(app.ledger.staged() == 0, activates, "min {min}");
+            assert_eq!(app.conversation.len() < before, activates, "min {min}");
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_work_lets_a_short_tool_call_finish_first() {
+        let mut app = app_waiting_for_tool();
+        app.config.context.soft_compact_at_tokens = 2000;
+        app.running_tool = Some(("shell".into(), Instant::now()));
+        app.maybe_idle_compact();
+        assert!(app.compaction.is_none(), "most tool calls end sooner");
+        app.running_tool = Some((
+            "shell".into(),
+            Instant::now() - TOOL_WAIT_GRACE - std::time::Duration::from_secs(1),
+        ));
+        app.maybe_idle_compact();
+        assert_eq!(app.compaction.as_ref().unwrap().reason, CompactReason::Idle);
     }
 
     #[tokio::test]

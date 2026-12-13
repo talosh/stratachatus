@@ -371,9 +371,13 @@ Run `/tasks` to see every task with its status in the chat.
 
 Chatus checks for idle inference capacity after processing foreground events.
 Above the soft threshold it summarises eligible older messages in independent
-segments of roughly 2K–4K estimated tokens, at most 250 words each. A tool or
-permission wait can accommodate several segments. Foreground inference
-cancels unfinished idle work.
+segments of roughly 2K–4K estimated tokens, at most 250 words each. A tool
+call with its results stays one segment however large, as long as its request
+fits the window. Leftovers of 1K–2K tokens are summarised too. Idle work
+starts during a tool call once the call has run for 10 s. Most calls end
+sooner, and cancelling a segment delays the next turn. A permission wait can
+accommodate several segments. Foreground inference cancels unfinished idle
+work.
 
 A segment request is the conversation as last sent plus an instruction that
 quotes the segment. It uses the same tools and thinking level as a turn, so a
@@ -385,8 +389,10 @@ and keep nothing the next turn could reuse. An empty, overlong, truncated or
 ineffective summary is retried once. After a second failure idle work skips
 that segment; full compaction still covers it.
 
-Summaries are staged first. When idle work has nothing left to summarise,
-Chatus activates the staged summaries together and, with
+Summaries are staged first. When idle work has nothing left to summarise and
+the staged summaries free at least `compact_min_tokens`, Chatus activates them
+together. Activation changes early messages, so the server reads the rest of
+the conversation again (51 s for 59K tokens on strata). With
 `warm_after_idle_compact`, prefills the shorter conversation in the
 background. The chat save file includes staged summaries and an `archive` of
 the original messages with tool calls and results.

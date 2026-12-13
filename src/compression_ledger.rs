@@ -130,6 +130,8 @@ pub struct Record {
     failures: u32,
 }
 const MAX_FAILURES: u32 = 2;
+/// Smaller pending segments wait to be merged with a neighbour.
+pub const MIN_SEGMENT_TOKENS: u64 = 1024;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
     pub records: BTreeMap<u64, Record>,
@@ -482,7 +484,15 @@ impl Ledger {
             && hash(&s.archive_refs, h[r.clone()].iter()) == s.source_hash)
             .then_some(r)
     }
-    pub fn begin(&mut self, h: &History, eligible: &[bool]) -> Option<(Ticket, Range<usize>)> {
+    /// Start the oldest pending segment of `MIN_SEGMENT_TOKENS..=max` tokens.
+    /// A tool call with its results is one segment however large: `max` is
+    /// what its request can still fit.
+    pub fn begin(
+        &mut self,
+        h: &History,
+        eligible: &[bool],
+        max: u64,
+    ) -> Option<(Ticket, Range<usize>)> {
         if self.records.values().any(|s| s.state == Compressing) {
             return None;
         }
@@ -492,7 +502,7 @@ impl Ledger {
             .filter(|s| {
                 s.state == Pending
                     && s.failures < MAX_FAILURES
-                    && (2048..=4096).contains(&s.original_tokens)
+                    && (MIN_SEGMENT_TOKENS..=max).contains(&s.original_tokens)
             })
             .map(|s| (s.archive_refs[0], s.id))
             .collect();
@@ -729,15 +739,15 @@ mod tests {
     #[test]
     fn rejected_summaries_are_retried_once_then_skipped() {
         let (h, mut l, e) = fixture();
-        let (t, _) = l.begin(&h, &e).unwrap();
+        let (t, _) = l.begin(&h, &e, u64::MAX).unwrap();
         l.cancel(t); // preemption is not the model's fault
-        let (t, _) = l.begin(&h, &e).unwrap();
+        let (t, _) = l.begin(&h, &e, u64::MAX).unwrap();
         assert!(!l.stage(&h, t, "x".repeat(3000)));
         assert_eq!(l.records[&t.id].state, Pending);
-        let (retry, _) = l.begin(&h, &e).unwrap();
+        let (retry, _) = l.begin(&h, &e, u64::MAX).unwrap();
         assert_eq!(retry.id, t.id, "one retry");
         l.reject(retry, "summary ended without a normal stop");
-        let (next, _) = l.begin(&h, &e).unwrap();
+        let (next, _) = l.begin(&h, &e, u64::MAX).unwrap();
         assert_ne!(next.id, t.id, "skipped after two failures");
         l.cancel(next);
         assert!(l.log.back().is_some());
@@ -752,7 +762,7 @@ mod tests {
     }
     impl Ledger {
         fn begin_preview(mut self, h: &History, e: &[bool]) -> Option<u64> {
-            self.begin(h, e).map(|(t, _)| t.id)
+            self.begin(h, e, u64::MAX).map(|(t, _)| t.id)
         }
     }
 
@@ -760,7 +770,7 @@ mod tests {
     fn staged_savings_count_only_staged_records() {
         let (h, mut l, e) = fixture();
         assert_eq!(l.staged_savings(), 0);
-        let (t, _) = l.begin(&h, &e).unwrap();
+        let (t, _) = l.begin(&h, &e, u64::MAX).unwrap();
         assert_eq!(l.staged_savings(), 0);
         assert!(l.stage(&h, t, "Short result.".into()));
         let s = &l.records[&t.id];
@@ -781,16 +791,16 @@ mod tests {
     #[test]
     fn restart_requeues_only_the_unfinished_attempt() {
         let (h, mut l, e) = fixture();
-        let (one, _) = l.begin(&h, &e).unwrap();
+        let (one, _) = l.begin(&h, &e, u64::MAX).unwrap();
         assert!(l.stage(&h, one, "First result".into()));
-        let (two, _) = l.begin(&h, &e).unwrap();
+        let (two, _) = l.begin(&h, &e, u64::MAX).unwrap();
         let mut restored: Ledger =
             serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
         restored.validate_saved(&h, &h.identity).unwrap();
         restored.recover();
         assert_eq!(restored.records[&one.id].state, Staged);
         assert_eq!(restored.records[&two.id].state, Pending);
-        let (retry, _) = restored.begin(&h, &e).unwrap();
+        let (retry, _) = restored.begin(&h, &e, u64::MAX).unwrap();
         assert_eq!(retry.id, two.id);
         assert_ne!(retry, two);
         restored.cancel(two);
@@ -808,8 +818,8 @@ mod tests {
         let (mut h, mut l, e) = fixture();
         l.plan(&h, &e);
         assert_eq!(l.records.len(), 2);
-        let (first, _) = l.begin(&h, &e).unwrap();
-        assert!(l.begin(&h, &e).is_none());
+        let (first, _) = l.begin(&h, &e, u64::MAX).unwrap();
+        assert!(l.begin(&h, &e, u64::MAX).is_none());
         l.stage(&h, first, "Prepared".into());
         assert!(!l.stage(&h, first, "Duplicate".into()));
         let original_ids = h.ids().to_vec();
@@ -827,7 +837,7 @@ mod tests {
     fn overlapping_or_stale_batch_never_partially_commits() {
         let (mut h, mut l, e) = fixture();
         for _ in 0..2 {
-            let (t, _) = l.begin(&h, &e).unwrap();
+            let (t, _) = l.begin(&h, &e, u64::MAX).unwrap();
             l.stage(&h, t, "Prepared".into());
         }
         let mut overlapping = l.records[&1].clone();
@@ -849,7 +859,7 @@ mod tests {
     fn full_compaction_preserves_ancestry_originals_and_protected_ids() {
         let (mut h, mut l, e) = fixture();
         let originals = h.clone();
-        let (first, _) = l.begin(&h, &e).unwrap();
+        let (first, _) = l.begin(&h, &e, u64::MAX).unwrap();
         l.stage(&h, first, "segment".into());
         l.activate(&mut h, &e).unwrap();
         h.insert(1, compact::user("protected instruction".into()));
@@ -879,7 +889,7 @@ mod tests {
     fn preparing_a_summary_changes_only_staged_and_pending_counts() {
         let (mut h, mut l, e) = fixture();
         let original = compact::est_tokens_all(&h);
-        let (t, _) = l.begin(&h, &e).unwrap();
+        let (t, _) = l.begin(&h, &e, u64::MAX).unwrap();
         l.stage(&h, t, "Ready".into());
         let queued = l.statistics(&h, &e);
         let summary = l.records[&t.id].compressed_tokens;
@@ -904,6 +914,47 @@ mod tests {
     }
 
     #[test]
+    fn large_tool_rounds_and_small_leftovers_are_compressed_when_they_fit() {
+        let call = |id: &str| Message {
+            role: "assistant".into(),
+            tool_calls: Some(vec![crate::api::types::ToolCall {
+                id: id.into(),
+                call_type: "function".into(),
+                function: crate::api::types::FunctionCall {
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            ..compact::user(String::new())
+        };
+        let result = |id: &str, chars: usize| Message {
+            role: "tool".into(),
+            tool_call_id: Some(id.into()),
+            ..compact::user("r".repeat(chars))
+        };
+        // A 6K-token tool round (one unit), then a 1.5K leftover.
+        let h = History::from(vec![
+            call("a"),
+            result("a", 24_000),
+            compact::user("u".repeat(6_000)),
+        ]);
+        let e = vec![true; 3];
+        let mut l = Ledger::default();
+        l.plan(&h, &e);
+        let sizes: Vec<_> = l.records.values().map(|s| s.original_tokens).collect();
+        assert!(
+            sizes[0] > 4096 && (MIN_SEGMENT_TOKENS..2048).contains(&sizes[1]),
+            "{sizes:?}"
+        );
+        // Too large for the room left in the window: the leftover goes first.
+        let (t, r) = l.begin(&h, &e, 4096).unwrap();
+        assert_eq!(r, 2..3);
+        l.cancel(t);
+        let (_, r) = l.begin(&h, &e, u64::MAX).unwrap();
+        assert_eq!(r, 0..2, "the whole tool round");
+    }
+
+    #[test]
     fn user_authored_summary_marker_is_ordinary_history() {
         let mut h = History::default();
         h.push(compact::user(format!(
@@ -920,6 +971,6 @@ mod tests {
         let eligible = l.eligible(&h, 1);
         assert_eq!(eligible, [true, true, false]);
         l.plan(&h, &eligible);
-        assert_eq!(l.begin(&h, &eligible).unwrap().1, 0..1);
+        assert_eq!(l.begin(&h, &eligible, u64::MAX).unwrap().1, 0..1);
     }
 }

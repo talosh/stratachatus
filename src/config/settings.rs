@@ -374,7 +374,9 @@ pub struct ContextConfig {
     pub max_tool_output_tokens: u64,
     /// Automatic (threshold/idle) compaction only runs if the part to be
     /// summarised is at least this large; smaller gains are not worth a
-    /// summary request. /compact ignores it.
+    /// summary request. /compact ignores it. Idle work also activates staged
+    /// summaries only once they free this much: activation makes the server
+    /// read the rest of the conversation again.
     pub compact_min_tokens: u64,
     /// Output cap for the summary request (includes reasoning tokens).
     pub summary_max_tokens: u32,

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.20] - 2026-12-13
+
+### Fixed
+
+- Idle compression skipped every segment outside 2K–4K tokens. A tool call
+  whose results are larger is one segment, so the biggest parts of a context
+  were never compressed (a chat with 27K pending tokens had none eligible).
+  Such segments are compressed now if their request fits the window, and so
+  are leftovers of 1K–2K tokens.
+- Idle work starts during a tool call only after the call has run 10 s. One
+  segment was cancelled 12 times by tool calls ending, and each cancellation
+  delays the next turn by up to ~1.5 s on strata.
+- Idle activation waits until staged summaries free at least
+  `compact_min_tokens`. Activation makes the server read the rest of the
+  conversation again: one that freed 1.8K tokens cost a 51 s warm-up.
+
 ## [0.5.19] - 2026-12-13
 
 ### Added
