@@ -26,6 +26,9 @@
 //! enabled true (default) | false
 //! pause   continuous only: time between cycles (default 30s, at least 10s)
 //! max     continuous only: cycles per hour (default 30; 0 = no limit)
+//! wait    continuous only: the longest the model may put off the next cycle
+//!         with next_cycle (1m to 12h). Without it next_cycle is not offered
+//!         and each cycle follows the last after `pause`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -60,6 +63,9 @@ pub enum When {
 pub const DEFAULT_PAUSE: Duration = Duration::from_secs(30);
 /// Scheduled messages are checked every 10 s.
 pub const MIN_PAUSE: Duration = Duration::from_secs(10);
+/// next_cycle may put a cycle off by this much at most (`wait:`).
+pub const MIN_WAIT: Duration = Duration::from_secs(60);
+pub const MAX_WAIT: Duration = Duration::from_secs(12 * 3600);
 pub const DEFAULT_MAX_PER_HOUR: u32 = 30;
 
 #[derive(Debug, Clone)]
@@ -77,6 +83,8 @@ pub struct Entry {
     pub pause: Duration,
     /// Continuous: cycles per hour, 0 = no limit.
     pub max_per_hour: u32,
+    /// Continuous: the longest next_cycle wait; None: next_cycle is off.
+    pub wait: Option<Duration>,
 }
 
 impl Entry {
@@ -385,7 +393,7 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
                 break;
             };
             let k = k.trim().to_ascii_lowercase();
-            if !["when", "mode", "missed", "enabled", "pause", "max"].contains(&k.as_str()) {
+            if !["when", "mode", "missed", "enabled", "pause", "max", "wait"].contains(&k.as_str()) {
                 break;
             }
             settings.insert(k, v.trim().trim_matches('`').to_string());
@@ -444,8 +452,8 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             continue;
         }
         let continuous = when == When::Continuous;
-        if !continuous && (settings.contains_key("pause") || settings.contains_key("max")) {
-            errors.push(ctx("pause and max are for 'when: continuous' only".into()));
+        if !continuous && ["pause", "max", "wait"].iter().any(|k| settings.contains_key(*k)) {
+            errors.push(ctx("pause, max and wait are for 'when: continuous' only".into()));
             continue;
         }
         if continuous && mode == Mode::Interrupt {
@@ -478,6 +486,18 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
                 continue;
             }
         };
+        let wait = match settings.get("wait").map(|w| parse_span(w)) {
+            None => None,
+            Some(Ok(w)) if (MIN_WAIT..=MAX_WAIT).contains(&w) => Some(w),
+            Some(Ok(_)) => {
+                errors.push(ctx("wait must be from 1m to 12h".into()));
+                continue;
+            }
+            Some(Err(e)) => {
+                errors.push(ctx(e));
+                continue;
+            }
+        };
         entries.push(Entry {
             name,
             when,
@@ -489,6 +509,7 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             source: source.to_path_buf(),
             pause,
             max_per_hour,
+            wait,
         });
     }
     (entries, errors)
@@ -854,11 +875,13 @@ mod tests {
 
     #[test]
     fn continuous_entries() {
-        let text = "## Loop\n- when: continuous\n- pause: 2m\n- max: 12 per hour\n\nGo on.\n\n\
+        let text = "## Loop\n- when: continuous\n- pause: 2m\n- max: 12 per hour\n- wait: 15m\n\nGo on.\n\n\
 ## Plain\n- when: continuously\n\nAgain.\n\n\
 ## Fast\n- when: continuous\n- pause: 5s\n\nx\n\n\
 ## Pushy\n- when: continuous\n- mode: interrupt\n\nx\n\n\
-## Hourly\n- when: every 1h\n- pause: 1m\n\nx\n";
+## Hourly\n- when: every 1h\n- pause: 1m\n\nx\n\n\
+## Long\n- when: continuous\n- wait: 1d\n\nx\n\n\
+## Short\n- when: continuous\n- wait: 30s\n\nx\n";
         let (e, err) = parse(text, Path::new("/p/SCHEDULE.md"));
         assert_eq!(e.len(), 2, "{err:?}");
         assert!(e[0].continuous());
@@ -866,6 +889,10 @@ mod tests {
         assert_eq!(e[0].max_per_hour, 12);
         assert_eq!(e[0].body, "Go on.");
         assert_eq!((e[1].pause, e[1].max_per_hour), (DEFAULT_PAUSE, 30));
+        assert_eq!(e[0].wait, Some(Duration::from_secs(900)));
+        assert_eq!(e[1].wait, None, "no wait: next_cycle is off");
+        assert!(err[3].contains("'Long'") && err[3].contains("unit"), "{err:?}");
+        assert!(err[4].contains("'Short'") && err[4].contains("1m to 12h"), "{err:?}");
         assert!(err[0].contains("'Fast'") && err[0].contains("at least 10s"));
         assert!(err[1].contains("'Pushy'") && err[1].contains("interrupt"));
         assert!(err[2].contains("'Hourly'") && err[2].contains("are for 'when: continuous' only"));

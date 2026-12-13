@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.28] - 2026-12-13
+
+### Changed
+
+- Continuous operation runs on by itself: after each turn the next cycle
+  follows `pause` later. `next_cycle` is offered only when the entry sets
+  the new `wait:` key (`1m` to `12h`), and a wait is held to it. Without
+  `wait:` the model cannot park the loop; a wait left from before is
+  dropped. The cycle message says when the next cycle comes, and that work
+  handed to `bg_run` or subagents reports back with a turn of its own.
+- Shell commands under `bg_run` may run for hours: 6 by default, up to 12
+  (`timeout_secs`). Before, they had the foreground limit of 10 minutes, so
+  long jobs were started with `nohup … &`, whose end chatus never sees.
+- A shell command that leaves a process running on its own (`nohup`,
+  `setsid`, `disown`, a lone `&`) gets a hint to use `bg_run` instead.
+
 ## [0.5.27] - 2026-12-13
 
 ### Fixed

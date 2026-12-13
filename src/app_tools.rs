@@ -40,8 +40,11 @@ impl App {
         defs.extend(mcp);
         defs.extend(self.todo_tool_definitions());
         defs.push(crate::subagent::tool_definition());
-        if scope == Scope::Main && self.auto_entry().is_some() {
-            defs.push(crate::autonomy::tool_definition());
+        // Only when the loop's entry lets the model wait (`wait:`).
+        if scope == Scope::Main
+            && let Some(most) = self.auto_entry().and_then(|e| e.wait)
+        {
+            defs.push(crate::autonomy::tool_definition(most));
         }
         let excluded: &[&str] = match scope {
             Scope::Main => &[],

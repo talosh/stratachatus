@@ -213,6 +213,9 @@ impl App {
             return;
         };
         let now = Instant::now();
+        // A wait from before (an older SCHEDULE.md, a restart) stays within
+        // what the entry allows now.
+        self.auto.limit_wait(e.wait, now);
         let paused = self.scheduler.as_ref().is_some_and(|s| s.paused);
         if paused
             || !self.schedule_idle()
@@ -258,11 +261,20 @@ impl App {
         for note in &notes {
             shown.push_str(&format!("\n{note}"));
         }
-        notes.push(format!(
-            "If nothing useful can be done now, call {} with the minutes to wait and why, \
-             then end your turn.",
-            autonomy::NEXT_CYCLE
-        ));
+        notes.push(match e.wait {
+            Some(w) => format!(
+                "If nothing useful can be done now, call {} with the minutes to wait (at most \
+                 {}) and why, then end your turn. Work handed to bg_run or subagents is not a \
+                 reason to wait: you get a turn when it finishes.",
+                autonomy::NEXT_CYCLE,
+                w.as_secs() / 60
+            ),
+            None => format!(
+                "End your turn when this cycle's work is done: the next cycle follows {} later. \
+                 Work handed to bg_run or subagents reports back with a turn of its own.",
+                span(e.pause)
+            ),
+        });
         let text = format!(
             "[Continuous operation \"{}\" · cycle {n}]\n{}\n\n{}",
             e.name,
@@ -274,12 +286,23 @@ impl App {
 
     /// next_cycle(minutes, reason).
     pub fn handle_next_cycle(&mut self, arguments: &str) -> (String, bool) {
-        if self.auto_entry().is_none() {
+        let Some(e) = self.auto_entry() else {
             return (
                 "Continuous operation is off: there is no next cycle to wait for.".into(),
                 false,
             );
-        }
+        };
+        let Some(most) = e.wait else {
+            return (
+                format!(
+                    "next_cycle is off: this loop runs without waits (SCHEDULE.md sets no \
+                     'wait:'). End your turn; the next cycle follows {} later.",
+                    span(e.pause)
+                ),
+                false,
+            );
+        };
+        let most = most.as_secs() / 60;
         let v: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
         let minutes = v.get("minutes").and_then(|m| {
             m.as_u64()
@@ -291,7 +314,7 @@ impl App {
         };
         let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("");
         self.auto
-            .ask_wait(minutes, reason, Instant::now(), Local::now());
+            .ask_wait(minutes.min(most), reason, Instant::now(), Local::now());
         let at = self
             .auto
             .wait
@@ -623,8 +646,12 @@ impl App {
             0 => "no hourly limit".to_string(),
             n => format!("max {n}/h"),
         };
+        let wait = match e.wait {
+            Some(w) => format!("wait up to {}", span(w)),
+            None => "no next_cycle".to_string(),
+        };
         let mut out = format!(
-            "  {} — continuous · pause {} · {limit}",
+            "  {} — continuous · pause {} · {limit} · {wait}",
             e.name,
             span(e.pause)
         );
@@ -753,7 +780,7 @@ mod tests {
     }
 
     const LOOP: &str =
-        "## Loop\n- when: continuous\n- pause: 30s\n- max: 2 per hour\n\nKeep going.\n";
+        "## Loop\n- when: continuous\n- pause: 30s\n- max: 2 per hour\n- wait: 1h\n\nKeep going.\n";
 
     /// An app running the loop, its next cycle due now.
     fn looping() -> (App, tempfile::TempDir) {
@@ -789,7 +816,7 @@ mod tests {
         let turns = user_turns(&app);
         assert_eq!(turns.len(), 1);
         assert!(turns[0].contains("[Continuous operation \"Loop\" · cycle 1]\nKeep going."));
-        assert!(turns[0].contains("call next_cycle with the minutes to wait"));
+        assert!(turns[0].contains("call next_cycle with the minutes to wait (at most 60)"));
         assert!(
             matches!(app.messages.last(), Some(ChatEntry::System(t)) if t == "↻ Loop · cycle 1")
         );
@@ -813,7 +840,7 @@ mod tests {
         assert_eq!(user_turns(&app).len(), 2);
         assert!(app.auto_state(Instant::now()).1.contains("(hourly limit)"));
         assert!(app.handle_schedule_command(None).contains(
-            "Loop — continuous · pause 30s · max 2/h · cycle 2 (2 in the last hour) · waiting: next cycle"
+            "Loop — continuous · pause 30s · max 2/h · wait up to 1h00m · cycle 2 (2 in the last hour) · waiting: next cycle"
         ));
     }
 
@@ -848,6 +875,10 @@ mod tests {
         let (out, ok) = app.handle_next_cycle(r#"{"minutes": "45", "reason": "market closed"}"#);
         assert!(ok && out.contains("End your turn now"), "{out}");
         assert_eq!(app.auto.wait.as_ref().unwrap().reason, "market closed");
+        // Held to the entry's wait: 1h.
+        app.handle_next_cycle(r#"{"minutes": 600}"#);
+        let w = app.auto.wait.as_ref().unwrap().until - Instant::now();
+        assert!(w <= Duration::from_secs(3600) && w > Duration::from_secs(3590));
         let (_, ok) = app.handle_next_cycle("{}");
         assert!(!ok);
         app.auto.wait = None;
@@ -877,6 +908,35 @@ mod tests {
             app.handle_schedule_command(Some("stop"))
                 .contains("already held")
         );
+    }
+
+    #[tokio::test]
+    async fn without_wait_the_loop_runs_on_and_next_cycle_is_off() {
+        let (mut app, _d) =
+            app_with_file("## Loop\n- when: continuous\n- pause: 30s\n\nKeep going.\n");
+        app.auto_follow_schedule();
+        assert!(
+            app.all_tool_definitions()
+                .iter()
+                .all(|d| d.function.name != "next_cycle")
+        );
+        let past = Instant::now() - Duration::from_secs(120);
+        app.auto.human = past;
+        app.auto.due = Some((past, autonomy::Why::Startup));
+        // A wait left from before (an older SCHEDULE.md, a restart) is dropped.
+        app.auto.ask_wait(60, "old", Instant::now(), Local::now());
+        app.schedule_tick();
+        let turns = user_turns(&app);
+        assert_eq!(turns.len(), 1);
+        assert!(
+            turns[0].contains("the next cycle follows 30s later"),
+            "{}",
+            turns[0]
+        );
+        assert!(!turns[0].contains("call next_cycle"));
+        let (out, ok) = app.handle_next_cycle(r#"{"minutes": 30}"#);
+        assert!(!ok && out.contains("next_cycle is off"), "{out}");
+        assert!(app.auto.wait.is_none());
     }
 
     #[tokio::test]
@@ -928,7 +988,7 @@ mod tests {
         );
         assert!(
             app.handle_schedule_command(None)
-                .contains("Loop — continuous · pause 30s · max 30/h · disabled")
+                .contains("Loop — continuous · pause 30s · max 30/h · no next_cycle · disabled")
         );
     }
 

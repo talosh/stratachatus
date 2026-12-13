@@ -30,6 +30,27 @@ pub fn is_stateless(name: &str) -> bool {
         || name.starts_with("mcp_")
 }
 
+/// Run a stateless tool for bg_run: a shell command may run for hours.
+pub async fn run_background(
+    name: &str,
+    arguments: &str,
+    env: &ExecEnv,
+    live: Option<mpsc::UnboundedSender<String>>,
+) -> (String, bool) {
+    if name != "shell" {
+        return run(name, arguments, env, live).await;
+    }
+    let Some(command) = crate::tools::shell::extract_command(arguments) else {
+        return (
+            "shell: arguments must be {\"command\": \"...\"}".into(),
+            false,
+        );
+    };
+    let timeout = crate::tools::shell::extract_bg_timeout(arguments);
+    let out = crate::tools::shell::run(&command, timeout, live).await;
+    (out.text, out.success)
+}
+
 /// Run a stateless tool. `live` receives shell output lines as they arrive.
 /// Returns (text for the model, success).
 pub async fn run(

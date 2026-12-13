@@ -46,7 +46,10 @@ impl Tool for BgRunTool {
 
     fn description(&self) -> &str {
         "Run a tool in the background. Returns immediately, allowing other work \
-         to continue. Use bg_status to check progress and bg_cancel to abort."
+         to continue; when it finishes, its result starts a turn of its own, so there is \
+         no need to poll or wait for it. Use it with shell for long jobs (codex exec, \
+         backtests): up to 12h, default 6h (timeout_secs), never nohup or &. bg_status \
+         shows progress, bg_cancel aborts."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

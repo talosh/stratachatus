@@ -2182,7 +2182,7 @@ impl App {
             // Cancelling drops the run future; child processes are killed
             // with it (kill_on_drop).
             let (result, success) = tokio::select! {
-                r = crate::tools::exec::run(&tool_name, &arguments, &env, live) => r,
+                r = crate::tools::exec::run_background(&tool_name, &arguments, &env, live) => r,
                 _ = abort_rx => return, // cancelled: already recorded
             };
             let _ = forward.await;

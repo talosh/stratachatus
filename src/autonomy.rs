@@ -10,7 +10,8 @@
 //! - the pause after the last turn has passed. It doubles after each turn
 //!   that called no tool, grows after failed requests, is 2 minutes after a
 //!   turn the user started, and runs to the time the model set with
-//!   `next_cycle`. That wait ends with the next turn (scheduled, the user's,
+//!   `next_cycle`, which is offered only when the entry sets `wait:` and is
+//!   held to it. That wait ends with the next turn (scheduled, the user's,
 //!   a background result) that finishes without calling `next_cycle` again;
 //! - fewer than `max` cycles started in the last hour;
 //! - no context compression is running. Compression gets up to 3 minutes.
@@ -305,6 +306,21 @@ impl Autonomy {
         });
     }
 
+    /// Keep the wait within `most` (the entry's `wait:`); none: no wait.
+    pub fn limit_wait(&mut self, most: Option<Duration>, now: Instant) {
+        let Some(w) = self.wait.as_mut() else { return };
+        let Some(most) = most else {
+            self.wait = None;
+            return;
+        };
+        let latest = now + most;
+        if w.until > latest {
+            let cut = w.until - latest;
+            w.until = latest;
+            w.at -= chrono::Duration::from_std(cut).unwrap_or_default();
+        }
+    }
+
     /// The turn ended: when may the next cycle start?
     fn plan(&mut self, now: Instant, pause: Duration) {
         let turn = std::mem::take(&mut self.turn);
@@ -406,22 +422,26 @@ impl Autonomy {
     }
 }
 
-/// The tool offered while this chatus runs the loop.
-pub fn tool_definition() -> crate::api::types::ToolDefinition {
+/// The tool offered while this chatus runs a loop whose entry sets `wait:`
+/// (`most`).
+pub fn tool_definition(most: Duration) -> crate::api::types::ToolDefinition {
+    let most = most.as_secs() / 60;
     crate::api::types::ToolDefinition {
         tool_type: "function".into(),
         function: crate::api::types::FunctionDefinition {
             name: NEXT_CYCLE.into(),
-            description: "Continuous operation: when nothing useful can be done now, wait \
-                          before the next cycle. It does not block: call it, then end your \
-                          turn. A scheduled message, the user or a finished background task \
-                          can start a turn sooner; such a turn ends the wait unless it calls \
-                          next_cycle again."
-                .into(),
+            description: format!(
+                "Continuous operation: when nothing useful can be done now, wait before the \
+                 next cycle (at most {most} minutes). It does not block: call it, then end \
+                 your turn. Not for waiting on bg_run tasks or subagents: they start a turn \
+                 when they finish. A scheduled message, the user or a finished background \
+                 task can start a turn sooner; such a turn ends the wait unless it calls \
+                 next_cycle again."
+            ),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "minutes": {"type": "integer", "description": "1 to 720"},
+                    "minutes": {"type": "integer", "description": format!("1 to {most}")},
                     "reason": {"type": "string", "description": "what you are waiting for"}
                 },
                 "required": ["minutes"]

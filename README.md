@@ -627,6 +627,7 @@ activity and continue pursuing your permanent objective.
 |---|---|
 | `pause` | time between cycles: `30s` (default), `2m`, `1h`; at least `10s` |
 | `max` | cycles per hour: `30` (default), `0` for no limit |
+| `wait` | the longest the model may put off a cycle with `next_cycle`: `1m` to `12h`. Leave it out and `next_cycle` is not offered: each cycle follows the last after `pause` |
 
 Anything that needs the model goes first: your messages, scheduled messages
 and finished background tasks start turns of their own. The next cycle
@@ -642,9 +643,13 @@ starts when all of these are true:
 
 The model sees `[Continuous operation "NAME" · cycle N]`, the message, any
 running background tasks ("do not start them again") and how the last cycle
-failed, if it did. It can call `next_cycle(minutes, reason)` (1–720) to wait
-when nothing useful can be done; a scheduled message, you or a finished
-background task can still start a turn sooner. The chat is saved before each
+failed, if it did. With `wait` set it can call `next_cycle(minutes, reason)`
+(up to `wait`) when nothing useful can be done; a scheduled message, you or a
+finished background task can still start a turn sooner, and such a turn ends
+the wait unless it calls `next_cycle` again. Work handed to `bg_run` or
+subagents is no reason to wait: its result starts a turn. Shell commands under
+`bg_run` may run up to 12 hours (6 by default), so long jobs such as `codex
+exec` need no `nohup … &`, which chatus cannot follow. The chat is saved before each
 cycle. The header shows the cycle and what is going on, e.g. `↻ cycle 14 ·
 waiting · next cycle 14:32:10 (pause)`.
 
@@ -663,7 +668,7 @@ gone. It is also a lock. While a chatus whose heartbeat is current runs the
 loop, a second one in the same project leaves the loop alone. After a crash,
 the next chatus tells the model what the last heartbeat showed, so work that
 may have been half done is checked before it is repeated. A `next_cycle` wait
-carries over a restart, and so does a hold.
+carries over a restart (held to the entry's `wait`), and so does a hold.
 
 ### System prompt
 
