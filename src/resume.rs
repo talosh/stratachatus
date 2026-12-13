@@ -219,7 +219,6 @@ impl Drop for ChatStore {
 }
 
 impl ChatStore {
-
     /// Delete the oldest chats, except open ones.
     fn prune(&self) {
         for path in self.files().into_iter().skip(KEEP - 1) {
@@ -597,4 +596,3 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 }
-

@@ -20,6 +20,8 @@ pub enum AppEvent {
     StreamFailed(u64, String),
     SubagentFailed {
         index: usize,
+        /// The request (`SubagentState::request`); a cut one's are dropped.
+        request: u64,
         error: String,
     },
     ToolResult {
@@ -42,6 +44,7 @@ pub enum AppEvent {
     },
     SubagentStream {
         index: usize,
+        request: u64,
         event: StreamEvent,
     },
     /// The /btw side request (`id` drops events of a replaced one).

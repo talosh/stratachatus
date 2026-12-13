@@ -393,7 +393,8 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
                 break;
             };
             let k = k.trim().to_ascii_lowercase();
-            if !["when", "mode", "missed", "enabled", "pause", "max", "wait"].contains(&k.as_str()) {
+            if !["when", "mode", "missed", "enabled", "pause", "max", "wait"].contains(&k.as_str())
+            {
                 break;
             }
             settings.insert(k, v.trim().trim_matches('`').to_string());
@@ -452,8 +453,14 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             continue;
         }
         let continuous = when == When::Continuous;
-        if !continuous && ["pause", "max", "wait"].iter().any(|k| settings.contains_key(*k)) {
-            errors.push(ctx("pause, max and wait are for 'when: continuous' only".into()));
+        if !continuous
+            && ["pause", "max", "wait"]
+                .iter()
+                .any(|k| settings.contains_key(*k))
+        {
+            errors.push(ctx(
+                "pause, max and wait are for 'when: continuous' only".into()
+            ));
             continue;
         }
         if continuous && mode == Mode::Interrupt {
@@ -891,8 +898,14 @@ mod tests {
         assert_eq!((e[1].pause, e[1].max_per_hour), (DEFAULT_PAUSE, 30));
         assert_eq!(e[0].wait, Some(Duration::from_secs(900)));
         assert_eq!(e[1].wait, None, "no wait: next_cycle is off");
-        assert!(err[3].contains("'Long'") && err[3].contains("unit"), "{err:?}");
-        assert!(err[4].contains("'Short'") && err[4].contains("1m to 12h"), "{err:?}");
+        assert!(
+            err[3].contains("'Long'") && err[3].contains("unit"),
+            "{err:?}"
+        );
+        assert!(
+            err[4].contains("'Short'") && err[4].contains("1m to 12h"),
+            "{err:?}"
+        );
         assert!(err[0].contains("'Fast'") && err[0].contains("at least 10s"));
         assert!(err[1].contains("'Pushy'") && err[1].contains("interrupt"));
         assert!(err[2].contains("'Hourly'") && err[2].contains("are for 'when: continuous' only"));

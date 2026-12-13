@@ -293,8 +293,12 @@ mod tests {
         let mut t = Transcript::new(d.path(), Path::new("/p/x"), &cfg(16, 0));
         t.append("c1", "entry", [serde_json::json!({"User": "one"})])
             .unwrap();
-        t.append("c1", "entry", [serde_json::json!({"User": "two"}), serde_json::json!(3)])
-            .unwrap();
+        t.append(
+            "c1",
+            "entry",
+            [serde_json::json!({"User": "two"}), serde_json::json!(3)],
+        )
+        .unwrap();
         t.append("c1", "entry", []).unwrap();
         assert!(t.dir().ends_with("logs/-p-x"));
         let lines = read_all(t.dir());
@@ -381,7 +385,10 @@ mod tests {
         assert!(!stale.exists() && fresh.exists());
         shorten_log(&log, 1000).unwrap();
         let kept = fs::read_to_string(&log).unwrap();
-        assert!(kept.len() <= 500 && kept.ends_with("line 299999\n"), "{kept}");
+        assert!(
+            kept.len() <= 500 && kept.ends_with("line 299999\n"),
+            "{kept}"
+        );
         assert!(kept.starts_with("line "), "cut at a line start");
     }
 }

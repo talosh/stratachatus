@@ -150,8 +150,22 @@ impl App {
         } else {
             ""
         };
+        let t = &self.config.thinking;
+        let guard = match (t.loop_guard, t.max_chars) {
+            (false, 0) => "no loop guard".to_string(),
+            (true, 0) => "loops are cut".to_string(),
+            (repeats, max) => format!(
+                "{}cut past {} characters",
+                if repeats {
+                    "loops and thinking "
+                } else {
+                    "thinking "
+                },
+                grouped(max as u64)
+            ),
+        };
         format!(
-            "Thinking: {}{default_note} · {budget}",
+            "Thinking: {}{default_note} · {budget} · {guard}",
             self.thinking_level.name()
         )
     }

@@ -287,6 +287,11 @@ impl Autonomy {
         self.progress = Instant::now();
     }
 
+    /// What started the turn in progress.
+    pub fn turn_origin(&self) -> Origin {
+        self.turn.origin
+    }
+
     pub fn count_tools(&mut self, n: usize) {
         self.turn.tools += n;
     }

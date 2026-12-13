@@ -4,6 +4,7 @@ mod app_btw;
 mod app_commands;
 mod app_context;
 mod app_history;
+mod app_loop_guard;
 mod app_prompt_view;
 mod app_schedule;
 mod app_skills;
@@ -22,6 +23,7 @@ mod config;
 mod event;
 mod history;
 mod line_edit;
+mod loop_guard;
 mod mcp;
 mod memory;
 mod migrate;
@@ -539,8 +541,14 @@ async fn main() -> Result<()> {
                     app.handle_stream_failed(e)
                 }
                 AppEvent::StreamFailed(..) => {}
-                AppEvent::SubagentFailed { index, error } => {
-                    app.handle_subagent_failed(index, error);
+                AppEvent::SubagentFailed {
+                    index,
+                    request,
+                    error,
+                } => {
+                    if app.subagent_request_current(index, request) {
+                        app.handle_subagent_failed(index, error);
+                    }
                 }
                 AppEvent::Key(key) => {
                     app.last_activity = std::time::Instant::now();
@@ -779,8 +787,14 @@ async fn main() -> Result<()> {
                 AppEvent::Notice(note) => {
                     app.messages.push(app::ChatEntry::System(note));
                 }
-                AppEvent::SubagentStream { index, event } => {
-                    app.handle_subagent_stream(index, event);
+                AppEvent::SubagentStream {
+                    index,
+                    request,
+                    event,
+                } => {
+                    if app.subagent_request_current(index, request) {
+                        app.handle_subagent_stream(index, event);
+                    }
                 }
                 AppEvent::Btw { id, event } => app.handle_btw_event(id, event),
                 AppEvent::BtwFailed { id, error } => app.handle_btw_failed(id, error),

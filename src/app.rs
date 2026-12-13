@@ -212,6 +212,14 @@ pub struct App {
     pub reasoning_open: bool,
     /// Reasoning text of the reply being streamed.
     pub reasoning_buffer: String,
+    /// Watches the thinking of the reply being streamed for loops.
+    pub loop_guard: crate::loop_guard::LoopGuard,
+    /// Replies cut for their thinking in a row, none completing between.
+    pub loop_cuts: u32,
+    /// The reply being streamed is inside an inline `<think>`.
+    pub inline_think: bool,
+    /// The request in flight, to cut it alone.
+    pub stream_task: Option<tokio::task::AbortHandle>,
     /// The server's progress in reading the prompt of the request in flight;
     /// shown instead of "Thinking" until the first token.
     pub prompt_progress: Option<crate::api::types::PromptProgress>,
@@ -522,6 +530,10 @@ impl App {
             tool_output_dir: None,
             reasoning_open: false,
             reasoning_buffer: String::new(),
+            loop_guard: Default::default(),
+            loop_cuts: 0,
+            inline_think: false,
+            stream_task: None,
             prompt_progress: None,
             last_activity: std::time::Instant::now(),
             subagent_states: Vec::new(),
@@ -1677,11 +1689,16 @@ impl App {
         self.prompt_progress = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
+        self.loop_guard = crate::loop_guard::LoopGuard::new(
+            self.config.thinking.max_chars,
+            self.config.thinking.loop_guard,
+        );
+        self.inline_think = false;
         let request = self.build_request(self.conversation.to_vec(), None);
         let tx = self.turn_tx();
         let client = ApiClient::new(self.api_client.server().clone());
         while self.turn_tasks.try_join_next().is_some() {}
-        self.turn_tasks.spawn(async move {
+        self.stream_task = Some(self.turn_tasks.spawn(async move {
             let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
             let forward = async {
                 while let Some(event) = stream_rx.recv().await {
@@ -1692,7 +1709,7 @@ impl App {
             if let Err(e) = sent {
                 tx.send(AppEvent::StreamFailed(id, format!("{e:#}")));
             }
-        });
+        }));
     }
 
     pub fn handle_stream_event(&mut self, event: StreamEvent) {
@@ -1708,12 +1725,20 @@ impl App {
                 }
                 self.streaming_buffer.push_str(&text);
                 self.reasoning_buffer.push_str(&text);
+                if let Some(verdict) = self.loop_guard.feed(&text) {
+                    self.cut_thinking(verdict);
+                }
             }
             StreamEvent::Token(text) => {
                 self.waiting_for_response = false;
                 self.streaming_token_count += 1;
                 self.close_reasoning();
                 self.streaming_buffer.push_str(&text);
+                if self.inline_thinking(&text)
+                    && let Some(verdict) = self.loop_guard.feed(&text)
+                {
+                    self.cut_thinking(verdict);
+                }
             }
             StreamEvent::ToolCallDelta(delta) => {
                 self.waiting_for_response = false;
@@ -1759,6 +1784,7 @@ impl App {
                 self.last_token_usage = Some(usage);
             }
             StreamEvent::Done => {
+                self.loop_cuts = 0;
                 self.finalize_response();
             }
         }
@@ -1802,51 +1828,7 @@ impl App {
         let mut reply_reasoning: Option<String> = None;
         if !self.streaming_buffer.is_empty() {
             let text = std::mem::take(&mut self.streaming_buffer);
-
-            // Parse think tags and split into Thinking + Assistant entries
-            let mut remaining = text.as_str();
-            let mut assistant_content = String::new();
-
-            while !remaining.is_empty() {
-                if let Some(think_start) = remaining.find("<think>") {
-                    // Content before <think> is assistant text
-                    let before = &remaining[..think_start];
-                    if !before.trim().is_empty() {
-                        assistant_content.push_str(before);
-                    }
-
-                    remaining = &remaining[think_start + "<think>".len()..];
-
-                    if let Some(think_end) = remaining.find("</think>") {
-                        let thinking = &remaining[..think_end];
-                        if !thinking.trim().is_empty() {
-                            self.messages.push(ChatEntry::Thinking {
-                                content: trim_message(thinking).to_string(),
-                                collapsed: false,
-                            });
-                        }
-                        remaining = &remaining[think_end + "</think>".len()..];
-                    } else {
-                        // Unclosed think tag — treat rest as thinking
-                        if !remaining.trim().is_empty() {
-                            self.messages.push(ChatEntry::Thinking {
-                                content: trim_message(remaining).to_string(),
-                                collapsed: false,
-                            });
-                        }
-                        remaining = "";
-                    }
-                } else {
-                    assistant_content.push_str(remaining);
-                    remaining = "";
-                }
-            }
-
-            if !assistant_content.trim().is_empty() {
-                self.messages.push(ChatEntry::Assistant(
-                    trim_message(&assistant_content).to_string(),
-                ));
-            }
+            let assistant_content = self.show_streamed(&text);
 
             // Reasoning that arrived in its own field (strata, llama.cpp) goes
             // back in `reasoning_content`; inline <think> text stays in the
@@ -1860,24 +1842,80 @@ impl App {
             };
             reply_content = Some(content);
             reply_reasoning = (!reasoning.is_empty()).then_some(reasoning);
+            self.archive_reply(archived);
+        }
+        self.finish_reply(reply_content, reply_reasoning);
+    }
 
-            // Archive assistant turn
-            if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
-                let final_text = archived;
-                if !final_text.trim().is_empty() {
-                    let svc = svc.clone();
-                    let tx = self.event_tx.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = svc.archive_turn(sid, "assistant", final_text).await {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!(
-                                "memory: archiving the reply failed: {e}"
-                            )));
-                        }
-                    });
+    /// Show a streamed reply: its `<think>` parts as thinking, the rest as
+    /// the answer. Returns the answer.
+    pub(crate) fn show_streamed(&mut self, text: &str) -> String {
+        let mut remaining = text;
+        let mut assistant_content = String::new();
+
+        while !remaining.is_empty() {
+            if let Some(think_start) = remaining.find("<think>") {
+                // Content before <think> is assistant text
+                let before = &remaining[..think_start];
+                if !before.trim().is_empty() {
+                    assistant_content.push_str(before);
                 }
+
+                remaining = &remaining[think_start + "<think>".len()..];
+
+                if let Some(think_end) = remaining.find("</think>") {
+                    let thinking = &remaining[..think_end];
+                    if !thinking.trim().is_empty() {
+                        self.messages.push(ChatEntry::Thinking {
+                            content: trim_message(thinking).to_string(),
+                            collapsed: false,
+                        });
+                    }
+                    remaining = &remaining[think_end + "</think>".len()..];
+                } else {
+                    // Unclosed think tag — treat rest as thinking
+                    if !remaining.trim().is_empty() {
+                        self.messages.push(ChatEntry::Thinking {
+                            content: trim_message(remaining).to_string(),
+                            collapsed: false,
+                        });
+                    }
+                    remaining = "";
+                }
+            } else {
+                assistant_content.push_str(remaining);
+                remaining = "";
             }
         }
 
+        if !assistant_content.trim().is_empty() {
+            self.messages.push(ChatEntry::Assistant(
+                trim_message(&assistant_content).to_string(),
+            ));
+        }
+        assistant_content
+    }
+
+    /// Archive the text of a reply in the memory DB.
+    fn archive_reply(&mut self, archived: String) {
+        if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
+            let final_text = archived;
+            if !final_text.trim().is_empty() {
+                let svc = svc.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = svc.archive_turn(sid, "assistant", final_text).await {
+                        let _ = tx.send(crate::event::AppEvent::Error(format!(
+                            "memory: archiving the reply failed: {e}"
+                        )));
+                    }
+                });
+            }
+        }
+    }
+
+    /// The rest of a reply: into the conversation, then its tool calls.
+    fn finish_reply(&mut self, reply_content: Option<String>, reply_reasoning: Option<String>) {
         // One assistant message per reply: text, reasoning and tool calls.
         let tool_calls: Vec<ToolCall> = if self.assembling_tool_calls.is_empty() {
             Vec::new()
@@ -2311,8 +2349,11 @@ impl App {
                     }
                     _ => self.messages.push(ChatEntry::SubagentThinking {
                         index,
-                        content: text,
+                        content: text.clone(),
                     }),
+                }
+                if let Some(verdict) = self.subagent_states[index].guard.feed(&text) {
+                    self.cut_subagent_thinking(index, verdict);
                 }
             }
             StreamEvent::Token(text) => {
@@ -2367,6 +2408,7 @@ impl App {
             }
             StreamEvent::Usage(_) => {}
             StreamEvent::Done => {
+                self.subagent_states[index].cuts = 0;
                 self.finalize_subagent(index);
             }
         }
@@ -2592,12 +2634,18 @@ impl App {
     }
 
     #[cfg(not(tarpaulin_include))]
-    fn start_subagent_streaming(&mut self, index: usize) {
+    pub(crate) fn start_subagent_streaming(&mut self, index: usize) {
         self.preempt_maintenance();
         let tool_defs = self.catalog(Scope::Subagent).request_tools();
         let state = &mut self.subagent_states[index];
         state.set_phase(crate::subagent::Phase::Waiting);
         state.think_chars = 0;
+        state.guard = crate::loop_guard::LoopGuard::new(
+            self.config.thinking.max_chars,
+            self.config.thinking.loop_guard,
+        );
+        state.request += 1;
+        let number = state.request;
         let state = &self.subagent_states[index];
 
         let request = ChatRequest {
@@ -2620,21 +2668,27 @@ impl App {
 
         let tx = self.turn_tx();
         let client = ApiClient::new(self.api_client.server().clone());
-        self.turn_tasks.spawn(async move {
+        let task = self.turn_tasks.spawn(async move {
             let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
             let forward = async {
                 while let Some(event) = stream_rx.recv().await {
-                    tx.send(AppEvent::SubagentStream { index, event });
+                    tx.send(AppEvent::SubagentStream {
+                        index,
+                        request: number,
+                        event,
+                    });
                 }
             };
             let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
             if let Err(e) = sent {
                 tx.send(AppEvent::SubagentFailed {
                     index,
+                    request: number,
                     error: format!("{e:#}"),
                 });
             }
         });
+        self.subagent_states[index].task = Some(task);
     }
 
     /// Ask the user now, or after the prompts already waiting.

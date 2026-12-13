@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.33] - 2026-12-13
+
+### Added
+
+- Thinking that goes in circles is cut while it streams, and the model is
+  asked to act. A loop (at most 20 different lines among the last 40, for
+  2,000 characters: "OK." / "Let me do it." / "I'll call the shell tool.")
+  or thinking past `[thinking] max_chars` (50,000) ends the request; the
+  thinking stays on screen but not in the conversation, and a note quoting
+  the repeated lines (or the thinking's end) is sent instead, naming the
+  cycle in continuous operation. After `max_cuts` (2) cuts in a row the
+  turn ends as failed. Subagents too. Checked on 545 replies of the trading
+  chats: the four runaway loops (60k to 150k characters) would have been cut
+  at 20k to 50k, and one 60k deliberation at 50k; nothing else.
+  `[thinking] loop_guard = false` turns loop detection off; `/think` shows
+  the settings.
+
 ## [0.5.32] - 2026-12-13
 
 ### Added

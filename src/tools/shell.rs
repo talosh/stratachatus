@@ -571,7 +571,13 @@ mod tests {
         ] {
             assert!(hints(c, "", false)[0].contains("bg_run"), "{c}");
         }
-        for c in ["a && b", "make 2>&1 | tail", "cmd &> log", "x >&2", "grep '&' f"] {
+        for c in [
+            "a && b",
+            "make 2>&1 | tail",
+            "cmd &> log",
+            "x >&2",
+            "grep '&' f",
+        ] {
             assert!(!detaches(c), "{c}");
         }
     }

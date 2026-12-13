@@ -29,7 +29,10 @@ impl App {
     pub fn history_report(&self) -> String {
         let h = &self.config.history;
         let screen = if h.scrollback == 0 {
-            format!("{} entries (all kept: [history] scrollback = 0)", self.messages.len())
+            format!(
+                "{} entries (all kept: [history] scrollback = 0)",
+                self.messages.len()
+            )
         } else {
             format!(
                 "{} entries, the last {} kept; {} moved to the transcript log so far",

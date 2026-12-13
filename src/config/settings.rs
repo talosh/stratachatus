@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub history: HistoryConfig,
+    #[serde(default)]
+    pub thinking: ThinkingConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -443,6 +445,31 @@ pub struct HistoryConfig {
     pub cache_keep_days: u64,
 }
 
+/// `[thinking]`: cutting thinking that goes in circles (see `loop_guard`).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct ThinkingConfig {
+    /// Cut a reply whose thinking repeats the same lines over and over, and
+    /// ask the model to act.
+    pub loop_guard: bool,
+    /// Cut thinking longer than this many characters in one reply the same
+    /// way (about 4 per token; 0 = no limit). The server's own limit
+    /// (`/think budget`) ends thinking more gently where it is supported.
+    pub max_chars: usize,
+    /// Cuts in one turn before it is stopped instead.
+    pub max_cuts: u32,
+}
+
+impl Default for ThinkingConfig {
+    fn default() -> Self {
+        Self {
+            loop_guard: true,
+            max_chars: 50_000,
+            max_cuts: 2,
+        }
+    }
+}
+
 impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
@@ -550,6 +577,7 @@ impl Default for AppConfig {
             research: ResearchConfig::default(),
             tools: ToolsConfig::default(),
             history: HistoryConfig::default(),
+            thinking: ThinkingConfig::default(),
         }
     }
 }

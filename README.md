@@ -525,6 +525,33 @@ Reasoning streamed in `reasoning_content` (strata, llama.cpp, vLLM) or
 and sent back in `reasoning_content`, so templates that keep reasoning across
 tool-loop steps see it. Inline `<think>` tags keep working as before.
 
+**Thinking that goes in circles** is cut while it streams. Two kinds were
+seen in chats that run for months:
+
+- *Loops*: the model means to act but only says so, over and over ("OK." /
+  "Let me do it." / "I'll call the shell tool."), sometimes for 100k
+  characters. When at most 20 of the last 40 lines differ (compared without
+  case and punctuation) for 2,000 characters, the reply is cut. Shorter
+  stutters, which models often get out of by themselves, are left alone.
+- *Too long*: thinking past `max_chars` in one reply.
+
+The cut reply's thinking stays on screen but not in the conversation; the
+model is sent a note that quotes the repeated lines (or the end of its
+thinking) and tells it to act now, and the request starts again; in
+continuous operation the note names the cycle. After `max_cuts` cuts in a
+row the turn ends as failed (the loop's next cycle follows after its error
+pause). Subagents are cut the same way. `/think` shows the settings.
+
+```toml
+[thinking]
+loop_guard = true   # cut loops
+max_chars = 50000   # cut thinking longer than this (about 4 per token; 0 = no limit)
+max_cuts = 2        # cuts in a row before the turn stops
+```
+
+Where the server supports it, `/think budget <tokens>` ends long thinking
+more gently: the server closes it and the model answers with what it has.
+
 Start-up defaults: `[defaults] reasoning_effort = "medium"` and
 `reasoning_budget_tokens = 4096`. On Qwen-style templates the level is written
 into the prompt, so changing it makes the next request re-read the context once

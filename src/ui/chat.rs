@@ -602,10 +602,7 @@ fn entry_lines(
                 let spans: Vec<Span> = row
                     .iter()
                     .map(|(text, tint)| {
-                        Span::styled(
-                            text.clone(),
-                            Style::default().fg(super::tint(theme, *tint)),
-                        )
+                        Span::styled(text.clone(), Style::default().fg(super::tint(theme, *tint)))
                     })
                     .collect();
                 lines.push(Line::from(spans));
@@ -1137,7 +1134,8 @@ mod tests {
                 "word ".repeat(i % 30)
             )));
             if i % 7 == 0 {
-                app.messages.push(ChatEntry::System(format!("note {i}\nsecond line")));
+                app.messages
+                    .push(ChatEntry::System(format!("note {i}\nsecond line")));
             }
         }
         app.messages.push(ChatEntry::ToolCall {
@@ -1154,7 +1152,12 @@ mod tests {
         for top in [0, 1, 7, max / 3, max / 2 + 1, max - 1, max] {
             app.scroll_top = Some(top);
             let shown = render(&app, 70, 20);
-            let rows: String = shown.lines().skip(1).take(18).map(|l| format!("{l}\n")).collect();
+            let rows: String = shown
+                .lines()
+                .skip(1)
+                .take(18)
+                .map(|l| format!("{l}\n"))
+                .collect();
             assert_eq!(rows, render_whole(&app, 70, 20, top), "at {top}");
         }
         app.scroll_top = Some(0);

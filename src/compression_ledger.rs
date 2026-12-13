@@ -900,7 +900,11 @@ mod tests {
         assert!(l.records.is_empty());
         h.push(compact::user("b".repeat(9000)));
         l.plan(&h, &[false, true]);
-        assert!(l.records.keys().all(|id| *id > full), "{:?}", l.records.keys());
+        assert!(
+            l.records.keys().all(|id| *id > full),
+            "{:?}",
+            l.records.keys()
+        );
     }
 
     #[test]

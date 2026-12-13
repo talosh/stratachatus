@@ -599,7 +599,11 @@ mod tests {
         assert!(!mgr.tasks.contains_key("t0") && mgr.tasks.contains_key("t39"));
         assert_eq!(mgr.tasks["t39"].output_chunks.len(), 100);
         assert_eq!(mgr.tasks["t39"].output_chunks[0], "c50");
-        assert_eq!(mgr.drain_completed().len(), 40, "every result still goes to the model");
+        assert_eq!(
+            mgr.drain_completed().len(),
+            40,
+            "every result still goes to the model"
+        );
     }
 
     #[test]

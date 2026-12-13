@@ -247,7 +247,10 @@ fn backup(store: &Store, policy: &Policy) -> Result<Option<PathBuf>, MemoryError
         return Err(e.into());
     }
     let all = backups(dir);
-    for (old, _) in all.iter().take(all.len().saturating_sub(policy.backup_keep)) {
+    for (old, _) in all
+        .iter()
+        .take(all.len().saturating_sub(policy.backup_keep))
+    {
         let _ = fs::remove_file(old);
     }
     Ok(Some(target))
@@ -290,8 +293,11 @@ mod tests {
                 params![old, old],
             )
             .unwrap();
-            g.execute("INSERT INTO sessions(id, started_at) VALUES (2, ?)", params![old])
-                .unwrap();
+            g.execute(
+                "INSERT INTO sessions(id, started_at) VALUES (2, ?)",
+                params![old],
+            )
+            .unwrap();
             for (id, session, at) in [(1, 1, old), (2, 1, old), (3, 2, old), (4, 2, now())] {
                 g.execute(
                     "INSERT INTO chunks(id, session_id, seq, role, content, token_count, created_at)
@@ -321,7 +327,11 @@ mod tests {
     }
 
     fn count(s: &Store, sql: &str) -> i64 {
-        s.conn().lock().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+        s.conn()
+            .lock()
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -332,24 +342,50 @@ mod tests {
         let r = maintain(&s, &policy(d.path()), Some(&mut log)).unwrap();
         assert_eq!((r.passages, r.sessions, r.memories), (3, 1, 0));
         assert_eq!(count(&s, "SELECT count(*) FROM chunks"), 1);
-        assert_eq!(count(&s, "SELECT count(*) FROM chunk_vectors"), 1, "vectors go along");
         assert_eq!(
-            count(&s, "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH 'passage'"),
+            count(&s, "SELECT count(*) FROM chunk_vectors"),
+            1,
+            "vectors go along"
+        );
+        assert_eq!(
+            count(
+                &s,
+                "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH 'passage'"
+            ),
             1,
             "and search entries"
         );
-        assert_eq!(count(&s, "SELECT count(*) FROM sessions"), 1, "the current one stays");
-        assert_eq!(count(&s, "SELECT count(*) FROM meta WHERE k GLOB 'extracted_seq:*'"), 0);
-        assert_eq!(count(&s, "SELECT count(*) FROM memories"), 1, "memory_keep_days = 0");
+        assert_eq!(
+            count(&s, "SELECT count(*) FROM sessions"),
+            1,
+            "the current one stays"
+        );
+        assert_eq!(
+            count(
+                &s,
+                "SELECT count(*) FROM meta WHERE k GLOB 'extracted_seq:*'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(&s, "SELECT count(*) FROM memories"),
+            1,
+            "memory_keep_days = 0"
+        );
 
         // The log has them.
-        let f = fs::read_dir(d.path().join("log")).unwrap().next().unwrap().unwrap();
-        let text = String::from_utf8(
-            zstd::stream::decode_all(fs::File::open(f.path()).unwrap()).unwrap(),
-        )
-        .unwrap();
-        let lines: Vec<serde_json::Value> =
-            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let f = fs::read_dir(d.path().join("log"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let text =
+            String::from_utf8(zstd::stream::decode_all(fs::File::open(f.path()).unwrap()).unwrap())
+                .unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0]["kind"], "memory");
         assert_eq!(lines[0]["data"]["table"], "passage");
