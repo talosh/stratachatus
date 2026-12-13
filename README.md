@@ -16,7 +16,7 @@ Reasoning [-] ─
   │ I'll use the list_files tool to see what's there.
   └──────────
 
-⚙ list_files {"path":"."} ✓ allowed
+⚙ list_files {"path":"."} √ allowed
 Cargo.toml  src/  tests/  README.md
 
 gemma4:latest: You have 4 entries in the current directory: Cargo.toml, src/,
@@ -24,7 +24,7 @@ tests/, and README.md.
 
 you: Create a hello world at /tmp/hello.rs
 
-⚙ write_file {"path":"/tmp/hello.rs","content":"fn main() ..."} ✓ allowed
+⚙ write_file {"path":"/tmp/hello.rs","content":"fn main() ..."} √ allowed
 Wrote 42 bytes to /tmp/hello.rs
 
 gemma4:latest: Done — wrote a hello world program to /tmp/hello.rs.

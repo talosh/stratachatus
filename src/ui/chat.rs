@@ -551,9 +551,10 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 status,
             } => {
                 let (symbol, color) = match status.as_str() {
-                    "allowed" | "ok" => ("✓", theme.tool_ok),
+                    // Success is the usual case: quiet. A refusal stands out.
+                    "allowed" | "ok" => ("√", theme.muted),
                     "denied" => ("✗", theme.tool_denied),
-                    _ => ("⏳", theme.muted),
+                    _ => ("…", theme.muted),
                 };
                 lines.push(Line::from(vec![
                     Span::styled(format!("⚙ {name} "), Style::default().fg(theme.tool_name)),

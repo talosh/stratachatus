@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.22] - 2026-12-13
+
+### Changed
+
+- A tool call that ran is marked with a muted `√` instead of a green `✓`,
+  and so are done tasks in `/tasks`. A pending call shows a muted `…`
+  instead of `⏳`. Denied calls keep the red `✗`.
+
 ## [0.5.21] - 2026-12-13
 
 ### Fixed

@@ -261,7 +261,7 @@ impl App {
         let mut report = format!("Tasks ({done}/{} done)", self.todo_items.len());
         for (index, task) in self.todo_items.iter().enumerate() {
             let marker = match (task.done, current == Some(index)) {
-                (true, _) => '✓',
+                (true, _) => '√',
                 (false, true) => '▸',
                 (false, false) => '·',
             };
@@ -380,7 +380,7 @@ mod tests {
         app.press_enter();
         assert_eq!(
             last(&app),
-            "Tasks (1/3 done)\n  ✓ 1. Read config\n  ▸ 2. Fix parser\n  · 3. Update docs"
+            "Tasks (1/3 done)\n  √ 1. Read config\n  ▸ 2. Fix parser\n  · 3. Update docs"
         );
     }
 

@@ -99,7 +99,7 @@ mod tests {
 
         for (text, expected) in [
             ("●", theme.tool_ok),
-            ("✓", theme.tool_ok),
+            ("√", theme.muted),
             ("Online", Color::Reset),
             ("allowed", Color::Reset),
             ("Tasks 1/1 done", Color::Reset),
