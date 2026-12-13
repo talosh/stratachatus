@@ -316,7 +316,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/always [pattern]`, `/allow`, `/deny` | Answer a permission prompt (see Tools) |
 | `/rules [remove N]` | What is always allowed in this folder; remove a rule |
 | `/help [command]` | Show all commands, or one |
-| `/exit` | Quit (runs extraction if enabled) |
+| `/exit`, `/quit` | Quit (runs extraction if enabled) |
 
 Skills are invoked by name: `/review`, `/explain`, etc.
 

@@ -951,10 +951,26 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let mut at = 0;
     for (part, rows) in segments {
         if rows > 0 && at + rows > top && at < end {
+            let mut rest = part.iter();
             if shown.is_empty() {
-                offset = top - at;
+                // Whole lines above the view are left out, so the offset
+                // stays within one line: the paragraph counts rows in u16,
+                // and past 65535 its drawing wraps around to nothing (a
+                // blank chat once it grew that tall).
+                let mut skip = top - at;
+                for line in rest.by_ref() {
+                    let r = rows_of(std::slice::from_ref(line), area.width);
+                    if r > skip {
+                        offset = skip;
+                        shown.push(line.clone());
+                        break;
+                    }
+                    skip -= r;
+                }
             }
-            shown.extend(part.iter().cloned());
+            shown.extend(rest.cloned());
+            // Every line takes a row at least: no more can be in view.
+            shown.truncate(offset + visible_height);
         }
         at += rows;
         if at >= end {
@@ -1154,6 +1170,32 @@ mod tests {
         let out = render(&app, 40, 20);
         assert!(out.contains("\u{2699} shell \u{2713} allowed"), "{out}");
         assert!(app.chat_max_scroll.get() > max, "more rows when narrower");
+    }
+
+    /// After 6 hours a chat was over 65535 rows tall and went blank: the
+    /// paragraph's u16 row count wrapped around.
+    #[tokio::test]
+    async fn a_chat_taller_than_u16_rows_still_shows() {
+        let mut app = test_app();
+        for i in 0..900 {
+            let body: String = (0..99).map(|j| format!("entry {i} line {j}\n")).collect();
+            app.messages.push(ChatEntry::System(body));
+        }
+        // One entry taller than u16 on its own, too.
+        let tall: String = (0..70_000).map(|j| format!("tall line {j}\n")).collect();
+        app.messages.push(ChatEntry::System(tall));
+        app.messages.push(ChatEntry::User("the latest".into()));
+        let out = render(&app, 80, 20);
+        assert!(out.contains("you: the latest"), "{out}");
+        assert!(app.chat_max_scroll.get() > 150_000);
+        // Inside the tall entry, past row 65535 of it.
+        app.scroll_top = Some(90_000 + 68_000);
+        let out = render(&app, 80, 20);
+        assert!(out.contains("tall line 68000"), "{out}");
+        // Between entries, past row 65535 of the chat.
+        app.scroll_top = Some(70_000);
+        let out = render(&app, 80, 20);
+        assert!(out.contains("entry 700 line 0"), "{out}");
     }
 
     #[tokio::test]

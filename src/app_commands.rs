@@ -79,10 +79,11 @@ const COMMANDS: &[Command] = &[
     ),
     c("/init", "", "write an AGENTS.md for this folder"),
     c("/exit", "", "quit"),
+    c("/quit", "", "quit (same as /exit)"),
 ];
 
 /// Not run from a half-typed name, only filled in: the next Enter runs it.
-const CONFIRM: &[&str] = &["/clear", "/exit"];
+const CONFIRM: &[&str] = &["/clear", "/exit", "/quit"];
 
 /// One line of the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,6 +437,12 @@ mod tests {
         type_in(&mut app, "/forg");
         app.press_enter();
         assert_eq!(app.input_buffer, "/forget ");
+        let mut app = self::app();
+        type_in(&mut app, "/qu");
+        app.press_enter();
+        assert!(!app.should_quit && app.input_buffer == "/quit");
+        app.press_enter();
+        assert!(app.should_quit);
     }
 
     #[test]

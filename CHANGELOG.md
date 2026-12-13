@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.31] - 2026-12-13
+
+### Fixed
+
+- The chat no longer goes blank once it is very tall. ratatui's paragraph
+  counts rows in a u16; when a chat passed about 65,500 rows (6 hours of
+  continuous operation with reasoning shown), that count wrapped around
+  and nothing was drawn while the model kept working. Since 0.5.30 the
+  paragraph gets only what is in view; now whole lines above the view are
+  left out too, so even one entry taller than 65,535 rows scrolls.
+
+### Added
+
+- `/quit`, the same as `/exit`, in the command menu (it already worked
+  when typed out); like `/exit` it is only filled in from a half-typed name.
+
 ## [0.5.30] - 2026-12-13
 
 ### Fixed
