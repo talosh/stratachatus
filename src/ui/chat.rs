@@ -552,7 +552,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             } => {
                 let (symbol, color) = match status.as_str() {
                     // Success is the usual case: quiet. A refusal stands out.
-                    "allowed" | "ok" => ("√", theme.muted),
+                    "allowed" | "ok" => ("✓", theme.muted),
                     "denied" => ("✗", theme.tool_denied),
                     _ => ("…", theme.muted),
                 };

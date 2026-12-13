@@ -21,7 +21,7 @@ impl App {
     }
 
     fn scheduled_shown(e: &Entry) -> ChatEntry {
-        ChatEntry::User(format!("⏰ {}\n{}", e.name, e.body))
+        ChatEntry::User(format!("◷ {}\n{}", e.name, e.body))
     }
 
     /// Re-read edited files. Messages already waiting follow the edit: new
