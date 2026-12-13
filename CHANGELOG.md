@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.25] - 2026-12-13
+
+### Added
+
+- Continuous operation: a `SCHEDULE.md` entry with `when: continuous` is sent
+  again whenever the model has finished, after `pause` (default 30s), so it
+  keeps working toward a standing objective. Your messages, scheduled
+  messages and finished background tasks go first, and it waits while you
+  type. Turns without a tool call back off up to 30 minutes, failed requests
+  are retried 1, 2, 4… minutes later, and `max` (default 30 per hour) caps
+  the cycles. Compression in progress gets up to 3 minutes to finish.
+- `next_cycle(minutes, reason)`: the model waits when nothing useful can be
+  done (offered only while the loop runs).
+- Ctrl+C or `/schedule stop` holds the loop; `/schedule start` goes on.
+- A heartbeat file in `~/.local/state/chatus/heartbeat/` (thinking, tool,
+  delegated, compressing, waiting, held, paused, error, stalled, idle,
+  stopped) for other programs to watch. It is also a lock, so one chatus per
+  project runs the loop. After a crash, the first cycle tells the model what
+  was going on, so half-done work is checked before it is repeated.
+- The header shows the cycle and the loop's state.
+
 ## [0.5.24] - 2026-12-13
 
 ### Changed

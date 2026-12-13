@@ -24,7 +24,7 @@ pub enum Decision {
 }
 
 /// Tools that never need approval.
-pub const ALWAYS_ALLOWED: [&str; 12] = [
+pub const ALWAYS_ALLOWED: [&str; 13] = [
     "read_file",
     "list_files",
     "grep",
@@ -37,6 +37,7 @@ pub const ALWAYS_ALLOWED: [&str; 12] = [
     "bg_status",
     "bg_cancel",
     "subagent",
+    "next_cycle",
 ];
 
 pub struct Policy<'a> {

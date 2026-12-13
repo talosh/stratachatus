@@ -7,6 +7,7 @@ mod app_prompt_view;
 mod app_schedule;
 mod app_skills;
 mod app_tools;
+mod autonomy;
 mod background_extract;
 #[cfg(test)]
 mod bench_context;
@@ -310,6 +311,12 @@ async fn main() -> Result<()> {
             app.messages.push(app::ChatEntry::System(note));
         }
         app.scheduler = Some(sched);
+        // Continuous operation, if SCHEDULE.md has it: before the prefill,
+        // since it adds the next_cycle tool.
+        app.auto.path = dirs::state_dir()
+            .or_else(dirs::cache_dir)
+            .map(|d| autonomy::heartbeat_path(&d, &project_dir));
+        app.auto_follow_schedule();
     }
     // Tool list and system messages are final now: prefill them while the
     // user types the first message ([context] warm_on_start).
@@ -495,6 +502,26 @@ async fn main() -> Result<()> {
                 AppEvent::Turn { event, .. } => *event,
                 other => other,
             };
+            match event {
+                AppEvent::Turn { .. } => {} // unwrapped above
+                AppEvent::Key(_) | AppEvent::Paste(_) | AppEvent::Scroll(_) => {
+                    app.auto.human = std::time::Instant::now();
+                }
+                AppEvent::Resize
+                | AppEvent::IdleTick
+                | AppEvent::BackgroundTaskPoll
+                | AppEvent::HealthCheck(_)
+                | AppEvent::ModelsLoaded(_)
+                | AppEvent::ContextLimit { .. }
+                | AppEvent::MemoryStatus { .. }
+                | AppEvent::MemoryExtractionDone { .. }
+                | AppEvent::McpConnected { .. }
+                | AppEvent::McpError { .. }
+                | AppEvent::Error(_) => {}
+                // Stream, tool, subagent, compression and background events:
+                // the work is moving (see the heartbeat's "stalled").
+                _ => app.auto.progress = std::time::Instant::now(),
+            }
             match event {
                 AppEvent::Turn { .. } => {} // unwrapped above
                 AppEvent::StreamFailed(id, e) if id == app.request_seq => {
@@ -796,6 +823,7 @@ async fn main() -> Result<()> {
 
         if app.should_quit {
             app.save_chat_on_quit();
+            app.auto_shutdown();
             break;
         }
         if event_rx.is_empty() {

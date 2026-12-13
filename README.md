@@ -309,7 +309,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
-| `/schedule [run NAME\|pause\|resume\|reload]` | Scheduled messages from `SCHEDULE.md` |
+| `/schedule [run NAME\|pause\|resume\|stop\|start\|reload]` | Scheduled messages and continuous operation from `SCHEDULE.md` |
 | `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens, last speed |
 | `/stop` | Stop the model and its tools (or a compaction) |
 | `/always [pattern]`, `/allow`, `/deny` | Answer a permission prompt (see Tools) |
@@ -593,7 +593,7 @@ Re-read the todo list and say in one line whether you are on track.
 
 | Key | Values |
 |---|---|
-| `when` | cron `minute hour day month weekday` in local time (`*`, `1-5`, `1,15`, `*/10`, `mon`..`sun`, `jan`..`dec`, `@hourly` `@daily` `@weekly` `@monthly`), or `every 30m` / `every 2h` / `every 1d`, `at 14:30` (daily), `at 2026-12-01 09:00` (once) |
+| `when` | cron `minute hour day month weekday` in local time (`*`, `1-5`, `1,15`, `*/10`, `mon`..`sun`, `jan`..`dec`, `@hourly` `@daily` `@weekly` `@monthly`), or `every 30m` / `every 2h` / `every 1d`, `at 14:30` (daily), `at 2026-12-01 09:00` (once), or `continuous` (below) |
 | `mode` | `queue` (default): sent when the model is idle and the input line is empty. `interrupt`: sent right away when idle; while the model is working, it goes into the very next request, after the current tool results, instead of waiting for the task to finish |
 | `missed` | `skip` (default) or `once`: a run missed while chatus was not running is sent once at startup |
 | `enabled` | `true` (default) / `false` |
@@ -606,6 +606,64 @@ if removed or disabled. Last runs are kept in `~/.local/state/chatus/schedule-st
 
 `/schedule` lists entries with next and last run; `/schedule run NAME` sends
 one now; `/schedule pause` / `resume`; `/schedule reload`.
+
+#### Continuous operation
+
+An entry with `when: continuous` keeps the model working: whenever it has
+finished, it gets the entry's message again after a pause, instead of
+waiting for you.
+
+```markdown
+## Autonomous operation
+- when: continuous
+- pause: 30s
+- max: 30 per hour
+
+Review your current operational state, select the next highest-value
+activity and continue pursuing your permanent objective.
+```
+
+| Key | Values |
+|---|---|
+| `pause` | time between cycles: `30s` (default), `2m`, `1h`; at least `10s` |
+| `max` | cycles per hour: `30` (default), `0` for no limit |
+
+Anything that needs the model goes first: your messages, scheduled messages
+and finished background tasks start turns of their own. The next cycle
+starts when all of these are true:
+
+- the model is idle, the input line is empty and no key was pressed for a
+  minute;
+- the pause has passed. It doubles after each turn that called no tool (up
+  to 30 minutes), grows after a failed request (1, 2, 4… minutes) and is 2
+  minutes after a message of yours;
+- fewer than `max` cycles started in the last hour;
+- no context compression is running (it gets up to 3 minutes to finish).
+
+The model sees `[Continuous operation "NAME" · cycle N]`, the message, any
+running background tasks ("do not start them again") and how the last cycle
+failed, if it did. It can call `next_cycle(minutes, reason)` (1–720) to wait
+when nothing useful can be done; a scheduled message, you or a finished
+background task can still start a turn sooner. The chat is saved before each
+cycle. The header shows the cycle and what is going on, e.g. `↻ cycle 14 ·
+waiting · next cycle 14:32:10 (pause)`.
+
+Ctrl+C holds the loop, as does `/schedule stop`; `/schedule start` goes on at
+once, and `/schedule pause` stops it with the other messages. The first cycle
+comes a minute after chatus starts, so `chatus -c` picks the loop up again
+after a restart.
+
+A heartbeat file, `~/.local/state/chatus/heartbeat/<project path>.json`, says
+what this chatus is doing: `thinking`, `tool`, `delegated` (subagents,
+background tasks), `compressing`, `waiting` (with `next_cycle_at` and any
+`wait_reason`), `held`, `paused`, `error` (`last_error`), `stalled` (busy, no
+stream, tool or compression event for 10 minutes), `idle` or `stopped` (on
+exit). It is rewritten every 10 s (`updated_at`): an older one means chatus is
+gone. It is also a lock. While a chatus whose heartbeat is current runs the
+loop, a second one in the same project leaves the loop alone. After a crash,
+the next chatus tells the model what the last heartbeat showed, so work that
+may have been half done is checked before it is repeated. A `next_cycle` wait
+carries over a restart, and so does a hold.
 
 ### System prompt
 

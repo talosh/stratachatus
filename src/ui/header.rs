@@ -77,6 +77,14 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         ));
     }
 
+    // Continuous operation: cycle and what it is doing.
+    if let Some((text, tint)) = app.auto_header() {
+        line1_spans.push(Span::styled(
+            format!("  {text}"),
+            Style::default().fg(super::tint(theme, tint)),
+        ));
+    }
+
     let line1 = Line::from(line1_spans);
 
     // Line 2: context window usage, last turn and its speed

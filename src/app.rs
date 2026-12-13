@@ -106,6 +106,8 @@ pub struct App {
     pub schedule_queue: Vec<crate::schedule::Entry>,
     /// Due `interrupt` messages for the next request.
     pub schedule_inject: Vec<crate::schedule::Entry>,
+    /// The continuous operation loop (`when: continuous` in SCHEDULE.md).
+    pub auto: crate::autonomy::Autonomy,
     /// A warm-up request is in flight.
     pub warming: bool,
     /// The prefix changed while a warm-up was in flight.
@@ -448,6 +450,7 @@ impl App {
             scheduler: None,
             schedule_queue: Vec::new(),
             schedule_inject: Vec::new(),
+            auto: Default::default(),
             warming: false,
             warm_again: false,
             mcp_always_loaded: Default::default(),
@@ -716,6 +719,9 @@ impl App {
     pub fn send_user_text(&mut self, input: String, shown: ChatEntry) {
         self.preempt_maintenance();
         self.last_activity = std::time::Instant::now();
+        let origin = self.auto.next_origin.take();
+        self.auto
+            .turn_started(origin.unwrap_or(crate::autonomy::Origin::Human));
         if self.memory_session_id.is_none()
             && let Some(ref svc) = self.memory
         {
@@ -957,7 +963,9 @@ impl App {
             }
             "/schedule" => {
                 let text = self.handle_schedule_command(arg);
-                self.messages.push(ChatEntry::System(text));
+                if !text.is_empty() {
+                    self.messages.push(ChatEntry::System(text));
+                }
             }
             "/system" => {
                 let text = self.handle_system_command(arg);
@@ -1407,9 +1415,11 @@ impl App {
         self.stop_turn();
         self.unqueue_input();
         self.messages.push(ChatEntry::System("Stopped.".into()));
+        self.auto_hold("Ctrl+C");
     }
 
     pub fn handle_stream_failed(&mut self, error: String) {
+        self.auto.failed(&error);
         self.stop_turn();
         self.unqueue_input();
         self.messages
@@ -1521,6 +1531,7 @@ impl App {
 
     /// Called after every event: once idle, send what has been waiting.
     pub fn on_idle(&mut self) {
+        self.auto_observe();
         if !self.idle() || self.should_quit {
             return;
         }
@@ -1867,6 +1878,9 @@ impl App {
         self.compacted_since_reply = false;
 
         self.turn_busy = !tool_calls.is_empty();
+        let waits = |t: &&ToolCall| t.function.name == crate::autonomy::NEXT_CYCLE;
+        self.auto
+            .count_tools(tool_calls.len() - tool_calls.iter().filter(waits).count());
         if !tool_calls.is_empty() {
             self.pending_tool_calls = tool_calls;
             self.process_next_tool_call();
