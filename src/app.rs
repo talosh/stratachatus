@@ -82,6 +82,17 @@ pub struct App {
     pub scroll_top: Option<usize>,
     /// Set by the renderer: the largest useful scroll_top and the log height.
     pub chat_max_scroll: std::cell::Cell<usize>,
+    /// Laid-out chat entries, kept between frames.
+    pub render_cache: std::cell::RefCell<crate::ui::chat::RenderCache>,
+    /// Entries moved from the screen to the transcript log.
+    pub scrollback_dropped: u64,
+    /// Where they go (None: not kept, as in tests or with `[history] log = false`).
+    pub transcript: Option<crate::transcript::Transcript>,
+    /// A transcript write failed; said once.
+    pub transcript_failed: bool,
+    /// The ledger revision last pruned.
+    pub ledger_pruned_at: Option<u64>,
+    pub last_housekeeping: Option<std::time::Instant>,
     pub chat_view_height: std::cell::Cell<usize>,
     /// Mouse capture on (wheel scrolls the log); /mouse toggles it.
     pub mouse_scroll: bool,
@@ -224,7 +235,7 @@ pub struct App {
 }
 
 /// Theme color roles for `ChatEntry::Styled`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Tint {
     Fg,
     Muted,
@@ -237,7 +248,7 @@ pub enum Tint {
     Border,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ChatEntry {
     /// Pre-styled lines of (text, color) spans, e.g. the /context grid.
     Styled(Vec<Vec<(String, Tint)>>),
@@ -434,6 +445,12 @@ impl App {
             show_prompt: config.defaults.show_prompt,
             scroll_top: None,
             chat_max_scroll: Default::default(),
+            render_cache: Default::default(),
+            scrollback_dropped: 0,
+            transcript: None,
+            transcript_failed: false,
+            ledger_pruned_at: None,
+            last_housekeeping: None,
             chat_view_height: Default::default(),
             mouse_scroll: config.defaults.mouse_scroll,
             config,
@@ -884,7 +901,10 @@ impl App {
             }
             "/clear" => {
                 self.stop_turn();
+                // All of the old chat on disk before the new one starts.
+                self.flush_chat();
                 self.save_chat();
+                self.flush_chat();
                 self.queued_input.clear();
                 self.steer_input.clear();
                 self.btw = None; // it was about the old conversation
@@ -997,6 +1017,10 @@ impl App {
             "/context" => {
                 let report = self.context_report();
                 self.messages.push(ChatEntry::Styled(report));
+            }
+            "/history" => {
+                let text = self.history_report();
+                self.messages.push(ChatEntry::System(text));
             }
             "/compact" => {
                 self.start_compaction(

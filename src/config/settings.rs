@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub tools: ToolsConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub history: HistoryConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -389,6 +391,44 @@ pub struct ContextConfig {
     pub summary_thinking: bool,
 }
 
+/// `[history]`: how much of a chat stays on screen and in its save, and
+/// the compressed transcript log that keeps the rest. Built for chats that
+/// run for months.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct HistoryConfig {
+    /// Chat entries kept on screen and in the saved chat; older ones move
+    /// to the transcript log. 0 = keep all (not for long runs).
+    pub scrollback: usize,
+    /// Write entries that leave the screen, and compression history the
+    /// ledger lets go, to `<state dir>/chatus/logs/<folder>/*.jsonl.zst`.
+    pub log: bool,
+    /// Start a new log file once the current one is this large (MiB,
+    /// compressed).
+    pub log_rotate_mb: u64,
+    /// Delete log files older than this many days (0 = by size only).
+    pub log_keep_days: u64,
+    /// Keep at most this much log per folder (MiB, compressed; 0 = by age
+    /// only). The oldest files go first.
+    pub log_max_mb: u64,
+    /// Delete saved tool outputs, fetched pages and research files older
+    /// than this many days (0 = keep).
+    pub cache_keep_days: u64,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            scrollback: 1000,
+            log: true,
+            log_rotate_mb: 16,
+            log_keep_days: 180,
+            log_max_mb: 2048,
+            cache_keep_days: 30,
+        }
+    }
+}
+
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
@@ -482,6 +522,7 @@ impl Default for AppConfig {
             skills: SkillsConfig::default(),
             research: ResearchConfig::default(),
             tools: ToolsConfig::default(),
+            history: HistoryConfig::default(),
         }
     }
 }

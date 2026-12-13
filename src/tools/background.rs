@@ -201,6 +201,9 @@ pub struct CompletedTaskResult {
     pub elapsed: Duration,
 }
 
+/// Finished tasks kept for bg_status.
+const KEEP_FINISHED: usize = 32;
+
 pub struct BackgroundTaskManager {
     tasks: HashMap<String, BackgroundTask>,
     completed_queue: VecDeque<CompletedTaskResult>,
@@ -286,6 +289,10 @@ impl BackgroundTaskManager {
             task.abort_tx = None;
 
             let elapsed = task.finished_at.unwrap().duration_since(task.started_at);
+            // Only the last 100 are ever shown again.
+            let keep_from = task.output_chunks.len().saturating_sub(100);
+            task.output_chunks.drain(..keep_from);
+            task.output_chunks.shrink_to_fit();
 
             self.completed_queue.push_back(CompletedTaskResult {
                 label: task.label.clone(),
@@ -294,6 +301,26 @@ impl BackgroundTaskManager {
                 success,
                 elapsed,
             });
+            self.forget_old();
+        }
+    }
+
+    /// A chat that runs for months starts many tasks: keep the newest
+    /// finished ones for bg_status. Their results have gone to the model
+    /// (the completed queue holds its own copy).
+    fn forget_old(&mut self) {
+        let mut done: Vec<(Instant, String)> = self
+            .tasks
+            .values()
+            .filter(|t| t.status != BackgroundTaskStatus::Running)
+            .map(|t| (t.finished_at.unwrap_or(t.started_at), t.label.clone()))
+            .collect();
+        if done.len() <= KEEP_FINISHED {
+            return;
+        }
+        done.sort();
+        for (_, label) in &done[..done.len() - KEEP_FINISHED] {
+            self.tasks.remove(label);
         }
     }
 
@@ -555,6 +582,24 @@ mod tests {
 
         let _status = mgr.status_one("build").unwrap();
         assert!(mgr.tasks.get("build").unwrap().acknowledged);
+    }
+
+    #[test]
+    fn finished_tasks_are_kept_to_the_newest_and_their_last_output() {
+        let mut mgr = BackgroundTaskManager::new();
+        for i in 0..40 {
+            let label = format!("t{i}");
+            mgr.insert(make_task(&label)).unwrap();
+            for c in 0..150 {
+                mgr.append_output(&label, format!("c{c}"));
+            }
+            mgr.complete(&label, "done".into(), true);
+        }
+        assert_eq!(mgr.tasks.len(), KEEP_FINISHED);
+        assert!(!mgr.tasks.contains_key("t0") && mgr.tasks.contains_key("t39"));
+        assert_eq!(mgr.tasks["t39"].output_chunks.len(), 100);
+        assert_eq!(mgr.tasks["t39"].output_chunks[0], "c50");
+        assert_eq!(mgr.drain_completed().len(), 40, "every result still goes to the model");
     }
 
     #[test]

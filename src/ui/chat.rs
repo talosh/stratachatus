@@ -464,43 +464,265 @@ fn get_collapsed_preview(content: &str, max_len: usize) -> String {
 }
 
 #[cfg(not(tarpaulin_include))]
+/// The lines of one chat entry. `live`: a subagent's reasoning still
+/// arriving. Owned, so they can be kept between frames (see [`RenderCache`]).
+fn entry_lines(
+    app: &App,
+    theme: &Theme,
+    entry: &ChatEntry,
+    live: bool,
+    area: Rect,
+) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let lines = &mut out;
+    let width = area.width as usize;
+    let text_style = Style::default().fg(theme.fg);
+    match entry {
+        ChatEntry::Hidden(text) => {
+            if !app.show_prompt {
+                return out;
+            }
+            for l in text.lines() {
+                lines.push(Line::from(vec![
+                    Span::styled("⇢ ", Style::default().fg(theme.accent)),
+                    Span::styled(l.to_string(), Style::default().fg(theme.muted)),
+                ]));
+            }
+            lines.push(Line::raw(""));
+        }
+        ChatEntry::User(text) => {
+            labelled_block(
+                lines,
+                Span::styled("you: ", Style::default().fg(theme.user_text)),
+                text,
+                Style::default().fg(theme.fg),
+                area.width,
+            );
+            lines.push(Line::raw(""));
+        }
+        ChatEntry::Assistant(text) => {
+            labelled_block(
+                lines,
+                Span::styled(
+                    format!("{}: ", app.active_model),
+                    Style::default().fg(theme.assistant_text),
+                ),
+                text,
+                Style::default().fg(theme.fg),
+                area.width,
+            );
+            lines.push(Line::raw(""));
+        }
+        ChatEntry::ToolCall {
+            name,
+            command,
+            status,
+        } => {
+            let (symbol, color) = match status.as_str() {
+                // Success is the usual case: quiet. A refusal stands out.
+                "allowed" | "ok" => ("✓", theme.muted),
+                "denied" => ("✗", theme.tool_denied),
+                _ => ("…", theme.muted),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("⚙ {name} "), Style::default().fg(theme.tool_name)),
+                Span::styled(symbol, Style::default().fg(color)),
+                Span::styled(format!(" {status}"), text_style),
+            ]));
+            // Show a concise version of the command — for shell tools
+            // show just the command string, for file tools show path only,
+            // and truncate very long argument strings.
+            // While it waits for approval, all of it must be readable.
+            let display = if status == "pending" {
+                command.clone()
+            } else {
+                format_tool_command(name, command)
+            };
+            for cmd_line in display.lines() {
+                lines.extend(
+                    wrap_text(&format!("  {cmd_line}"), width)
+                        .into_iter()
+                        .map(|row| Line::from(Span::styled(row, text_style))),
+                );
+            }
+        }
+        ChatEntry::ToolOutput(text) => {
+            let output_lines: Vec<&str> = text.lines().collect();
+            let max_display = 30;
+            let truncated = output_lines.len() > max_display;
+            let display_lines = if truncated {
+                &output_lines[..max_display]
+            } else {
+                &output_lines[..]
+            };
+            for output_line in display_lines {
+                lines.extend(
+                    wrap_text(&format!("  {output_line}"), width)
+                        .into_iter()
+                        .map(|row| Line::from(Span::styled(row, text_style))),
+                );
+            }
+            if truncated {
+                lines.push(Line::from(Span::styled(
+                    format!("  ... ({} more lines)", output_lines.len() - max_display),
+                    Style::default()
+                        .fg(theme.muted)
+                        .add_modifier(Modifier::ITALIC),
+                )));
+            }
+            lines.push(Line::raw(""));
+        }
+        ChatEntry::Thinking { content, collapsed } => {
+            if !app.show_thinking {
+                return out;
+            }
+            thinking_block(
+                lines,
+                theme,
+                THINKING_HEADER,
+                content,
+                ThinkState::Done(*collapsed),
+                area.width,
+            );
+        }
+        ChatEntry::SubagentThinking { index, content } => {
+            if !app.show_thinking {
+                return out;
+            }
+            let state = if live {
+                ThinkState::Streaming
+            } else {
+                ThinkState::Done(false)
+            };
+            let title = format!("[agent-{index}] {THINKING_HEADER}");
+            thinking_block(lines, theme, &title, content, state, area.width);
+        }
+        ChatEntry::Styled(rows) => {
+            for row in rows {
+                let spans: Vec<Span> = row
+                    .iter()
+                    .map(|(text, tint)| {
+                        Span::styled(
+                            text.clone(),
+                            Style::default().fg(super::tint(theme, *tint)),
+                        )
+                    })
+                    .collect();
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::raw(""));
+        }
+        ChatEntry::System(text) => {
+            for line in text.lines() {
+                lines.push(Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default()
+                        .fg(theme.muted)
+                        .add_modifier(Modifier::ITALIC),
+                )));
+            }
+            lines.push(Line::raw(""));
+        }
+        ChatEntry::SubagentOutput { index, text } => {
+            labelled_block(
+                lines,
+                Span::styled(
+                    format!("[agent-{index}] "),
+                    Style::default().fg(theme.muted),
+                ),
+                text,
+                Style::default().fg(theme.fg),
+                area.width,
+            );
+        }
+    }
+    out
+}
+
+/// Wrapped lines of chat entries, kept between frames: a frame lays out only
+/// what is in view, so it costs the same however long the chat has run.
+/// Keyed by a hash of the entry (and of the view: width, what is shown).
+#[derive(Default)]
+pub struct RenderCache {
+    view: u64,
+    frame: u64,
+    blocks: std::collections::HashMap<u64, Laid>,
+}
+
+struct Laid {
+    lines: Vec<Line<'static>>,
+    rows: usize,
+    used: u64,
+}
+
+fn hash_of(x: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
+/// Screen rows of `lines` at `width`, wrapped as the chat wraps them.
+fn rows_of(lines: &[Line], width: u16) -> usize {
+    if lines.is_empty() || width == 0 {
+        return lines.len();
+    }
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
-    let mut lines: Vec<Line> = Vec::new();
+    // Above the entries: the prompt view, and where earlier entries went.
+    let mut head: Vec<Line> = Vec::new();
     let width = area.width as usize;
     let text_style = Style::default().fg(theme.fg);
 
     if app.show_prompt {
-        lines.push(Line::from(Span::styled(
+        head.push(Line::from(Span::styled(
             "━━ Prompt: what the model receives at the start of every request (/prompt or Alt+P to hide) ━━",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )));
         for sec in app.prompt_sections() {
-            lines.push(Line::from(Span::styled(
+            head.push(Line::from(Span::styled(
                 format!("── {} ──", sec.title),
                 Style::default()
                     .fg(theme.tool_name)
                     .add_modifier(Modifier::BOLD),
             )));
             if sec.body.trim().is_empty() {
-                lines.push(Line::from(Span::styled(
+                head.push(Line::from(Span::styled(
                     "(empty)",
                     Style::default().fg(theme.muted),
                 )));
             }
             for l in sec.body.lines() {
-                lines.push(Line::from(Span::styled(
+                head.push(Line::from(Span::styled(
                     l.to_string(),
                     Style::default().fg(theme.muted),
                 )));
             }
         }
-        lines.push(Line::from(Span::styled(
+        head.push(Line::from(Span::styled(
             "━━ end of prompt start; the conversation follows ━━",
             Style::default().fg(theme.accent),
         )));
-        lines.push(Line::raw(""));
+        head.push(Line::raw(""));
+    }
+    if app.scrollback_dropped > 0 {
+        head.push(Line::from(Span::styled(
+            format!(
+                "\u{22ef} {} earlier entries are in the transcript log ({})",
+                app.scrollback_dropped,
+                app.transcript_hint()
+            ),
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::ITALIC),
+        )));
+        head.push(Line::raw(""));
     }
 
     // Last log entry of each subagent: its reasoning block there is live.
@@ -513,172 +735,49 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         }
     }
 
+    // The entries, from the cache: only new or changed ones are laid out.
+    let mut cache = app.render_cache.borrow_mut();
+    let view = hash_of(&(
+        area.width,
+        app.show_thinking,
+        app.show_prompt,
+        &app.active_model,
+        format!("{theme:?}"),
+    ));
+    if cache.view != view {
+        cache.blocks.clear();
+        cache.view = view;
+    }
+    cache.frame += 1;
+    let frame = cache.frame;
+    let mut entries: Vec<(u64, usize)> = Vec::with_capacity(app.messages.len());
     for (pos, entry) in app.messages.iter().enumerate() {
-        match entry {
-            ChatEntry::Hidden(text) => {
-                if !app.show_prompt {
-                    continue;
-                }
-                for l in text.lines() {
-                    lines.push(Line::from(vec![
-                        Span::styled("⇢ ", Style::default().fg(theme.accent)),
-                        Span::styled(l.to_string(), Style::default().fg(theme.muted)),
-                    ]));
-                }
-                lines.push(Line::raw(""));
-            }
-            ChatEntry::User(text) => {
-                labelled_block(
-                    &mut lines,
-                    Span::styled("you: ", Style::default().fg(theme.user_text)),
-                    text,
-                    Style::default().fg(theme.fg),
-                    area.width,
-                );
-                lines.push(Line::raw(""));
-            }
-            ChatEntry::Assistant(text) => {
-                labelled_block(
-                    &mut lines,
-                    Span::styled(
-                        format!("{}: ", app.active_model),
-                        Style::default().fg(theme.assistant_text),
-                    ),
-                    text,
-                    Style::default().fg(theme.fg),
-                    area.width,
-                );
-                lines.push(Line::raw(""));
-            }
-            ChatEntry::ToolCall {
-                name,
-                command,
-                status,
-            } => {
-                let (symbol, color) = match status.as_str() {
-                    // Success is the usual case: quiet. A refusal stands out.
-                    "allowed" | "ok" => ("✓", theme.muted),
-                    "denied" => ("✗", theme.tool_denied),
-                    _ => ("…", theme.muted),
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("⚙ {name} "), Style::default().fg(theme.tool_name)),
-                    Span::styled(symbol, Style::default().fg(color)),
-                    Span::styled(format!(" {status}"), text_style),
-                ]));
-                // Show a concise version of the command — for shell tools
-                // show just the command string, for file tools show path only,
-                // and truncate very long argument strings.
-                // While it waits for approval, all of it must be readable.
-                let display = if status == "pending" {
-                    command.clone()
-                } else {
-                    format_tool_command(name, command)
-                };
-                for cmd_line in display.lines() {
-                    lines.extend(
-                        wrap_text(&format!("  {cmd_line}"), width)
-                            .into_iter()
-                            .map(|row| Line::from(Span::styled(row, text_style))),
-                    );
-                }
-            }
-            ChatEntry::ToolOutput(text) => {
-                let output_lines: Vec<&str> = text.lines().collect();
-                let max_display = 30;
-                let truncated = output_lines.len() > max_display;
-                let display_lines = if truncated {
-                    &output_lines[..max_display]
-                } else {
-                    &output_lines[..]
-                };
-                for output_line in display_lines {
-                    lines.extend(
-                        wrap_text(&format!("  {output_line}"), width)
-                            .into_iter()
-                            .map(|row| Line::from(Span::styled(row, text_style))),
-                    );
-                }
-                if truncated {
-                    lines.push(Line::from(Span::styled(
-                        format!("  ... ({} more lines)", output_lines.len() - max_display),
-                        Style::default()
-                            .fg(theme.muted)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                }
-                lines.push(Line::raw(""));
-            }
-            ChatEntry::Thinking { content, collapsed } => {
-                if !app.show_thinking {
-                    continue;
-                }
-                thinking_block(
-                    &mut lines,
-                    theme,
-                    THINKING_HEADER,
-                    content,
-                    ThinkState::Done(*collapsed),
-                    area.width,
-                );
-            }
-            ChatEntry::SubagentThinking { index, content } => {
-                if !app.show_thinking {
-                    continue;
-                }
-                let live = last_agent_entry.get(index) == Some(&pos)
+        let live = match entry {
+            ChatEntry::SubagentThinking { index, .. } => {
+                last_agent_entry.get(index) == Some(&pos)
                     && app
                         .subagent_states
                         .get(*index)
-                        .is_some_and(|s| !s.done && s.phase == crate::subagent::Phase::Thinking);
-                let state = if live {
-                    ThinkState::Streaming
-                } else {
-                    ThinkState::Done(false)
-                };
-                let title = format!("[agent-{index}] {THINKING_HEADER}");
-                thinking_block(&mut lines, theme, &title, content, state, area.width);
+                        .is_some_and(|s| !s.done && s.phase == crate::subagent::Phase::Thinking)
             }
-            ChatEntry::Styled(rows) => {
-                for row in rows {
-                    let spans: Vec<Span> = row
-                        .iter()
-                        .map(|(text, tint)| {
-                            Span::styled(
-                                text.clone(),
-                                Style::default().fg(super::tint(theme, *tint)),
-                            )
-                        })
-                        .collect();
-                    lines.push(Line::from(spans));
-                }
-                lines.push(Line::raw(""));
+            _ => false,
+        };
+        let key = hash_of(&(entry, live));
+        let block = cache.blocks.entry(key).or_insert_with(|| {
+            let lines = entry_lines(app, theme, entry, live, area);
+            let rows = rows_of(&lines, area.width);
+            Laid {
+                lines,
+                rows,
+                used: 0,
             }
-            ChatEntry::System(text) => {
-                for line in text.lines() {
-                    lines.push(Line::from(Span::styled(
-                        line,
-                        Style::default()
-                            .fg(theme.muted)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                }
-                lines.push(Line::raw(""));
-            }
-            ChatEntry::SubagentOutput { index, text } => {
-                labelled_block(
-                    &mut lines,
-                    Span::styled(
-                        format!("[agent-{index}] "),
-                        Style::default().fg(theme.muted),
-                    ),
-                    text,
-                    Style::default().fg(theme.fg),
-                    area.width,
-                );
-            }
-        }
+        });
+        block.used = frame;
+        entries.push((key, block.rows));
     }
+
+    // What is not an entry: work in progress, pinned messages.
+    let mut lines: Vec<Line> = Vec::new();
 
     // Streaming tool output (displayed before the command finishes)
     // Only the tail is rendered: the buffer can hold a huge output.
@@ -829,37 +928,59 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     pending_lines(&mut lines, app, theme, area.width);
 
     let visible_height = area.height.saturating_sub(2) as usize;
-
-    let chat = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::TOP | Borders::BOTTOM)
-                .border_style(Style::default().fg(theme.border)),
-        )
-        .wrap(Wrap { trim: false });
-
-    let total_visual_lines = chat.line_count(area.width);
-    let max_scroll = total_visual_lines.saturating_sub(visible_height);
+    let head_rows = rows_of(&head, area.width);
+    let tail_rows = rows_of(&lines, area.width);
+    let total = head_rows + entries.iter().map(|(_, r)| r).sum::<usize>() + tail_rows;
+    let max_scroll = total.saturating_sub(visible_height);
     app.chat_max_scroll.set(max_scroll);
     app.chat_view_height.set(visible_height);
     let top = app.scroll_top.unwrap_or(max_scroll).min(max_scroll);
     let back = max_scroll - top;
-    let scroll = top.min(u16::MAX as usize) as u16;
 
-    let chat = if back > 0 {
-        chat.block(
-            Block::default()
-                .borders(Borders::TOP | Borders::BOTTOM)
-                .border_style(Style::default().fg(theme.border))
-                .title_bottom(Span::styled(
-                    format!(" ↓ {back} more lines · PgDn / End "),
-                    Style::default().fg(theme.accent),
-                )),
-        )
-    } else {
-        chat
-    };
-    f.render_widget(chat.scroll((scroll, 0)), area);
+    // Only the parts in view go to the paragraph, from the one holding the
+    // top row; `offset` is that row within it.
+    let mut segments: Vec<(&[Line], usize)> = Vec::with_capacity(entries.len() + 2);
+    segments.push((&head, head_rows));
+    for (key, rows) in &entries {
+        segments.push((&cache.blocks[key].lines, *rows));
+    }
+    segments.push((&lines, tail_rows));
+    let end = top + visible_height;
+    let mut shown: Vec<Line> = Vec::new();
+    let mut offset = 0;
+    let mut at = 0;
+    for (part, rows) in segments {
+        if rows > 0 && at + rows > top && at < end {
+            if shown.is_empty() {
+                offset = top - at;
+            }
+            shown.extend(part.iter().cloned());
+        }
+        at += rows;
+        if at >= end {
+            break;
+        }
+    }
+
+    let mut block = Block::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(theme.border));
+    if back > 0 {
+        block = block.title_bottom(Span::styled(
+            format!(" \u{2193} {back} more lines \u{b7} PgDn / End "),
+            Style::default().fg(theme.accent),
+        ));
+    }
+    let chat = Paragraph::new(shown)
+        .block(block)
+        .wrap(Wrap { trim: false })
+        .scroll((offset.min(u16::MAX as usize) as u16, 0));
+    f.render_widget(chat, area);
+
+    // Forget blocks of entries no longer shown (edited, gone, other width).
+    if cache.blocks.len() > entries.len() * 2 + 64 {
+        cache.blocks.retain(|_, b| b.used == frame);
+    }
 }
 
 #[cfg(test)]
@@ -961,6 +1082,78 @@ mod tests {
 
         app.show_thinking = false;
         assert!(!render(&app, 90, 20).contains("[agent-0] Reasoning"));
+    }
+
+    /// The chat drawn without the cache or windowing: every entry's lines
+    /// in one paragraph, scrolled to `top`.
+    fn render_whole(app: &App, width: u16, height: u16, top: usize) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::from_config("dark", &Default::default());
+        let area = Rect::new(0, 0, width, height);
+        let mut all: Vec<Line> = Vec::new();
+        for e in &app.messages {
+            all.extend(entry_lines(app, &theme, e, false, area));
+        }
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+        t.draw(|f| {
+            let chat = Paragraph::new(all)
+                .block(Block::default().borders(Borders::TOP | Borders::BOTTOM))
+                .wrap(Wrap { trim: false })
+                .scroll((top as u16, 0));
+            f.render_widget(chat, f.area());
+        })
+        .unwrap();
+        let b = t.backend().buffer().clone();
+        (1..b.area.height - 1)
+            .map(|y| {
+                let row: String = (0..b.area.width).map(|x| b[(x, y)].symbol()).collect();
+                row.trim_end().to_string() + "\n"
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn long_chats_scroll_and_changed_entries_are_drawn_again() {
+        let mut app = test_app();
+        for i in 0..400 {
+            app.messages.push(ChatEntry::User(format!(
+                "message {i} {}",
+                "word ".repeat(i % 30)
+            )));
+            if i % 7 == 0 {
+                app.messages.push(ChatEntry::System(format!("note {i}\nsecond line")));
+            }
+        }
+        app.messages.push(ChatEntry::ToolCall {
+            name: "shell".into(),
+            command: "ls".into(),
+            status: "pending".into(),
+        });
+        let out = render(&app, 70, 20);
+        assert!(out.contains("\u{2699} shell \u{2026} pending"), "{out}");
+        assert!(!out.contains("message 0 "));
+        let max = app.chat_max_scroll.get();
+        assert!(max > 400, "{max}");
+        // Any scroll position shows exactly what drawing everything shows.
+        for top in [0, 1, 7, max / 3, max / 2 + 1, max - 1, max] {
+            app.scroll_top = Some(top);
+            let shown = render(&app, 70, 20);
+            let rows: String = shown.lines().skip(1).take(18).map(|l| format!("{l}\n")).collect();
+            assert_eq!(rows, render_whole(&app, 70, 20, top), "at {top}");
+        }
+        app.scroll_top = Some(0);
+        assert!(render(&app, 70, 20).contains("you: message 0"));
+        // An entry changed in place is laid out again.
+        app.scroll_top = None;
+        if let Some(ChatEntry::ToolCall { status, .. }) = app.messages.last_mut() {
+            *status = "allowed".into();
+        }
+        let out = render(&app, 70, 20);
+        assert!(out.contains("\u{2699} shell \u{2713} allowed"), "{out}");
+        // Narrower: everything is wrapped again.
+        let out = render(&app, 40, 20);
+        assert!(out.contains("\u{2699} shell \u{2713} allowed"), "{out}");
+        assert!(app.chat_max_scroll.get() > max, "more rows when narrower");
     }
 
     #[tokio::test]

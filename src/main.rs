@@ -3,6 +3,7 @@ mod app;
 mod app_btw;
 mod app_commands;
 mod app_context;
+mod app_history;
 mod app_prompt_view;
 mod app_schedule;
 mod app_skills;
@@ -31,6 +32,7 @@ mod subagent;
 mod system_prompt;
 mod thinking;
 mod tools;
+mod transcript;
 mod triple_esc;
 mod ui;
 mod web;
@@ -183,6 +185,10 @@ async fn main() -> Result<()> {
 
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
     app.chat_store = chat_store;
+    if app.config.history.log {
+        app.transcript = transcript::Transcript::default_root()
+            .map(|root| transcript::Transcript::new(&root, &project_dir, &app.config.history));
+    }
     if let Some(chat) = saved_chat {
         app.restore_chat(chat);
     } else if continue_chat {
@@ -843,6 +849,7 @@ async fn main() -> Result<()> {
         if event_rx.is_empty() {
             app.maybe_idle_compact();
         }
+        app.keep_bounded();
         app.save_chat();
     }
 

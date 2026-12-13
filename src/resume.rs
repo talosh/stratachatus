@@ -3,7 +3,10 @@
 //!
 //! One file per chat in `<state dir>/chatus/chats/<folder>/`, replaced
 //! whole on each change. A lock file next to it is held while the chat is open,
-//! so that two windows never write to the same one.
+//! so that two windows never write to the same one. The file is written and
+//! synced by a thread of its own, one write at a time, so the screen never
+//! waits for the disk; what a long chat lets go of is in the transcript log
+//! (see `crate::transcript`), so the file stays small.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -50,6 +53,9 @@ pub struct SavedChat {
     staged: Vec<crate::app_context::Segment>,
     compacted_since_reply: bool,
     last_compact_after: Option<u64>,
+    /// Entries moved to the transcript log so far.
+    #[serde(default)]
+    scrollback_dropped: u64,
 }
 
 /// What a save is for; unchanged = nothing to save.
@@ -74,6 +80,8 @@ pub struct ChatStore {
     open: Option<(PathBuf, File)>,
     mark: Option<Mark>,
     failed: bool,
+    /// The write in progress.
+    pending: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
 impl ChatStore {
@@ -90,6 +98,7 @@ impl ChatStore {
             open: None,
             mark: None,
             failed: false,
+            pending: None,
         }
     }
 
@@ -154,7 +163,14 @@ impl ChatStore {
         Ok(None)
     }
 
-    fn write(&mut self, chat: &SavedChat) -> std::io::Result<()> {
+    /// This chat's name: its file's, without the extension.
+    pub fn chat_id(&self) -> Option<String> {
+        let (path, _) = self.open.as_ref()?;
+        Some(path.file_stem()?.to_string_lossy().into_owned())
+    }
+
+    /// The file to write, created (and locked) on the first save.
+    fn ensure_open(&mut self) -> std::io::Result<PathBuf> {
         if self.open.is_none() {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -167,8 +183,12 @@ impl ChatStore {
             self.prune();
         }
         let Some((path, _)) = &self.open else {
-            return Ok(());
+            return Err(std::io::Error::other("no chat file"));
         };
+        Ok(path.clone())
+    }
+
+    fn write_file(path: &Path, chat: &SavedChat) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
         let mut f = private().truncate(true).open(&tmp)?;
         f.write_all(&serde_json::to_vec(chat)?)?;
@@ -176,6 +196,29 @@ impl ChatStore {
         f.sync_data()?;
         fs::rename(&tmp, path)
     }
+
+    /// The result of the write in progress once it has finished; with
+    /// `wait`, after waiting for it.
+    fn finished(&mut self, wait: bool) -> Option<std::io::Result<()>> {
+        if !wait && !self.pending.as_ref()?.is_finished() {
+            return None;
+        }
+        let h = self.pending.take()?;
+        Some(
+            h.join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("the save thread panicked"))),
+        )
+    }
+}
+
+impl Drop for ChatStore {
+    /// The last write reaches the disk before the chat is let go.
+    fn drop(&mut self) {
+        let _ = self.finished(true);
+    }
+}
+
+impl ChatStore {
 
     /// Delete the oldest chats, except open ones.
     fn prune(&self) {
@@ -189,6 +232,8 @@ impl ChatStore {
 
     /// /clear: the next save starts a new file.
     pub fn new_chat(&mut self) {
+        // The old chat's last write finishes first.
+        let _ = self.finished(true);
         self.open = None;
         self.mark = None;
     }
@@ -230,14 +275,24 @@ impl App {
             staged: self.legacy_staged.clone(),
             compacted_since_reply: self.compacted_since_reply,
             last_compact_after: self.last_compact_after,
+            scrollback_dropped: self.scrollback_dropped,
         }
     }
 
-    /// Save the chat if it changed. Called after every batch of events.
+    /// Save the chat if it changed. Called after every batch of events. The
+    /// file is written by a thread; while one write runs, changes wait for
+    /// the next call.
     pub fn save_chat(&mut self) {
         let Some(mut store) = self.chat_store.take() else {
             return;
         };
+        if let Some(result) = store.finished(false) {
+            self.saved(&mut store, result);
+        }
+        if store.pending.is_some() {
+            self.chat_store = Some(store);
+            return;
+        }
         let mark: Mark = (
             self.conversation.generation(),
             self.ledger.revision,
@@ -254,22 +309,35 @@ impl App {
         );
         let started = self.conversation.iter().any(|m| m.role != "system");
         if started && store.mark.as_ref() != Some(&mark) {
-            let chat = self.saved_chat(store.project.clone());
-            match store.write(&chat) {
-                Ok(()) => {
-                    store.failed = false;
+            match store.ensure_open() {
+                Ok(path) => {
+                    let chat = self.saved_chat(store.project.clone());
+                    store.pending = Some(std::thread::spawn(move || {
+                        ChatStore::write_file(&path, &chat)
+                    }));
                     store.mark = Some(mark);
                 }
-                Err(e) if !store.failed => {
+                Err(e) => self.saved(&mut store, Err(e)),
+            }
+        }
+        self.chat_store = Some(store);
+    }
+
+    /// A write's result: a failure is told once, and the chat is written
+    /// again at the next call.
+    fn saved(&mut self, store: &mut ChatStore, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => store.failed = false,
+            Err(e) => {
+                store.mark = None;
+                if !store.failed {
                     store.failed = true;
                     self.messages.push(ChatEntry::System(format!(
                         "This chat could not be saved for --continue: {e}"
                     )));
                 }
-                Err(_) => {}
             }
         }
-        self.chat_store = Some(store);
     }
 
     /// The last save, on the way out.
@@ -279,10 +347,23 @@ impl App {
             self.answer_open_tool_calls(CLOSED);
             self.stop_turn();
         }
+        self.flush_chat();
         if let Some(s) = &mut self.chat_store {
             s.mark = None;
         }
         self.save_chat();
+        self.flush_chat();
+    }
+
+    /// Wait for the write in progress.
+    pub fn flush_chat(&mut self) {
+        let Some(mut store) = self.chat_store.take() else {
+            return;
+        };
+        if let Some(result) = store.finished(true) {
+            self.saved(&mut store, result);
+        }
+        self.chat_store = Some(store);
     }
 
     /// Put a saved chat back (before the first event).
@@ -340,6 +421,7 @@ impl App {
         self.legacy_staged = chat.staged;
         self.compacted_since_reply = chat.compacted_since_reply;
         self.last_compact_after = chat.last_compact_after;
+        self.scrollback_dropped = chat.scrollback_dropped;
 
         // Whatever was going on when it closed (crash, closed terminal).
         for m in &mut self.messages {
@@ -468,6 +550,7 @@ mod tests {
 
         b.chat_store.as_mut().unwrap().new_chat();
         b.save_chat();
+        b.flush_chat();
         assert_eq!(b.chat_store.as_ref().unwrap().files().len(), 2);
     }
 
@@ -507,9 +590,11 @@ mod tests {
             a.save_chat();
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
+        a.flush_chat();
         let files = a.chat_store.as_ref().unwrap().files();
         assert_eq!(files.len(), KEEP);
         let mode = fs::metadata(&files[0]).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 }
+

@@ -128,6 +128,10 @@ pub struct Record {
     /// still covers it.
     #[serde(default)]
     failures: u32,
+    /// Committed, and its sources and original IDs went to the transcript
+    /// log (see [`Ledger::prune`]): the archive no longer holds them.
+    #[serde(default)]
+    pub pruned: bool,
 }
 const MAX_FAILURES: u32 = 2;
 /// Smaller pending segments wait to be merged with a neighbour.
@@ -140,6 +144,10 @@ pub struct Ledger {
     pub log: VecDeque<String>,
     /// Imported history without provenance stays verbatim during idle work.
     pub legacy_ids: BTreeSet<u64>,
+    /// The last record ID handed out: pruning may remove the newest record,
+    /// and IDs are never reused.
+    #[serde(default)]
+    pub last_id: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket {
@@ -204,22 +212,34 @@ impl Ledger {
         for (&key, s) in &self.records {
             if key != s.id
                 || s.archive_refs.is_empty()
-                || s.parents
-                    .iter()
-                    .any(|id| *id >= key || !self.records.contains_key(id))
+                // Parents may have been pruned (moved to the transcript log).
+                || s.parents.iter().any(|id| *id >= key)
                 || s.archive_refs
                     .iter()
                     .chain(&s.original_message_ids)
-                    .any(|id| *id == 0 || *id > identity.next || !self.archive.contains_key(id))
+                    .any(|id| *id == 0 || *id > identity.next)
             {
                 return Err(format!("invalid references in segment {key}"));
             }
-            if hash(
-                &s.archive_refs,
-                s.archive_refs.iter().map(|id| &self.archive[id]),
-            ) != s.source_hash
-            {
-                return Err(format!("invalid archive hash for segment {key}"));
+            if s.pruned && s.state != Committed {
+                return Err(format!("pruned segment {key} is not committed"));
+            }
+            // A pruned segment's sources are in the transcript log.
+            if !s.pruned {
+                if s.archive_refs
+                    .iter()
+                    .chain(&s.original_message_ids)
+                    .any(|id| !self.archive.contains_key(id))
+                {
+                    return Err(format!("invalid references in segment {key}"));
+                }
+                if hash(
+                    &s.archive_refs,
+                    s.archive_refs.iter().map(|id| &self.archive[id]),
+                ) != s.source_hash
+                {
+                    return Err(format!("invalid archive hash for segment {key}"));
+                }
             }
             if matches!(s.state, Pending | Compressing | Staged)
                 && s.archive_refs.iter().any(|&id| !claimed.insert(id))
@@ -244,6 +264,58 @@ impl Ledger {
             return Err("an incremental source is already compressed".into());
         }
         Ok(())
+    }
+
+    /// Let go of what only provenance needs, so the ledger stays the size
+    /// of the live prompt in a chat that runs for months: superseded records
+    /// go, a committed record drops its original IDs, and the archive keeps
+    /// only the sources of records not yet committed. Returns what was let
+    /// go, for the transcript log.
+    pub fn prune(&mut self) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        self.last_id = self
+            .last_id
+            .max(self.records.last_key_value().map_or(0, |(id, _)| *id));
+        let superseded: Vec<u64> = self
+            .records
+            .values()
+            .filter(|s| s.state == Superseded)
+            .map(|s| s.id)
+            .collect();
+        for id in superseded {
+            if let Some(r) = self.records.remove(&id) {
+                out.push(serde_json::json!({ "record": r }));
+            }
+        }
+        for s in self.records.values_mut() {
+            if s.state == Committed && !s.pruned {
+                out.push(serde_json::json!({ "record": &*s }));
+                s.pruned = true;
+                s.original_message_ids = Vec::new();
+            }
+        }
+        let needed: BTreeSet<u64> = self
+            .records
+            .values()
+            .filter(|s| !s.pruned)
+            .flat_map(|s| s.archive_refs.iter().chain(&s.original_message_ids))
+            .copied()
+            .collect();
+        let gone: Vec<u64> = self
+            .archive
+            .keys()
+            .filter(|id| !needed.contains(id))
+            .copied()
+            .collect();
+        for id in gone {
+            if let Some(m) = self.archive.remove(&id) {
+                out.push(serde_json::json!({ "message_id": id, "message": m }));
+            }
+        }
+        if !out.is_empty() {
+            self.revision += 1;
+        }
+        out
     }
 
     pub fn is_output(&self, id: u64) -> bool {
@@ -343,7 +415,11 @@ impl Ledger {
                 .or_insert_with(|| h[i].clone());
         }
         let source_hash = hash(&ids, positions.iter().map(|&i| &h[i]));
-        let id = self.records.last_key_value().map_or(1, |(id, _)| id + 1);
+        let id = self
+            .last_id
+            .max(self.records.last_key_value().map_or(0, |(id, _)| *id))
+            + 1;
+        self.last_id = id;
         self.records.insert(
             id,
             Record {
@@ -360,6 +436,7 @@ impl Ledger {
                 summary: None,
                 attempt: 0,
                 failures: 0,
+                pruned: false,
             },
         );
         self.note(id, "pending");
@@ -786,6 +863,44 @@ mod tests {
         l.plan(&h, &eligible);
         assert_eq!(l.records.len(), 2);
         (h, l, eligible)
+    }
+
+    #[test]
+    fn pruning_keeps_the_ledger_to_the_live_prompt() {
+        let (mut h, mut l, e) = fixture();
+        for _ in 0..2 {
+            let (t, _) = l.begin(&h, &e, u64::MAX).unwrap();
+            assert!(l.stage(&h, t, "Short result.".into()));
+        }
+        l.activate(&mut h, &e).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(l.archive.len(), 4, "the four originals");
+        // Full compaction folds both summaries into one.
+        let full = l.consolidate(&mut h, &[0, 1], compact::user("all".into()), "all".into());
+        assert_eq!(l.records.len(), 3);
+        let before = l.revision;
+        let gone = l.prune();
+        assert!(l.revision > before);
+        assert_eq!(l.records.len(), 1, "the superseded two are gone");
+        assert!(l.records[&full].pruned);
+        assert!(l.records[&full].original_message_ids.is_empty());
+        assert!(l.archive.is_empty(), "nothing live needs a source");
+        // 2 removed + 1 committed record, 6 archived messages (4 + 2 outputs).
+        let records = gone.iter().filter(|v| v.get("record").is_some()).count();
+        let messages = gone.iter().filter(|v| v.get("message").is_some()).count();
+        assert_eq!((records, messages), (3, 6), "{gone:?}");
+        assert!(l.prune().is_empty(), "nothing more to let go");
+        // The saved form still validates, and opens.
+        let saved: Ledger = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        saved.validate_saved(&h, &h.identity).unwrap();
+        assert!(l.is_output(h.ids()[0]));
+        // New records never reuse an ID, also when the newest was pruned.
+        l.records.get_mut(&full).unwrap().state = Superseded;
+        l.prune();
+        assert!(l.records.is_empty());
+        h.push(compact::user("b".repeat(9000)));
+        l.plan(&h, &[false, true]);
+        assert!(l.records.keys().all(|id| *id > full), "{:?}", l.records.keys());
     }
 
     #[test]

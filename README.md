@@ -305,6 +305,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/clear` | Clear conversation (runs extraction if enabled) |
 | `/context` | Context window breakdown (grid by category, auto-compact threshold) |
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
+| `/history` | What is kept: entries on screen, the saved chat, the compression ledger, the transcript log |
 | `/btw <question>` | Side question about the conversation, answered in a panel below the chat while the model keeps working; not added to the conversation (Esc closes it) |
 | `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
@@ -670,6 +671,51 @@ loop, a second one in the same project leaves the loop alone. After a crash,
 the next chatus tells the model what the last heartbeat showed, so work that
 may have been half done is checked before it is repeated. A `next_cycle` wait
 carries over a restart (held to the entry's `wait`), and so does a hold.
+
+### Long-running chats
+
+chatus is built to run one chat for months. Everything that grows with time
+is kept to a fixed size; what it lets go of goes to a compressed transcript
+log.
+
+- **The screen** keeps the last `scrollback` entries (default 1000). Older
+  ones move to the log in steps of a tenth, not while you are scrolled back
+  (up to twice the limit). A line at the top says how many and where.
+- **Drawing** lays out each entry once and keeps it; a frame draws only
+  what is in view. It costs the same after an hour or a month.
+- **The saved chat** (`--continue`) holds the screen's entries, the
+  conversation and the ledger. It is written and synced by a thread of its
+  own, so the screen never waits for the disk.
+- **The compression ledger** keeps what the live prompt needs. Superseded
+  records and the originals behind committed summaries go to the log.
+- **Background tasks**: the 32 newest finished ones are kept for
+  `bg_status`, each with its last 100 output chunks.
+- **Housekeeping**, at the start and once a day: log files past their age
+  or size limit, saved tool outputs and research files older than
+  `cache_keep_days`, and chatus's own logs (MCP servers' stderr,
+  `extract.log`) cut back past 8 MiB.
+
+The log is `~/.local/state/chatus/logs/<folder>/YYYYMMDD-HHMMSS.jsonl.zst`:
+JSON lines, one zstd frame per batch, a new file past `log_rotate_mb`.
+
+```sh
+zstdcat ~/.local/state/chatus/logs/-home-me-project/*.zst | jq -c 'select(.kind == "entry") | .data'
+```
+
+Each line is `{"t": time, "chat": chat file name, "kind": "entry" | "ledger", "data": …}`.
+An `entry` is a chat entry as the screen had it (`User`, `Assistant`,
+`Thinking`, `ToolCall`, `ToolOutput`, …). A `ledger` line is a compression
+record (`record`) or an original message (`message_id`, `message`).
+
+```toml
+[history]
+scrollback = 1000      # entries on screen and in the saved chat; 0 = all
+log = true             # keep what leaves in the transcript log
+log_rotate_mb = 16     # new log file past this size (compressed)
+log_keep_days = 180    # delete log files older than this (0 = by size only)
+log_max_mb = 2048      # at most this much log per folder (0 = by age only)
+cache_keep_days = 30   # saved tool outputs and research files (0 = keep)
+```
 
 ### System prompt
 

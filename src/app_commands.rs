@@ -37,6 +37,11 @@ const COMMANDS: &[Command] = &[
     c("/context", "[summary|log]", "what fills the context window"),
     c("/compact", "[focus]", "summarise older messages now"),
     c(
+        "/history",
+        "",
+        "what is kept: screen, saved chat, transcript log",
+    ),
+    c(
         "/btw",
         "<question>",
         "side question; answered below, not kept",

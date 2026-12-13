@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.30] - 2026-12-13
+
+### Fixed
+
+- Long chats no longer get slow. Every frame used to lay out and wrap the
+  whole history three times, so it cost more each hour: 108 ms a frame
+  after 6 hours of continuous operation (294 ms with reasoning shown).
+  Entries are now laid out once and kept, and a frame draws only what is
+  in view: 2 ms, however long the chat has run.
+- Saving the chat no longer stalls the screen: it was cloned, serialized,
+  written and synced on the UI thread after every change (65 ms for that
+  chat's 8.6 MB). A thread writes it now, one write at a time.
+
+### Added
+
+- A transcript log for chats that run for months, and `[history]` settings.
+  The screen keeps the last `scrollback` entries (default 1000); older ones
+  go to `~/.local/state/chatus/logs/<folder>/*.jsonl.zst` (zstd-compressed
+  JSON lines, rotated every `log_rotate_mb`, deleted after `log_keep_days`
+  or past `log_max_mb`). A line at the top of the chat says how many and
+  where.
+- The compression ledger lets go of what only provenance needs, into the
+  same log: superseded records and the originals behind committed
+  summaries. In the chat above, 346 records and 1,142 archived messages
+  became 11 and 32; with the scrollback, its saved file went from 8.6 MB
+  to 2.8 MB.
+- `/history`: what is kept on screen, in the saved chat, in the ledger and
+  in the log.
+- Housekeeping at the start and daily: old log files, saved tool outputs
+  and research files past `cache_keep_days` (default 30), and chatus's own
+  logs (MCP servers' stderr, `extract.log`) cut back past 8 MiB.
+
+### Changed
+
+- Background tasks: the 32 newest finished ones are kept for `bg_status`,
+  each with only its last 100 output chunks (the ones ever shown).
+
 ## [0.5.29] - 2026-12-13
 
 ### Fixed
