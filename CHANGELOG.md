@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.23] - 2026-12-13
+
+### Fixed
+
+- Full compaction could fail at the hard threshold with "summary ended
+  without a normal stop". The prompt set no length, and a second compaction
+  re-summarised the first summary at length: 3.4K tokens of thinking and
+  4.8K of summary reached the 8192-token cap after 84 s. The prompt now asks
+  for at most 1500 words (less for smaller `summary_max_tokens`), and
+  thinking is capped at half of `summary_max_tokens`.
+- A summary that does not end normally says why: it reached the output cap,
+  or the model called a tool.
+
 ## [0.5.22] - 2026-12-13
 
 ### Changed

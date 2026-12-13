@@ -213,8 +213,17 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
 pub const SUMMARY_OPEN: &str = "<compacted-context>";
 pub const SUMMARY_CLOSE: &str = "</compacted-context>";
 
+/// Output budget of a full summary: at most half of `cap` thinking, the
+/// rest for an answer of at most this many words (a word is ≈1.3 tokens).
+/// Without a limit a second compaction re-summarised the first summary at
+/// length and ran into the cap (8192 tokens, 3.4K of them thinking).
+pub fn summary_budget(cap: u32) -> (u32, u32) {
+    let think = cap / 2;
+    (think, (cap - think).div_ceil(2).min(1500))
+}
+
 /// Instruction appended to the conversation to obtain the summary.
-pub fn summary_prompt(focus: Option<&str>) -> String {
+pub fn summary_prompt(focus: Option<&str>, words: u32) -> String {
     let mut p = String::from(
         "STOP. Do not call any tools and do not continue the task. The conversation \
          is about to be compacted to free context space: everything above, except the \
@@ -238,6 +247,11 @@ pub fn summary_prompt(focus: Option<&str>) -> String {
          Be specific: names, paths, numbers, commands. Do not invent anything. \
          Reply with the summary only, as plain text.",
     );
+    p.push_str(&format!(
+        " Keep the whole summary under {words} words: an earlier summary above is \
+         condensed too, older detail first, keeping the exact values the work still \
+         needs."
+    ));
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         p.push_str("\n\nAdditional instructions for this summary: ");
         p.push_str(f);
@@ -269,9 +283,9 @@ pub fn user(content: String) -> Message {
 }
 
 /// Messages for the summary request: the conversation as is + instruction.
-pub fn summary_request(conv: &[Message], focus: Option<&str>) -> Vec<Message> {
+pub fn summary_request(conv: &[Message], focus: Option<&str>, words: u32) -> Vec<Message> {
     let mut msgs = conv.to_vec();
-    msgs.push(user(summary_prompt(focus)));
+    msgs.push(user(summary_prompt(focus, words)));
     msgs
 }
 
@@ -510,7 +524,15 @@ mod tests {
     #[test]
     fn summary_request_appends_instruction_only() {
         let c = vec![msg("system", "sys"), msg("user", "task")];
-        let r = summary_request(&c, Some("focus on the parser"));
+        let r = summary_request(&c, Some("focus on the parser"), 1500);
+        assert!(
+            r[2].content
+                .as_deref()
+                .unwrap()
+                .contains("under 1500 words")
+        );
+        assert_eq!(summary_budget(8192), (4096, 1500));
+        assert_eq!(summary_budget(2048), (1024, 512));
         assert_eq!(r.len(), 3);
         assert_eq!(
             r[..2].iter().map(|m| m.content.clone()).collect::<Vec<_>>(),

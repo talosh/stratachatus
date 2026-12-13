@@ -153,7 +153,10 @@ impl ApiClient {
         }
         reader.end(&tx)?;
         if summary && !reader.normal_stop {
-            return Err(SummaryIncomplete.into());
+            return Err(SummaryIncomplete {
+                finish: reader.finish.clone(),
+            }
+            .into());
         }
         Ok(())
     }
@@ -162,11 +165,22 @@ impl ApiClient {
 /// The server answered, but the summary stopped for another reason than a
 /// normal end (output cap, tool call): the model's fault, not the link's.
 #[derive(Debug)]
-pub struct SummaryIncomplete;
+pub struct SummaryIncomplete {
+    /// The server's finish_reason, if it sent one.
+    pub finish: Option<String>,
+}
 
 impl std::fmt::Display for SummaryIncomplete {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("summary ended without a normal stop")
+        match self.finish.as_deref() {
+            Some("length") => f.write_str(
+                "the summary reached its output cap before it ended \
+                 ([context] summary_max_tokens)",
+            ),
+            Some("tool_calls") => f.write_str("the model called a tool instead of summarising"),
+            Some(other) => write!(f, "summary ended without a normal stop ({other})"),
+            None => f.write_str("summary ended without a normal stop"),
+        }
     }
 }
 
@@ -180,6 +194,7 @@ struct SseReader {
     /// A finish_reason arrived (Done was sent).
     finished: bool,
     normal_stop: bool,
+    finish: Option<String>,
     /// The "[DONE]" line arrived.
     done_line: bool,
     /// When the request went out, and the first and last output arrived:
@@ -253,6 +268,7 @@ impl SseReader {
             if choice.finish_reason.is_some() && !self.finished {
                 let _ = tx.send(StreamEvent::Done);
                 self.normal_stop = choice.finish_reason.as_deref() == Some("stop");
+                self.finish = choice.finish_reason.clone();
                 self.finished = true;
             }
         }
@@ -476,6 +492,24 @@ mod tests {
             b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n",
         ]);
         assert!(usage(&evs).speed.is_none());
+    }
+
+    #[test]
+    fn a_cut_off_summary_says_why() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut r = SseReader::default();
+        r.feed(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"1. Primary\"},\"finish_reason\":\"length\"}]}\n",
+            &tx,
+        )
+        .unwrap();
+        assert!(!r.normal_stop);
+        let e = SummaryIncomplete { finish: r.finish };
+        assert!(e.to_string().contains("output cap"), "{e}");
+        let e = SummaryIncomplete {
+            finish: Some("tool_calls".into()),
+        };
+        assert!(e.to_string().contains("called a tool"), "{e}");
     }
 
     #[test]

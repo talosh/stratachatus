@@ -439,7 +439,7 @@ compact_threshold = 0.8
 compact_at_tokens = 0        # positive values override the hard fraction
 keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
-summary_max_tokens = 8192    # full summary, including reasoning
+summary_max_tokens = 8192    # full summary: half for thinking, ≤1500 words of answer
 summary_thinking = true      # summaries keep the turn's thinking level
 ```
 

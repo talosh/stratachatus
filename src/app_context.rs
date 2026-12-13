@@ -574,24 +574,31 @@ impl App {
                 compact::SEGMENT_MAX_TOKENS,
             ),
             None => (
-                compact::summary_request(snapshot, focus),
+                compact::summary_request(
+                    snapshot,
+                    focus,
+                    compact::summary_budget(cfg.summary_max_tokens).1,
+                ),
                 cfg.summary_max_tokens,
             ),
         };
         let mut request = self.build_request(messages, Some(cap));
         if !cfg.summary_thinking {
             request.chat_template_kwargs = Some(serde_json::json!({ "enable_thinking": false }));
-        } else if is_segment {
+        } else {
             // The turns' thinking level, not "off": templates that render it
             // into the prompt (Qwen4: the first system line) would otherwise
-            // be read again from the start. A small budget keeps it quick.
+            // be read again from the start. A budget leaves room to answer.
+            let budget = if is_segment {
+                compact::SEGMENT_THINK_BUDGET
+            } else {
+                compact::summary_budget(cap).0
+            };
             request.reasoning_budget_tokens = Some(
                 request
                     .reasoning_budget_tokens
                     .filter(|&b| b > 0)
-                    .map_or(compact::SEGMENT_THINK_BUDGET, |b| {
-                        b.min(compact::SEGMENT_THINK_BUDGET)
-                    }),
+                    .map_or(budget, |b| b.min(budget)),
             );
         }
         request
@@ -1879,6 +1886,12 @@ mod tests {
             segment.reasoning_budget_tokens,
             Some(compact::SEGMENT_THINK_BUDGET)
         );
+        // Full compaction: half the cap for thinking, a word limit for the rest.
+        let full = app.summary_chat_request(snapshot, None, None);
+        assert_eq!(full.max_tokens, Some(8192));
+        assert_eq!(full.reasoning_budget_tokens, Some(4096));
+        let prompt = full.messages.last().unwrap().content.as_deref().unwrap();
+        assert!(prompt.contains("under 1500 words"), "{prompt}");
         let mut app = app;
         app.thinking_budget = Some(200);
         let small = app.summary_chat_request(snapshot_of(&app), Some(1..3), None);
