@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.16] - 2026-12-13
+
+### Fixed
+
+- Streamable HTTP MCP servers: when a server answers 404 to a request that
+  carried a session id (it restarted, or expired an idle session), start a new
+  session and send the request once more, as the MCP spec requires. Before,
+  every call failed with `Session not found` until chatus was restarted.
+
 ## [0.5.15] - 2026-12-13
 
 ### Added
