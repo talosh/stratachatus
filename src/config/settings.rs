@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub tools: ToolsConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub live: LiveConfig,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -482,6 +484,32 @@ impl Default for AppConfig {
             skills: SkillsConfig::default(),
             research: ResearchConfig::default(),
             tools: ToolsConfig::default(),
+            live: LiveConfig::default(),
+        }
+    }
+}
+
+/// Live voice (branch `ikuri`): the speech service hears the room all the time.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct LiveConfig {
+    /// Open the microphone at the start.
+    pub on: bool,
+    /// The speech service: voice and ears.
+    pub url: String,
+    /// Greet the room at the start of a new chat.
+    pub greet: bool,
+    /// Replaces the text that tells the model how speech arrives (`live::NOTE`).
+    pub note: String,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            url: "http://127.0.0.1:8097".into(),
+            greet: true,
+            note: String::new(),
         }
     }
 }

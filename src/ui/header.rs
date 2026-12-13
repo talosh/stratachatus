@@ -106,7 +106,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let block = Block::default()
         .title(Line::from(vec![
             Span::styled(
-                "chatus",
+                "ikuri",
                 Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" v{version}"), Style::default().fg(theme.muted)),

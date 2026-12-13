@@ -1,0 +1,16 @@
+#!/bin/bash
+# ikuri: chatus with live voice, in /nvme/ikuri with its own prompts, skills and tools. Start it and talk.
+#   ikuri [chatus options, e.g. --continue]     the microphone is open until you leave (or /live off)
+#   ikuri classic                               the former one: `listen` in a loop, older recognisers
+U=http://127.0.0.1:8097/status
+[ "$1" = classic ] && { shift; exec /nvme/ikuri/bin/ikuri "$@"; }
+state() { curl -s -m 2 $U | grep -o '"listening":[a-z]*'; }
+sudo systemctl start ikuri-speech || exit 1
+printf 'starting the voice and the ears '
+for i in $(seq 1 90); do [ -n "$(state)" ] && break; systemctl is-active -q ikuri-speech || break; printf .; sleep 1; done; echo
+[ -n "$(state)" ] || { echo "the speech service did not start:"; journalctl -u ikuri-speech -n 15 --no-pager -o cat; sudo systemctl stop ikuri-speech; exit 1; }
+# the service ends with the last ikuri; the microphone closes as soon as this one has gone
+end() { trap - EXIT; for i in 1 2 3 4 5; do [ "$(state)" = '"listening":true' ] || break; sleep 1; done; [ "$(state)" = '"listening":true' ] || sudo systemctl stop ikuri-speech; }
+trap end EXIT; trap 'exit 129' HUP TERM
+cd "${IKURI_DIR:-/nvme/ikuri}" || exit 1
+/home/agent/.local/lib/ikuri/ikuri --yolo "$@"

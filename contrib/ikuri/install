@@ -1,0 +1,15 @@
+#!/bin/bash
+# Build this branch and install it as the `ikuri` command. With `sync`: first merge what is new in chatus (origin/main).
+set -e; cd "$(dirname "$0")/../.."
+[ "$(git branch --show-current)" = ikuri ] || { echo "not on the branch ikuri"; exit 1; }
+if [ "$1" = sync ]; then
+  [ -z "$(git status --porcelain)" ] || { echo "uncommitted changes here: commit them first"; exit 1; }
+  git fetch origin; git merge --no-edit origin/main || { echo "conflicts: solve them, commit, then run install"; exit 1; }
+fi
+cargo test --quiet 2>&1 | grep -E 'test result|FAILED|panicked|^error' ; [ "${PIPESTATUS[0]}" = 0 ]
+cargo build --release --quiet
+L=~/.local/lib/ikuri; mkdir -p $L ~/.local/bin; [ -e $L/ikuri ] && cp -p $L/ikuri $L/ikuri.before
+cp -p target/release/chatus $L/ikuri.new; mv $L/ikuri.new $L/ikuri
+ln -sfn "$PWD/contrib/ikuri/ikuri" ~/.local/bin/ikuri
+cmp -s contrib/ikuri/ikuri-speech.service /etc/systemd/system/ikuri-speech.service || { sudo cp contrib/ikuri/ikuri-speech.service /etc/systemd/system/; sudo systemctl daemon-reload; }
+echo "installed: ikuri ($(git rev-parse --short HEAD))"

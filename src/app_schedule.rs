@@ -30,7 +30,7 @@ fn wall(at: Instant, now: Instant) -> chrono::DateTime<Local> {
 impl App {
     /// The model is not working and nothing is waiting on the user.
     fn schedule_idle(&self) -> bool {
-        self.idle() && self.queued_input.is_empty()
+        self.idle() && self.queued_input.is_empty() && !self.live.talking()
     }
 
     fn scheduled_text(e: &Entry) -> String {

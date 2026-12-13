@@ -1,0 +1,16 @@
+[Unit]
+Description=ikuri's speech service: voice, ears and camera on :8097 (the microphone is open only while ikuri is connected)
+After=network.target sound.target stratarustus@144k.service
+Conflicts=ikuri.service ikuri-live.service
+RequiresMountsFor=/nvme
+
+[Service]
+Type=exec
+User=agent
+Group=agent
+SupplementaryGroups=audio video
+Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+ExecStart=/nvme/ikuri-chatus/contrib/ikuri/speech
+KillMode=mixed
+TimeoutStopSec=15
+# No [Install]: started and stopped by the ikuri command.

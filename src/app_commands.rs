@@ -28,6 +28,11 @@ const COMMANDS: &[Command] = &[
     c("/help", "[command]", "all commands, or one"),
     c("/stop", "", "stop the model and its tools"),
     c(
+        "/live",
+        "[on|off]",
+        "live voice: open or close the microphone",
+    ),
+    c(
         "/rules",
         "[remove N]",
         "what is always allowed in this folder",
@@ -232,6 +237,7 @@ impl App {
                 None
             }
             "/btw" => self.start_btw(arg),
+            "/live" => Some(self.live_command(arg)),
             "/stop" if self.compaction.is_some() && !(self.busy() && self.idle_compaction()) => {
                 self.cancel_compaction();
                 None

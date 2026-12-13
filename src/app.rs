@@ -136,6 +136,8 @@ pub struct App {
     /// Typed with Alt+Enter while the model works: goes into the very next
     /// request (after the current tool results) instead of waiting.
     pub steer_input: Vec<String>,
+    /// Live voice: what is heard (see `crate::app_live`).
+    pub live: crate::live::Live,
     /// The /btw panel, if open.
     pub btw: Option<crate::app_btw::Btw>,
     pub btw_seq: u64,
@@ -468,6 +470,7 @@ impl App {
             turn_tasks: tokio::task::JoinSet::new(),
             queued_input: Vec::new(),
             steer_input: Vec::new(),
+            live: Default::default(),
             btw: None,
             btw_seq: 0,
             permission_queue: std::collections::VecDeque::new(),
@@ -793,23 +796,35 @@ impl App {
         }
 
         self.messages.push(shown);
+        // Spoken words are in the model's context already: what else is sent goes after them.
+        let live = std::mem::take(&mut self.live.sending);
         let mut content = match recalled {
+            Some(block) if live => format!("{input}\n\n{}", block.trim_end()),
             Some(block) => format!("{}\n\n{input}", block.trim_end()),
             None => input.clone(),
         };
         self.skills_poll_with(false);
         if let Some(note) = self.skills_notice.take() {
-            content = format!("{note}\n\n{content}");
+            content = if live {
+                format!("{content}\n\n{note}")
+            } else {
+                format!("{note}\n\n{content}")
+            };
         }
-        if let Some(extra) = content.strip_suffix(input.as_str())
+        let extra = if live {
+            content.strip_prefix(input.as_str())
+        } else {
+            content.strip_suffix(input.as_str())
+        };
+        if let Some(extra) = extra
             && !extra.trim().is_empty()
         {
             self.messages.push(ChatEntry::Hidden(format!(
                 "also sent with this message:\n{}",
-                extra.trim_end()
+                extra.trim()
             )));
         }
-        let content = self.stamp(content);
+        let content = if live { content } else { self.stamp(content) };
         self.conversation.push(Message {
             role: "user".into(),
             content: Some(content),

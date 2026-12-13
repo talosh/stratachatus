@@ -1029,6 +1029,7 @@ impl App {
     pub fn maybe_idle_compact(&mut self) {
         if !self.config.context.auto_compact
             || self.compaction.is_some()
+            || self.live.talking()
             || self.warming
             || self.subagents_pending > 0
             || self.btw.as_ref().is_some_and(|b| !b.finished())

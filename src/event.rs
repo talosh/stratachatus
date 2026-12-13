@@ -105,4 +105,6 @@ pub enum AppEvent {
         chunk: String,
     },
     BackgroundTaskPoll,
+    /// Live voice (see `crate::live`).
+    Live(crate::live::Ev),
 }

@@ -3,6 +3,7 @@ mod app;
 mod app_btw;
 mod app_commands;
 mod app_context;
+mod app_live;
 mod app_prompt_view;
 mod app_schedule;
 mod app_skills;
@@ -21,6 +22,7 @@ mod config;
 mod event;
 mod history;
 mod line_edit;
+mod live;
 mod mcp;
 mod memory;
 mod migrate;
@@ -318,6 +320,7 @@ async fn main() -> Result<()> {
             .map(|d| autonomy::heartbeat_path(&d, &project_dir));
         app.auto_follow_schedule();
     }
+    app.live_start();
     // Tool list and system messages are final now: prefill them while the
     // user types the first message ([context] warm_on_start).
     app.warm_prefix();
@@ -517,6 +520,7 @@ async fn main() -> Result<()> {
                 | AppEvent::MemoryExtractionDone { .. }
                 | AppEvent::McpConnected { .. }
                 | AppEvent::McpError { .. }
+                | AppEvent::Live(_)
                 | AppEvent::Error(_) => {}
                 // Stream, tool, subagent, compression and background events:
                 // the work is moving (see the heartbeat's "stalled").
@@ -675,6 +679,7 @@ async fn main() -> Result<()> {
                     let done = matches!(stream_event, crate::api::client::StreamEvent::Done);
                     app.handle_stream_event(stream_event);
                     if done {
+                        app.live_done();
                         app.schedule_tick();
                     }
                 }
@@ -714,6 +719,7 @@ async fn main() -> Result<()> {
                 } => {
                     app.on_cache_warmed(id, kind, secs, prompt_tokens, error);
                 }
+                AppEvent::Live(ev) => app.live_event(ev),
                 AppEvent::IdleTick => {
                     app.schedule_tick();
                     app.skills_poll();

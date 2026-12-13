@@ -360,6 +360,14 @@ fn btw_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
 fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme, width: u16) {
     subagent_status_lines(lines, app, theme);
     btw_lines(lines, app, theme);
+    if let Some(heard) = app.live.pending() {
+        if lines.last().is_some_and(|l| l.width() > 0) {
+            lines.push(Line::raw(""));
+        }
+        let style = Style::default().fg(theme.queued);
+        let label = Span::styled("hearing: ", style.add_modifier(Modifier::BOLD));
+        labelled_block(lines, label, &heard, style, width);
+    }
     if app.steer_input.is_empty() && app.queued_input.is_empty() {
         return;
     }
