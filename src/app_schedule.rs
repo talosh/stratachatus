@@ -1087,4 +1087,39 @@ mod tests {
         });
         assert_eq!(shown.as_deref(), Some("◷ a (1/2)\nONE"));
     }
+
+    #[tokio::test]
+    async fn continuous_cycles_take_their_variants_in_turn() {
+        let (mut app, _d) = app_with_file(
+            "## Loop\n- when: continuous\n- pause: 30s\n- pick: cycle\n\nWatch prices.\n---\nReview a trade.\n",
+        );
+        app.auto_follow_schedule();
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            let past = Instant::now() - Duration::from_secs(120);
+            app.auto.human = past;
+            app.auto.due = Some((past, autonomy::Why::Pause));
+            app.stop_turn();
+            app.schedule_tick();
+            let turn = user_turns(&app).last().cloned().unwrap();
+            let shown = app.messages.iter().rev().find_map(|m| match m {
+                ChatEntry::System(t) if t.starts_with('↻') => Some(t.clone()),
+                _ => None,
+            });
+            sent.push((turn, shown.unwrap()));
+        }
+        assert!(sent[0].0.contains("Watch prices.") && !sent[0].0.contains("Review a trade."));
+        assert!(sent[1].0.contains("Review a trade.") && !sent[1].0.contains("Watch prices."));
+        assert!(sent[2].0.contains("Watch prices."));
+        assert!(
+            sent[0].1.starts_with("↻ Loop (1/2) · cycle 1"),
+            "{}",
+            sent[0].1
+        );
+        assert!(
+            sent[1].1.starts_with("↻ Loop (2/2) · cycle 2"),
+            "{}",
+            sent[1].1
+        );
+    }
 }
