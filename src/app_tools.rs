@@ -40,6 +40,9 @@ impl App {
         defs.extend(mcp);
         defs.extend(self.todo_tool_definitions());
         defs.push(crate::subagent::tool_definition());
+        if self.memory.is_some() {
+            defs.push(crate::memory::tool::definition());
+        }
         // Only when the loop's entry lets the model wait (`wait:`).
         if scope == Scope::Main
             && let Some(most) = self.auto_entry().and_then(|e| e.wait)
@@ -74,6 +77,7 @@ impl App {
         ExecEnv {
             mcp_servers: Arc::new(self.mcp_servers.clone()),
             mcp_tool_map: Arc::new(self.mcp_tool_map.clone()),
+            memory: self.memory.clone(),
         }
     }
 

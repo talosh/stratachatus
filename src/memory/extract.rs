@@ -109,6 +109,20 @@ pub fn load_transcript(
     Ok((out, last))
 }
 
+/// Characters of a session's passages not extracted yet.
+pub fn pending_chars(store: &Store, session_id: i64) -> Result<usize, MemoryError> {
+    let conn = store.conn();
+    let guard = conn.lock().expect("poisoned");
+    let n: i64 = guard.query_row(
+        "SELECT COALESCE(SUM(length(content)), 0) FROM chunks
+         WHERE session_id = ?1 AND seq > COALESCE(
+             (SELECT CAST(v AS INTEGER) FROM meta WHERE k = ?2), -1)",
+        params![session_id, extracted_key(session_id)],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as usize)
+}
+
 /// Note that a session was extracted up to `seq`.
 fn mark_extracted(store: &Store, session_id: i64, seq: i64) -> Result<(), MemoryError> {
     let conn = store.conn();
@@ -161,14 +175,15 @@ fn find_duplicate(
     Ok(None)
 }
 
-/// Insert or bump an extracted memory.
+/// Insert or bump an extracted memory. Returns its id, and whether it is
+/// new (false: an existing one said the same).
 pub fn upsert_extracted(
     store: Arc<Store>,
     kind: Kind,
     content: String,
     model: &str,
     emb: Option<Vec<f32>>,
-) -> Result<(), MemoryError> {
+) -> Result<(i64, bool), MemoryError> {
     let conn = store.conn();
     let mut guard = conn.lock().expect("poisoned");
     let ts = now();
@@ -176,11 +191,12 @@ pub fn upsert_extracted(
     let dup_id = find_duplicate(&guard, kind, &content, model, emb.as_deref())?;
 
     let tx = guard.transaction()?;
-    if let Some(id) = dup_id {
+    let saved = if let Some(id) = dup_id {
         tx.execute(
             "UPDATE memories SET updated_at = ?, use_count = use_count + 1 WHERE id = ?",
             params![ts, id],
         )?;
+        (id, false)
     } else {
         tx.execute(
             "INSERT INTO memories(kind, content, source, created_at, updated_at,
@@ -199,9 +215,10 @@ pub fn upsert_extracted(
         if let Some(v) = emb {
             vectors::put(&tx, Table::Memories, id, model, &v)?;
         }
-    }
+        (id, true)
+    };
     tx.commit()?;
-    Ok(())
+    Ok(saved)
 }
 
 /// Longest extraction reply, in tokens.

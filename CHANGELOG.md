@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.40] - 2026-12-14
+
+### Added
+
+- A `memory` tool for the model: `save` keeps a note (kind project,
+  reference, feedback or user; project or global scope) and merges it with
+  an earlier note that says the same; `search` returns dated notes and
+  earlier conversation passages for a query. The tool needs no approval and
+  is listed only when memory is on. The `<memory>` block names it. Without
+  it, the trading chat's model looked for `.chatus/memory.db` and inserted
+  two notes by hand, without embeddings.
+- Memory extraction during a session: every `memory.extract_every_minutes`
+  (180 by default; 0 = only at the end), while chatus is idle and at least
+  4,000 new characters were said, the session's new passages are extracted
+  as at `/exit`, and the session stays open. A continuous loop never ended
+  its session, so a 13-hour trading session saved nothing until it ended. A
+  turn stops the extraction, and it tries again 20 minutes later. A due
+  cycle waits for it as it does for compression. The header shows `saving
+  memories`, and the prompt cache is warmed again afterwards.
+
 ## [0.5.39] - 2026-12-14
 
 ### Added

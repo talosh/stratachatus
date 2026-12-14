@@ -161,6 +161,11 @@ pub struct MemoryConfig {
     /// Seconds /exit and /quit wait for end-of-session extraction to finish.
     #[serde(default = "default_extraction_timeout")]
     pub extraction_timeout_secs: u64,
+    /// Minutes between memory extractions during a session (0 = only when
+    /// it ends). A continuous loop never ends its session, so without these
+    /// nothing it learned was saved until /exit.
+    #[serde(default = "default_extract_every_minutes")]
+    pub extract_every_minutes: u64,
     /// Days archived conversation passages stay in the DB (0 = keep). Older
     /// ones are written to the memory log, then deleted with their vectors.
     #[serde(default = "default_archive_keep_days")]
@@ -177,6 +182,9 @@ pub struct MemoryConfig {
     pub backup_every_hours: u64,
 }
 
+fn default_extract_every_minutes() -> u64 {
+    180
+}
 fn default_archive_keep_days() -> u64 {
     180
 }
@@ -231,6 +239,7 @@ impl Default for MemoryConfig {
             embed_max_chars: 0,
             global_db: None,
             extraction_timeout_secs: default_extraction_timeout(),
+            extract_every_minutes: default_extract_every_minutes(),
             archive_keep_days: default_archive_keep_days(),
             memory_keep_days: 0,
             backup_keep: default_backup_keep(),

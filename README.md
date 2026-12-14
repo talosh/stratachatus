@@ -96,6 +96,7 @@ min_score_chunks = 0.74               # the same for passages of earlier convers
 # embedding_query_prefix = "Represent this sentence for searching relevant passages: "
 decay_half_life_days = 90             # time decay for curated memories
 extraction_on_clear = true            # run extraction on /clear
+extract_every_minutes = 180           # extraction during a long session (0 = only at its end)
 archive_keep_days = 180               # conversation passages kept (0 = forever)
 memory_keep_days = 0                  # remove memories unused this long (0 = never)
 backup_keep = 7                       # compressed backups kept per DB (0 = none)
@@ -135,13 +136,26 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 | `/forget <id>` | Delete a memory by ID |
 | `/memory [limit]` | List recent memories |
 
+### The memory tool
+
+The model has a `memory` tool. `action: "save"` keeps one note (`content`,
+at most 2,000 characters). `kind` is project (the default), reference,
+feedback or user. Feedback and user notes go to the global DB unless `scope`
+says otherwise; the other kinds go to the project DB. A note that says the
+same as an earlier one of its kind is merged with it, as extraction does.
+`action: "search"` returns notes and earlier conversation passages for a
+`query`, dated, best first (`limit`, default 8). The tool needs no approval.
+Before it existed, the model had no way to save a note: it went looking for
+`memory.db` and inserted rows by hand, without embeddings.
+
 ### How It Works
 
 1. **Automatic archival**: Each conversation turn is chunked (500 tokens, 50-token overlap), embedded, and stored in the project database
 2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. So are the scheduled messages and cycle prompts chatus sent itself: each one would mostly match its own earlier copies. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
-3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block
+3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block, which also names the memory tool
 4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories (thinking off, at most 2048 tokens, no strata conversation checkpoint). After `/clear` it runs in the background; `/exit` returns at once and leaves it to a detached `chatus --extract-session` process that survives closing the terminal or ssh, logging to `~/.cache/chatus/extract.log`
-5. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
+5. **During long sessions**: every `extract_every_minutes` (3 hours by default), when there are at least 4,000 new characters, the same extraction runs on what was said since the last one, while chatus is idle. The session stays open. A continuous loop never ends its session, so before this, nothing it learned was saved until `/exit`. A turn, from you or the loop, stops the extraction, and it tries again 20 minutes later. A due cycle waits for it up to three minutes, as it does for compression. The header shows `saving memories` meanwhile, and afterwards the prompt cache is warmed again
+6. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
 
 Memories are scoped: global memories appear in all projects, project memories only in their project.
 

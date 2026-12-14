@@ -101,6 +101,11 @@ pub enum AppEvent {
     MemoryExtractionDone {
         message: String,
     },
+    /// Extraction during a session finished. Ok(true): the model was asked
+    /// (the prompt cache may need warming again); Ok(false): too little new.
+    MemoryCheckpointDone {
+        result: Result<bool, String>,
+    },
     BackgroundTaskDone {
         label: String,
         result: String,

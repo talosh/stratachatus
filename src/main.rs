@@ -527,6 +527,7 @@ async fn main() -> Result<()> {
                 | AppEvent::ContextLimit { .. }
                 | AppEvent::MemoryStatus { .. }
                 | AppEvent::MemoryExtractionDone { .. }
+                | AppEvent::MemoryCheckpointDone { .. }
                 | AppEvent::McpConnected { .. }
                 | AppEvent::McpError { .. }
                 | AppEvent::Error(_)
@@ -821,6 +822,9 @@ async fn main() -> Result<()> {
                     app.messages.push(app::ChatEntry::System(message));
                     app.warm_prefix();
                 }
+                AppEvent::MemoryCheckpointDone { result } => {
+                    app.on_memory_checkpoint(result);
+                }
                 AppEvent::BackgroundTaskDone {
                     label,
                     result,
@@ -862,6 +866,7 @@ async fn main() -> Result<()> {
         }
         if event_rx.is_empty() {
             app.maybe_idle_compact();
+            app.maybe_memory_checkpoint();
         }
         app.keep_bounded();
         app.save_chat();

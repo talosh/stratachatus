@@ -242,6 +242,10 @@ pub struct App {
     /// Where the chat is saved for --continue; main() sets it (None in tests).
     pub chat_store: Option<crate::resume::ChatStore>,
     pub memory_disabled_reason: Option<String>,
+    /// Memory extraction during the session, while idle (see
+    /// `maybe_memory_checkpoint`), and when the next one is due.
+    pub memory_checkpoint: Option<tokio::task::JoinHandle<()>>,
+    pub next_checkpoint: std::time::Instant,
 }
 
 /// Theme color roles for `ChatEntry::Styled`.
@@ -433,6 +437,7 @@ impl App {
             .and_then(crate::thinking::Level::parse)
             .unwrap_or(crate::thinking::Level::Default);
         let thinking_budget = config.defaults.reasoning_budget_tokens;
+        let checkpoint_every = config.memory.extract_every_minutes;
         Ok(Self {
             messages: Vec::new(),
             conversation: conversation.into(),
@@ -551,6 +556,9 @@ impl App {
             resume_session: None,
             chat_store: None,
             memory_disabled_reason: None,
+            memory_checkpoint: None,
+            next_checkpoint: std::time::Instant::now()
+                + std::time::Duration::from_secs(checkpoint_every * 60),
         })
     }
 
@@ -565,7 +573,8 @@ impl App {
         }
         let mut s = String::from(
             "<memory>\nNotes recalled from earlier sessions (they may not be relevant to this \
-             message; if two disagree, trust the later date):\n",
+             message; if two disagree, trust the later date; the memory tool saves new ones \
+             and searches for more):\n",
         );
         for it in items {
             let scope = match it.scope {
@@ -924,6 +933,10 @@ impl App {
                 self.steer_input.clear();
                 self.btw = None; // it was about the old conversation
                 let mut extracting = false;
+                // The extraction below covers what it was reading.
+                if let Some(t) = self.memory_checkpoint.take() {
+                    t.abort();
+                }
                 if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id)
                     && self.config.memory.extraction_on_clear
                 {

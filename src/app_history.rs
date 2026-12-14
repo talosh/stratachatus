@@ -9,6 +9,13 @@ use crate::app::{App, ChatEntry};
 
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(24 * 3600);
 
+/// The least new conversation worth a memory extraction.
+const CHECKPOINT_MIN_CHARS: usize = 4000;
+/// Longest a memory extraction during the session may take.
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(600);
+/// After an extraction gave way to a turn: when it tries again.
+const CHECKPOINT_RETRY: Duration = Duration::from_secs(20 * 60);
+
 impl App {
     /// Run after every batch of events, before the chat is saved.
     pub fn keep_bounded(&mut self) {
@@ -185,6 +192,75 @@ impl App {
         self.memory_upkeep();
     }
 
+    /// Save memories from what was said since the last extraction, every
+    /// `memory.extract_every_minutes`. A model call, so only while nothing
+    /// else runs: a turn, compaction or warm-up stops it (`preempt_maintenance`)
+    /// and a continuous cycle waits for it as for compression.
+    pub fn maybe_memory_checkpoint(&mut self) {
+        let every = self.config.memory.extract_every_minutes;
+        let (Some(svc), Some(sid)) = (self.memory.clone(), self.memory_session_id) else {
+            return;
+        };
+        if every == 0
+            || self.memory_checkpoint.is_some()
+            || Instant::now() < self.next_checkpoint
+            || self.should_quit
+            || !self.idle()
+            || self.compaction.is_some()
+            || self.warming
+            || self.subagents_pending > 0
+            || self.btw.as_ref().is_some_and(|b| !b.finished())
+            || self.clear_task.as_ref().is_some_and(|t| !t.is_finished())
+        {
+            return;
+        }
+        let api = self.api_client.clone();
+        let model = self.active_model.clone();
+        let tx = self.event_tx.clone();
+        self.memory_checkpoint = Some(tokio::spawn(async move {
+            let result = match tokio::time::timeout(
+                CHECKPOINT_TIMEOUT,
+                svc.checkpoint(&api, sid, model, CHECKPOINT_MIN_CHARS),
+            )
+            .await
+            {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err(format!("timed out after {}s", CHECKPOINT_TIMEOUT.as_secs())),
+            };
+            let _ = tx.send(crate::event::AppEvent::MemoryCheckpointDone { result });
+        }));
+    }
+
+    /// A turn starts: the extraction gives way and tries again later. What
+    /// it read is read again then (it is marked done only at its end).
+    pub(crate) fn pause_memory_checkpoint(&mut self) {
+        if let Some(task) = self.memory_checkpoint.take() {
+            task.abort();
+            self.next_checkpoint = Instant::now() + CHECKPOINT_RETRY;
+        }
+    }
+
+    pub fn on_memory_checkpoint(&mut self, result: Result<bool, String>) {
+        if self.memory_checkpoint.take().is_none() {
+            return; // given way meanwhile
+        }
+        let every = Duration::from_secs(self.config.memory.extract_every_minutes * 60);
+        self.next_checkpoint = Instant::now() + every;
+        let hours = every.as_secs_f64() / 3600.0;
+        match result {
+            Ok(false) => {}
+            Ok(true) => {
+                self.messages.push(ChatEntry::System(format!(
+                    "Memories saved from this session so far (every {hours:.1}h; /memory lists them)."
+                )));
+                self.rewarm_after_checkpoint();
+            }
+            Err(e) => self.messages.push(ChatEntry::System(format!(
+                "Memories not saved: {e}. Next try in {hours:.1}h."
+            ))),
+        }
+    }
+
     /// Back up the memory DBs and let go of what is past its age, in the
     /// background. Says so in the chat when something was let go or it
     /// failed.
@@ -256,6 +332,50 @@ mod tests {
             }
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_memory_checkpoint_gives_way_to_a_turn_and_says_when_it_saved() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Default::default(), Default::default(), tx, None).unwrap();
+        let pending = || Some(tokio::spawn(std::future::pending::<()>()));
+        app.memory_checkpoint = pending();
+        assert_eq!(app.maintenance().as_deref(), Some("saving memories"));
+
+        // A turn starts: it stops, and tries again in 20 minutes.
+        app.preempt_maintenance();
+        assert!(app.memory_checkpoint.is_none() && app.maintenance().is_none());
+        let wait = app.next_checkpoint - Instant::now();
+        assert!(wait > Duration::from_secs(19 * 60) && wait <= CHECKPOINT_RETRY);
+        // Its result, if it still arrives, changes nothing.
+        let n = app.messages.len();
+        app.on_memory_checkpoint(Ok(true));
+        assert_eq!(app.messages.len(), n);
+
+        app.memory_checkpoint = pending();
+        app.on_memory_checkpoint(Ok(false));
+        assert_eq!(app.messages.len(), n, "nothing new: nothing to say");
+        let every = Duration::from_secs(app.config.memory.extract_every_minutes * 60);
+        assert!(app.next_checkpoint - Instant::now() > every - Duration::from_secs(60));
+
+        app.memory_checkpoint = pending();
+        app.on_memory_checkpoint(Ok(true));
+        app.memory_checkpoint = pending();
+        app.on_memory_checkpoint(Err("timed out after 600s".into()));
+        let said: Vec<_> = app.messages[n..]
+            .iter()
+            .map(|m| match m {
+                ChatEntry::System(t) => t.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "Memories saved from this session so far (every 3.0h; /memory lists them).",
+                "Memories not saved: timed out after 600s. Next try in 3.0h."
+            ]
+        );
     }
 
     #[tokio::test]

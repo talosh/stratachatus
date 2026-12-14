@@ -1,5 +1,6 @@
 //! Long-term memory: curated facts + conversation archive.
 
+pub mod tool;
 pub mod types;
 
 mod chunk;
@@ -136,6 +137,32 @@ impl MemoryService {
             }
             tx.commit()?;
             Ok(id)
+        })
+        .await
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
+    }
+
+    /// A note the model saved with the memory tool. One that says the same
+    /// as an existing note of its kind is merged with it, as extraction does.
+    /// Returns its id, and whether it is new.
+    pub async fn note(
+        &self,
+        content: String,
+        kind: Kind,
+        scope: Scope,
+    ) -> Result<(i64, bool), MemoryError> {
+        let emb = self
+            .embed
+            .embed(vec![content.clone()])
+            .await?
+            .and_then(|mut v| v.pop());
+        let store = match scope {
+            Scope::Global => Arc::clone(&self.global),
+            Scope::Project => Arc::clone(&self.project),
+        };
+        let model = self.embed.model().to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::memory::extract::upsert_extracted(store, kind, content, &model, emb)
         })
         .await
         .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
@@ -417,6 +444,16 @@ impl MemoryService {
         query: &str,
         conversation: &str,
     ) -> Result<Vec<RetrievedItem>, MemoryError> {
+        self.find(query, conversation, self.top_n).await
+    }
+
+    /// As [`recall`](Self::recall), with at most `top_n` results.
+    pub async fn find(
+        &self,
+        query: &str,
+        conversation: &str,
+        top_n: usize,
+    ) -> Result<Vec<RetrievedItem>, MemoryError> {
         // Without a vector, words alone decide.
         let embedded = self
             .embed
@@ -434,7 +471,7 @@ impl MemoryService {
         // chunks are stored with their whitespace collapsed
         let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let conversation = one_line(conversation);
-        let (top_n, half_life) = (self.top_n, self.decay_half_life_days);
+        let half_life = self.decay_half_life_days;
         let cutoffs = self.cutoffs;
 
         tokio::task::spawn_blocking(move || {
@@ -572,6 +609,38 @@ impl MemoryService {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Extraction during a session: what was said since the last one, when
+    /// it is at least `min_chars`. The session stays open, and the next
+    /// extraction (or the one at its end) starts where this one stopped.
+    /// Ok(false): too little new, the model was not asked.
+    pub async fn checkpoint(
+        &self,
+        api: &crate::api::client::ApiClient,
+        session_id: i64,
+        model_name: String,
+        min_chars: usize,
+    ) -> Result<bool, MemoryError> {
+        let store = Arc::clone(&self.project);
+        let pending = tokio::task::spawn_blocking(move || {
+            crate::memory::extract::pending_chars(&store, session_id)
+        })
+        .await
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))??;
+        if pending < min_chars {
+            return Ok(false);
+        }
+        crate::memory::extract::run(
+            api,
+            &self.embed,
+            Arc::clone(&self.project),
+            Arc::clone(&self.global),
+            session_id,
+            model_name,
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Count an unparseable extraction reply for this session (kept in `meta`,
@@ -835,6 +904,89 @@ mod tests {
             }
         });
         server(url)
+    }
+
+    #[tokio::test]
+    async fn the_memory_tool_saves_merges_and_searches() {
+        let (_d, mut svc, _) = service().await;
+        svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
+        let run = |args: serde_json::Value| {
+            let svc = &svc;
+            async move { tool::execute(Some(svc), &args.to_string()).await }
+        };
+        let fact = "The XRP maker line stays closed after the 2026-12-14 review.";
+        let (text, ok) = run(serde_json::json!({"action": "save", "content": fact})).await;
+        assert!(
+            ok && text.starts_with("Saved as note #") && text.contains("(project/project)"),
+            "{text}"
+        );
+        let (text, ok) = run(serde_json::json!({"action": "save", "content": fact})).await;
+        assert!(ok && text.contains("already says this"), "{text}");
+        let (text, ok) = run(serde_json::json!(
+            {"action": "save", "kind": "feedback", "content": "Report in UTC times."}))
+        .await;
+        assert!(ok && text.contains("(global/feedback)"), "{text}");
+        assert_eq!(svc.list(Scope::Project, 10).await.unwrap().len(), 1);
+        assert_eq!(svc.list(Scope::Global, 10).await.unwrap().len(), 1);
+
+        let (text, ok) =
+            run(serde_json::json!({"action": "search", "query": "XRP maker line"})).await;
+        assert!(
+            ok && text.contains("project/project") && text.contains(fact),
+            "{text}"
+        );
+        // (The test embedder gives every text the same vector: no words, no vector.)
+        let (_e, empty, _) = service().await;
+        let (text, ok) =
+            tool::execute(Some(&empty), r#"{"action":"search","query":"zebra"}"#).await;
+        assert!(ok && text.starts_with("No saved notes"), "{text}");
+
+        for (args, says) in [
+            (
+                serde_json::json!({"action": "save", "content": " "}),
+                "content is empty",
+            ),
+            (
+                serde_json::json!({"action": "save", "content": "x".repeat(2001)}),
+                "2001 characters",
+            ),
+            (
+                serde_json::json!({"action": "save", "content": "x", "kind": "todo"}),
+                "unknown kind",
+            ),
+            (
+                serde_json::json!({"action": "save", "content": "x", "scope": "team"}),
+                "unknown scope",
+            ),
+            (serde_json::json!({"action": "search"}), "query is empty"),
+            (serde_json::json!({"action": "forget"}), "unknown action"),
+        ] {
+            let (text, ok) = run(args).await;
+            assert!(!ok && text.contains(says), "{text}");
+        }
+        let (text, ok) = tool::execute(None, r#"{"action":"search","query":"x"}"#).await;
+        assert!(!ok && text.contains("not available"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_reads_only_what_is_new_and_keeps_the_session_open() {
+        let (_d, svc, id) = service().await;
+        let down = ApiClient::new(dead_server());
+        // "hello" alone: too little to ask the model (it is down, and not asked).
+        assert!(!svc.checkpoint(&down, id, "m".into(), 4000).await.unwrap());
+        let long = "The spread gate stayed closed through the night. ".repeat(100);
+        svc.archive_turn(id, "assistant", long).await.unwrap();
+        assert!(svc.checkpoint(&down, id, "m".into(), 4000).await.is_err());
+        let up = chat_server(GOOD).await;
+        assert!(svc.checkpoint(&up, id, "m".into(), 4000).await.unwrap());
+        assert!(!ended(&svc, id), "the session goes on");
+        assert_eq!(svc.list(Scope::Project, 10).await.unwrap().len(), 1);
+        // Read: the next one has nothing new.
+        assert!(!svc.checkpoint(&down, id, "m".into(), 1).await.unwrap());
+        svc.archive_turn(id, "user", "And then?".into())
+            .await
+            .unwrap();
+        assert!(svc.checkpoint(&down, id, "m".into(), 1).await.is_err());
     }
 
     async fn recalled(svc: &MemoryService, q: &str, conversation: &str) -> Vec<String> {

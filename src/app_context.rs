@@ -1116,6 +1116,19 @@ impl App {
         }
     }
 
+    /// After a memory extraction: read the conversation into the cache again
+    /// if the server had it, in case that request pushed it out.
+    pub(crate) fn rewarm_after_checkpoint(&mut self) {
+        if self.config.context.warm_after_idle_compact
+            && self.idle()
+            && self.compaction.is_none()
+            && !self.warming
+            && self.served_revision == Some(self.context_revision)
+        {
+            self.warm_cache();
+        }
+    }
+
     /// After a compaction: prefill the whole (new, shorter) conversation.
     fn warm_cache(&mut self) {
         self.warm_revision = self.context_revision;
@@ -1241,6 +1254,7 @@ impl App {
 
     pub(crate) fn preempt_maintenance(&mut self) {
         self.cancel_warm();
+        self.pause_memory_checkpoint();
         if let Some(job) = self
             .compaction
             .as_mut()
@@ -1274,6 +1288,7 @@ impl App {
         if !self.config.context.auto_compact
             || self.compaction.is_some()
             || self.warming
+            || self.memory_checkpoint.is_some()
             || self.subagents_pending > 0
             || self.btw.as_ref().is_some_and(|b| !b.finished())
             || self.clear_task.as_ref().is_some_and(|t| !t.is_finished())
@@ -1322,14 +1337,19 @@ impl App {
         }
     }
 
-    /// Background work in progress: a segment, full compaction or warm-up.
+    /// Background work in progress: a segment, full compaction, warm-up or
+    /// memory extraction.
     pub fn maintenance(&self) -> Option<String> {
         match &self.compaction {
             Some(job) => Some(match job.ticket {
                 Some(t) => format!("compressing segment {}", t.id),
                 None => format!("full compaction ({})", job.reason.label()),
             }),
-            None => self.warming.then(|| "warming cache".into()),
+            None if self.warming => Some("warming cache".into()),
+            None => self
+                .memory_checkpoint
+                .is_some()
+                .then(|| "saving memories".into()),
         }
     }
 
