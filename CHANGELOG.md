@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.35] - 2026-12-14
+
+### Added
+
+- Scheduled messages can have several variants. With `- pick: cycle` or
+  `- pick: random`, an entry's text is split at `---` lines outside code
+  fences. `cycle` sends the variants in order. `random` deals them from a
+  shuffled deck: each once per round, and a round never starts with the
+  variant that just ran. A variant is chosen when the message is queued
+  (and for each continuous cycle). A queued message keeps its variant
+  through edits. The position survives restarts in the schedule state file.
+  The chat shows `◷ NAME (2/3)` and `/schedule` shows `3 variants, random`.
+  Without `pick`, the text is one message as before.
+
+### Fixed
+
+- The schedule state file is shared by every chatus. Each instance now
+  replaces only its own entries when it saves, and writes the file whole
+  (to a temporary file, then renamed). Before, the last instance to save
+  overwrote the others' last runs.
+
 ## [0.5.34] - 2026-12-14
 
 ### Fixed

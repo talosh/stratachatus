@@ -676,12 +676,45 @@ Re-read the todo list and say in one line whether you are on track.
 | `mode` | `queue` (default): sent when the model is idle and the input line is empty. `interrupt`: sent right away when idle; while the model is working, it goes into the very next request, after the current tool results, instead of waiting for the task to finish |
 | `missed` | `skip` (default) or `once`: a run missed while chatus was not running is sent once at startup |
 | `enabled` | `true` (default) / `false` |
+| `pick` | `cycle` or `random`: the message is several variants separated by `---` lines (below) |
+
+With `pick`, an entry holds several messages. Put a `---` line between them.
+A `---` inside a code fence is not a separator.
+
+```markdown
+## Operational watchdog
+- when: every 1h
+- pick: random
+
+Review price moves since your last check.
+
+---
+
+Pick one recent paper trade and evaluate how it played out.
+
+---
+
+Delegate one research question you have been putting off.
+```
+
+`cycle` sends the variants in order: 1, 2, 3, 1, … `random` deals them from
+a shuffled deck, so each variant comes once per round. A new round never
+starts with the variant that just ran: plain random repeats itself more
+often than it seems to. The variant is chosen when the message is queued. A
+queued message keeps its variant through edits, as long as that variant
+still exists. The position in the cycle or deck survives restarts. Without
+`pick`, the text is one message as before, `---` lines included. This works
+for `when: continuous` too, where it varies what each cycle focuses on. The
+chat shows which variant was sent (`◷ NAME (2/3)`, `↻ NAME (2/3) · cycle 7`),
+and `/schedule` shows how many variants each entry has.
 
 The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
 shows `◷ NAME`. A message that is still waiting is not queued twice. Files are
 re-read when they change, no restart needed (checked every 10 s, which is also
 the timing resolution); a message still waiting is sent as edited, or not at all
-if removed or disabled. Last runs are kept in `~/.local/state/chatus/schedule-state.json`.
+if removed or disabled. Last runs and variant positions are kept in
+`~/.local/state/chatus/schedule-state.json`. Several chatus instances share
+that file, and each one saves only its own entries.
 
 `/schedule` lists entries with next and last run; `/schedule run NAME` sends
 one now; `/schedule pause` / `resume`; `/schedule reload`.

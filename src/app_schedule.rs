@@ -41,7 +41,14 @@ impl App {
     }
 
     fn scheduled_shown(e: &Entry) -> ChatEntry {
-        ChatEntry::User(format!("◷ {}\n{}", e.name, e.body))
+        ChatEntry::User(format!("◷ {}{}\n{}", e.name, Self::variant_note(e), e.body))
+    }
+
+    /// " (2/3)" for an entry with several variants.
+    fn variant_note(e: &Entry) -> String {
+        e.variant_label()
+            .map(|v| format!(" ({v})"))
+            .unwrap_or_default()
     }
 
     /// Re-read edited files. Messages already waiting follow the edit: new
@@ -58,10 +65,15 @@ impl App {
             .chain(std::mem::take(&mut self.schedule_queue));
         for old in waiting {
             let now = s.entries.iter().find(|e| e.key() == old.key());
-            match now.filter(|e| e.enabled).cloned() {
-                Some(e) if e.mode == Mode::Interrupt => self.schedule_inject.push(e),
-                Some(e) => self.schedule_queue.push(e),
-                None => {}
+            // The variant it was given, as edited; a new pick if it is gone.
+            let e = match now.filter(|e| e.enabled).cloned() {
+                Some(e) if old.variant < e.bodies.len() => e.with_variant(old.variant),
+                Some(e) => s.pick(&e),
+                None => continue,
+            };
+            match e.mode {
+                Mode::Interrupt => self.schedule_inject.push(e),
+                Mode::Queue => self.schedule_queue.push(e),
             }
         }
         let n = s.entries.len();
@@ -93,9 +105,14 @@ impl App {
         };
         for e in s.take_due(now) {
             let queued = |list: &[Entry]| list.iter().any(|q| q.key() == e.key());
+            // A variant is picked only for a message that goes in the queue.
             match e.mode {
-                Mode::Interrupt if !queued(&self.schedule_inject) => self.schedule_inject.push(e),
-                Mode::Queue if !queued(&self.schedule_queue) => self.schedule_queue.push(e),
+                Mode::Interrupt if !queued(&self.schedule_inject) => {
+                    self.schedule_inject.push(s.pick(&e))
+                }
+                Mode::Queue if !queued(&self.schedule_queue) => {
+                    self.schedule_queue.push(s.pick(&e))
+                }
                 _ => {} // still waiting from last time: no duplicates
             }
         }
@@ -234,6 +251,10 @@ impl App {
         {
             return;
         }
+        let e = match self.scheduler.as_mut() {
+            Some(s) => s.pick(&e),
+            None => e,
+        };
         self.send_continuation(&e, now);
     }
 
@@ -257,7 +278,7 @@ impl App {
                 bg.join(", ")
             ));
         }
-        let mut shown = format!("↻ {} · cycle {n}", e.name);
+        let mut shown = format!("↻ {}{} · cycle {n}", e.name, Self::variant_note(e));
         for note in &notes {
             shown.push_str(&format!("\n{note}"));
         }
@@ -531,6 +552,7 @@ impl App {
                     return self.auto_start();
                 }
                 s.mark_run(&e, Local::now());
+                let e = s.pick(&e);
                 match e.mode {
                     Mode::Interrupt => self.schedule_inject.push(e),
                     Mode::Queue => self.schedule_queue.push(e),
@@ -615,8 +637,10 @@ impl App {
                 Mode::Interrupt => "interrupt",
             };
             out.push_str(&format!(
-                "  {} — {} · {mode} · next {next} · last {last}\n",
-                e.name, e.when_text
+                "  {} — {} · {mode}{} · next {next} · last {last}\n",
+                e.name,
+                e.when_text,
+                Self::variants_report(e)
             ));
         }
         if !self.schedule_queue.is_empty() || !self.schedule_inject.is_empty() {
@@ -641,6 +665,16 @@ impl App {
         out
     }
 
+    /// " · 3 variants, random" for /schedule.
+    fn variants_report(e: &Entry) -> String {
+        let how = match e.pick {
+            crate::schedule::Pick::One => return String::new(),
+            crate::schedule::Pick::Cycle => "in turn",
+            crate::schedule::Pick::Random => "random",
+        };
+        format!(" · {} variants, {how}", e.bodies.len())
+    }
+
     fn continuous_report(&self, e: &Entry) -> String {
         let limit = match e.max_per_hour {
             0 => "no hourly limit".to_string(),
@@ -651,9 +685,10 @@ impl App {
             None => "no next_cycle".to_string(),
         };
         let mut out = format!(
-            "  {} — continuous · pause {} · {limit} · {wait}",
+            "  {} — continuous · pause {} · {limit} · {wait}{}",
             e.name,
-            span(e.pause)
+            span(e.pause),
+            Self::variants_report(e)
         );
         let now = Instant::now();
         match self.auto.lock {
@@ -1022,5 +1057,34 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         app.schedule_tick();
         assert!(app.scheduler.as_ref().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_variant_follows_edits_and_is_shown() {
+        let (mut app, d) =
+            app_with_file("## a\n- when: every 1h\n- pick: cycle\n\none\n---\ntwo\n---\nthree\n");
+        let file = d.path().join("SCHEDULE.md");
+        app.waiting_for_response = true;
+        app.handle_schedule_command(Some("run a"));
+        assert_eq!(app.schedule_queue.len(), 1);
+        assert_eq!(app.schedule_queue[0].body, "one");
+        // Edited while it waits: the same variant, as edited.
+        std::fs::write(
+            &file,
+            "## a\n- when: every 1h\n- pick: cycle\n\nONE\n---\nTWO\n",
+        )
+        .unwrap();
+        app.schedule_tick();
+        assert_eq!(app.schedule_queue[0].body, "ONE");
+        let report = app.handle_schedule_command(None);
+        assert!(report.contains("2 variants, in turn"), "{report}");
+        app.waiting_for_response = false;
+        app.turn_busy = false;
+        app.schedule_tick();
+        let shown = app.messages.iter().rev().find_map(|m| match m {
+            ChatEntry::User(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(shown.as_deref(), Some("◷ a (1/2)\nONE"));
     }
 }
