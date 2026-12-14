@@ -58,6 +58,16 @@ impl History {
         self.replace(i..i + 1, msg);
         true
     }
+    /// Change message `i` (it gets a new ID, as with `set_content`).
+    pub fn update(&mut self, i: usize, change: impl FnOnce(&mut Message)) -> bool {
+        let mut msg = self[i].clone();
+        change(&mut msg);
+        if msg == self[i] {
+            return false;
+        }
+        self.replace(i..i + 1, msg);
+        true
+    }
     pub fn push(&mut self, m: Message) {
         self.insert(self.len(), m);
     }

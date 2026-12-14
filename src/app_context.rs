@@ -64,6 +64,10 @@ pub struct Compaction {
     pub progress: watch::Receiver<SummaryProgress>,
     before_tokens: u64,
     snapshot: Vec<Message>,
+    /// The request was shortened to fit the window (see `fit_summary_request`).
+    fitted: bool,
+    /// Estimated tokens of the summary instruction.
+    instruction_tokens: u64,
 }
 
 impl Drop for Compaction {
@@ -121,6 +125,8 @@ pub struct CompactOutcome {
     /// The server answered but the summary did not end normally (output
     /// cap, tool call). A link or server error leaves this false.
     pub incomplete: bool,
+    /// What was written when the summary reached its output cap.
+    pub partial: Option<String>,
 }
 
 impl App {
@@ -420,7 +426,14 @@ impl App {
         }
     }
 
+    /// Send the conversation as it is, after making room if a reply would
+    /// not fit: a failed or impossible compaction must not end in a request
+    /// the server refuses on every cycle.
     fn send_next_request(&mut self) {
+        if !self.fits_window() && !(self.drop_old_detail() && self.fits_window()) {
+            self.context_full();
+            return;
+        }
         self.start_streaming();
     }
 
@@ -523,11 +536,16 @@ impl App {
                 cut - head, self.conversation.len() - cut
             )));
         }
-        let request = self.summary_chat_request(
+        let mut request = self.summary_chat_request(
             snapshot,
             incremental.then(|| range.clone()),
             focus.as_deref(),
         );
+        let instruction_tokens = request.messages.last().map_or(0, compact::est_tokens);
+        let fitted = !incremental && {
+            let replaced: Vec<usize> = range.clone().filter(|&i| eligible[i]).collect();
+            self.fit_summary_request(&mut request, snapshot, &replaced, cut, focus.as_deref())
+        };
         let client = ApiClient::new(self.api_client.server().clone());
         let tx = self.event_tx.clone();
         self.compact_seq += 1;
@@ -566,8 +584,171 @@ impl App {
             } else {
                 snapshot.to_vec()
             },
+            fitted,
+            instruction_tokens,
         });
         true
+    }
+
+    /// A full summary request that would not fit the window with room for
+    /// the summary is rebuilt from less: without the thinking of the replies
+    /// it replaces, then without the recent messages it keeps, then with
+    /// long outputs cut (see `compact::fitted_summary_request`). The server
+    /// reads it all again, but a request it refuses frees nothing. Returns
+    /// whether the request was rebuilt.
+    fn fit_summary_request(
+        &self,
+        request: &mut ChatRequest,
+        snapshot: &[Message],
+        replaced: &[usize],
+        keep_from: usize,
+        focus: Option<&str>,
+    ) -> bool {
+        let Some((window, _)) = self.context_limit else {
+            return false;
+        };
+        let cap = self.config.context.summary_max_tokens;
+        let limit = window.saturating_sub(u64::from(cap) + estimate_margin(window));
+        let instruction = request.messages.last().map_or(0, compact::est_tokens);
+        if self.estimate_prompt_tokens() + instruction <= limit {
+            return false;
+        }
+        let (messages, _) = compact::fitted_summary_request(
+            snapshot,
+            replaced,
+            keep_from,
+            focus,
+            compact::summary_budget(cap).1,
+            limit.saturating_sub(self.tool_defs_est_tokens()),
+            self.estimate_scale(),
+        );
+        request.messages = messages;
+        true
+    }
+
+    /// How much the server counted over our estimate of what it last
+    /// counted: at least 1, so a rebuilt request errs on the short side.
+    fn estimate_scale(&self) -> f64 {
+        match self.context_used {
+            Some((used, false))
+                if self.usage_conv_len > 0 && self.usage_conv_len <= self.conversation.len() =>
+            {
+                let ours = compact::est_tokens_all(&self.conversation[..self.usage_conv_len])
+                    + self.tool_defs_est_tokens();
+                (used as f64 / ours.max(1) as f64).clamp(1.0, 2.0)
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Whether the next request leaves room for a reply in the window
+    /// (always, when the window is unknown).
+    pub(crate) fn fits_window(&self) -> bool {
+        self.context_limit.is_none_or(|(window, _)| {
+            self.estimate_prompt_tokens() + reply_room(window) + estimate_margin(window) <= window
+        })
+    }
+
+    /// Without the model: leave out the thinking of older replies, oldest
+    /// first, then replace the largest older tool outputs with a short note,
+    /// until the prompt is below the compaction threshold (at least: fits
+    /// the window). The recent messages compaction keeps are not touched.
+    /// Returns whether anything was dropped.
+    pub(crate) fn drop_old_detail(&mut self) -> bool {
+        let Some((window, _)) = self.context_limit else {
+            return false;
+        };
+        let fits = window.saturating_sub(reply_room(window) + estimate_margin(window));
+        let target = self.compact_threshold().map_or(fits, |t| t.min(fits));
+        let before = self.estimate_prompt_tokens();
+        let scale = self.estimate_scale();
+        let mut left = before;
+        let eligible = self.eligibility();
+        let older: Vec<usize> = (0..self.conversation.len())
+            .filter(|&i| eligible[i])
+            .collect();
+        let (mut thinking, mut outputs) = (0, 0);
+        for &i in &older {
+            if left <= target {
+                break;
+            }
+            let Some(r) = self.conversation[i].reasoning_content.as_deref() else {
+                continue;
+            };
+            let freed = compact::est_text_tokens(r);
+            if self.conversation.update(i, |m| m.reasoning_content = None) {
+                left = left.saturating_sub(compact::scaled(freed, scale));
+                thinking += 1;
+            }
+        }
+        let mut tools: Vec<(u64, usize)> = older
+            .iter()
+            .filter(|&&i| self.conversation[i].role == "tool")
+            .map(|&i| (compact::est_tokens(&self.conversation[i]), i))
+            .collect();
+        tools.sort_unstable_by(|a, b| b.cmp(a));
+        for (size, i) in tools {
+            if left <= target || size < 256 {
+                break;
+            }
+            let text = self.conversation[i].content.clone().unwrap_or_default();
+            let note = compact::dropped_output(&text);
+            let freed = size.saturating_sub(compact::est_text_tokens(&note) + 4);
+            if self.conversation.set_content(i, note) {
+                left = left.saturating_sub(compact::scaled(freed, scale));
+                outputs += 1;
+            }
+        }
+        if thinking + outputs == 0 {
+            return false;
+        }
+        // Edited messages have new IDs: retire the idle work planned on them.
+        let eligible = self.eligibility();
+        self.ledger.plan(&self.conversation, &eligible);
+        self.context_revision += 1;
+        self.request_seq += 1;
+        self.estimate_context();
+        let after = self.estimate_prompt_tokens();
+        let what = match (thinking, outputs) {
+            (0, o) => format!("{o} older tool output{}", plural(o)),
+            (t, 0) => format!(
+                "the thinking of {t} older repl{}",
+                if t == 1 { "y" } else { "ies" }
+            ),
+            (t, o) => format!(
+                "the thinking of {t} older repl{} and {o} older tool output{}",
+                if t == 1 { "y" } else { "ies" },
+                plural(o)
+            ),
+        };
+        self.messages.push(ChatEntry::System(format!(
+            "The conversation (≈{} tokens) left no room to answer in the model's context ({}): \
+             dropped {what}, now ≈{} tokens. The recent messages are unchanged.",
+            short(before),
+            short(window),
+            short(after),
+        )));
+        true
+    }
+
+    /// The next request cannot fit even without older detail: say so
+    /// instead of sending what the server would refuse, and hold continuous
+    /// operation (every cycle would only add to it).
+    fn context_full(&mut self) {
+        let window = self.context_limit.map_or(0, |(n, _)| n);
+        let text = format!(
+            "The conversation (≈{} tokens) does not fit the model's context ({} tokens) with \
+             room to answer, even without the thinking and tool outputs of older messages, \
+             so the request was not sent. /compact summarises what can be, /clear starts over.",
+            short(self.estimate_prompt_tokens()),
+            short(window),
+        );
+        self.auto.failed(&text);
+        self.turn_busy = false;
+        self.waiting_for_response = false;
+        self.unqueue_input();
+        self.messages.push(ChatEntry::System(text));
+        self.auto_hold("the conversation does not fit the context");
     }
 
     /// The summary request for a compaction job. Both kinds extend the
@@ -746,14 +927,24 @@ impl App {
     fn apply_compaction(&mut self, job: &Compaction, outcome: CompactOutcome) -> bool {
         let secs = job.started.elapsed().as_secs_f64();
 
-        let summary = match outcome.result {
-            Ok(text) => compact::clean_summary(&text),
-            Err(e) => {
-                self.messages.push(ChatEntry::System(format!(
-                    "Compaction failed: {e}. Context unchanged."
-                )));
-                return false;
-            }
+        let (summary, cut_off) = match outcome.result {
+            Ok(text) => (compact::clean_summary(&text), false),
+            Err(e) => match outcome
+                .partial
+                .as_deref()
+                .and_then(compact::salvage_summary)
+            {
+                // Most of a summary beats none: the next attempt would read
+                // the same conversation and stop at the same cap.
+                Some(text) => (text, true),
+                None => {
+                    self.learn_overflow(job, &e);
+                    self.messages.push(ChatEntry::System(format!(
+                        "Compaction failed: {e}. Context unchanged."
+                    )));
+                    return false;
+                }
+            },
         };
         if summary.is_empty() || !self.conversation.starts_with(&job.snapshot) {
             let why = if summary.is_empty() {
@@ -834,9 +1025,22 @@ impl App {
             after,
             secs: secs as u64,
         });
+        let how = match (cut_off, job.fitted) {
+            (false, false) => String::new(),
+            (true, false) => {
+                "; the summary reached its output cap and is kept as far as it got".into()
+            }
+            (false, true) => {
+                "; the request left out older thinking to fit the context window".into()
+            }
+            (true, true) => "; the request left out older thinking to fit the context window, \
+                 and the summary is kept as far as it got before its output cap"
+                .into(),
+        };
         self.messages.push(ChatEntry::System(format!(
-            "Context compacted ({}): ≈{} → ≈{} tokens in {secs:.0}s; summary {} tokens, {kept} \
-             recent messages kept verbatim. /context shows the breakdown, /context summary the text.",
+            "Context compacted ({}{how}): ≈{} → ≈{} tokens in {secs:.0}s; summary {} tokens, \
+             {kept} recent messages kept verbatim. /context shows the breakdown, /context \
+             summary the text.",
             job.reason.label(),
             short(job.before_tokens),
             short(after),
@@ -844,6 +1048,32 @@ impl App {
         )));
 
         true
+    }
+
+    /// The server refused the summary request for its size: its count of
+    /// the conversation (the prompt less the instruction) replaces our
+    /// estimate, so what follows knows the request does not fit.
+    fn learn_overflow(&mut self, job: &Compaction, error: &str) {
+        if job.fitted || !compact::is_context_overflow(error) {
+            return;
+        }
+        let window = self.context_limit.map(|(n, _)| n);
+        if let Some(n) = compact::overflow_prompt_tokens(error, window)
+            && self.conversation.starts_with(&job.snapshot)
+        {
+            self.context_used = Some((n.saturating_sub(job.instruction_tokens), false));
+            self.usage_conv_len = job.snapshot.len();
+        }
+    }
+
+    /// A request was refused for its size: take the server's count of the
+    /// whole conversation. Returns it.
+    pub(crate) fn learn_request_overflow(&mut self, error: &str) -> Option<u64> {
+        let window = self.context_limit.map(|(n, _)| n);
+        let n = compact::overflow_prompt_tokens(error, window)?;
+        self.context_used = Some((n, false));
+        self.usage_conv_len = self.conversation.len();
+        Some(n)
     }
 
     /// Current todo list as text for the summary message (it lives outside
@@ -1393,6 +1623,21 @@ fn prune_dir(dir: &std::path::Path, keep: usize) {
 }
 
 /// Run the summary request and collect its text.
+/// Room a reply needs in the window (thinking and answer); servers that
+/// limit thinking to what is left (strata) still answer in less.
+fn reply_room(window: u64) -> u64 {
+    8192.min(window / 4)
+}
+
+/// Allowance for the error of our token estimates.
+fn estimate_margin(window: u64) -> u64 {
+    1024 + window / 50
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
 async fn run_summary(
     client: ApiClient,
     request: ChatRequest,
@@ -1424,14 +1669,20 @@ async fn run_summary(
     };
     // Dropping the job drops the HTTP reader. Engine release is backend-specific.
     let (sent, (text, usage)) = tokio::join!(client.summary_stream(request, stx), collect);
-    let incomplete = sent
+    let stop = sent
         .as_ref()
-        .is_err_and(|e| e.is::<crate::api::client::SummaryIncomplete>());
+        .err()
+        .and_then(|e| e.downcast_ref::<crate::api::client::SummaryIncomplete>());
+    let incomplete = stop.is_some();
+    let partial = stop
+        .is_some_and(|s| s.finish.as_deref() == Some("length"))
+        .then(|| text.clone());
     let result = sent.map(|()| text).map_err(|e| e.to_string());
     CompactOutcome {
         result,
         usage,
         incomplete,
+        partial,
     }
 }
 
@@ -1500,6 +1751,7 @@ mod tests {
                 result: result.map(str::to_owned).map_err(str::to_owned),
                 usage: None,
                 incomplete: false,
+                partial: None,
             },
         );
     }
@@ -1762,6 +2014,7 @@ mod tests {
                 result: Ok("stale".into()),
                 usage: None,
                 incomplete: false,
+                partial: None,
             },
         );
         assert!(app.compaction.is_some());
@@ -1815,10 +2068,170 @@ mod tests {
                 result: Ok("late".into()),
                 usage: None,
                 incomplete: false,
+                partial: None,
             },
         );
         assert_eq!(app.ledger.staged(), 1);
         assert_eq!(app.conversation, original);
+    }
+
+    /// Like the trading chat that stopped: older replies carry long thinking
+    /// and the whole is past the window (32K here).
+    fn app_over_window() -> App {
+        let mut app = app_with(|_| {});
+        app.context_limit = Some((32_768, "/models"));
+        push(&mut app, "user", 2_000);
+        for _ in 0..3 {
+            push(&mut app, "assistant", 500);
+            app.conversation.last_mut().unwrap().reasoning_content = Some("hmm ".repeat(12_000));
+            push(&mut app, "user", 500);
+        }
+        // The recent part compaction keeps (≥ 8192 tokens).
+        push(&mut app, "user", 15_000);
+        push(&mut app, "assistant", 15_000);
+        app
+    }
+
+    fn last_note(app: &App) -> String {
+        app.messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                ChatEntry::System(t) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_summary_request_past_the_window_leaves_out_older_thinking() {
+        let app = app_over_window();
+        assert!(app.estimate_prompt_tokens() > 32_768);
+        let snapshot = compact::complete_prefix(&app.conversation).to_vec();
+        let eligible = app.eligibility();
+        let cut = app.history_cut().unwrap();
+        let replaced: Vec<usize> = (0..cut).filter(|&i| eligible[i]).collect();
+        let mut request = app.summary_chat_request(&snapshot, None, None);
+        assert!(app.fit_summary_request(&mut request, &snapshot, &replaced, cut, None));
+        assert!(
+            request
+                .messages
+                .iter()
+                .all(|m| m.reasoning_content.is_none())
+        );
+        let limit = 32_768 - 8_192 - estimate_margin(32_768);
+        assert!(compact::est_tokens_all(&request.messages) + app.tool_defs_est_tokens() <= limit);
+        // One that fits is sent as it is, to reuse the cached prompt.
+        let app = long_app();
+        let snapshot = compact::complete_prefix(&app.conversation).to_vec();
+        let mut request = app.summary_chat_request(&snapshot, None, None);
+        let sent = request.messages.clone();
+        assert!(!app.fit_summary_request(&mut request, &snapshot, &[], 0, None));
+        assert_eq!(request.messages, sent);
+    }
+
+    #[tokio::test]
+    async fn a_summary_cut_off_at_its_cap_still_compacts() {
+        let cut_off = |partial: &str| CompactOutcome {
+            result: Err("the summary reached its output cap".into()),
+            usage: None,
+            incomplete: true,
+            partial: Some(partial.into()),
+        };
+        // Too little written: nothing changes.
+        let mut app = long_app();
+        let before = app.conversation.len();
+        assert!(app.start_compaction(CompactReason::Manual, None, false));
+        app.finish_compaction(app.compact_seq, cut_off("1. Primary request\n2. Ke"));
+        assert_eq!(app.conversation.len(), before);
+        assert!(last_note(&app).starts_with("Compaction failed"));
+        // Most of a summary: kept up to its last whole line.
+        let mut app = long_app();
+        assert!(app.start_compaction(CompactReason::Manual, None, false));
+        let partial = "- a fact the work still needs\n".repeat(50) + "8. Next st";
+        app.finish_compaction(app.compact_seq, cut_off(&partial));
+        assert!(app.conversation.len() < before);
+        let head = compact::head_len(&app.conversation);
+        let summary = app.conversation[head].content.as_deref().unwrap();
+        assert!(summary.contains("cut off here") && !summary.contains("8. Next st"));
+        assert!(
+            last_note(&app).contains("kept as far as it got"),
+            "{}",
+            last_note(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_past_the_window_drops_older_thinking_and_goes_out() {
+        let mut app = app_over_window();
+        app.config.context.auto_compact = false;
+        let recent = app.conversation[app.conversation.len() - 2..].to_vec();
+        assert!(!app.fits_window());
+        app.request_next();
+        assert!(app.fits_window());
+        assert!(app.waiting_for_response, "sent");
+        assert!(
+            last_note(&app).contains("dropped the thinking of"),
+            "{}",
+            last_note(&app)
+        );
+        assert_eq!(&app.conversation[app.conversation.len() - 2..], &recent[..]);
+        // Older tool outputs go once there is no thinking left to drop.
+        let mut app = app_over_window();
+        app.config.context.auto_compact = false;
+        for i in 0..app.conversation.len() {
+            if app.conversation[i].reasoning_content.is_some() {
+                app.conversation.update(i, |m| {
+                    m.reasoning_content = None;
+                    m.role = "tool".into();
+                    m.content = Some("{\"rows\": 1}\n".to_string() + &"x".repeat(48_000));
+                });
+            }
+        }
+        app.request_next();
+        assert!(app.waiting_for_response, "sent");
+        assert!(
+            last_note(&app).contains("older tool output"),
+            "{}",
+            last_note(&app)
+        );
+        let notes = app.conversation.iter().filter(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.starts_with("[Output dropped"))
+        });
+        assert!(notes.count() >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_fit_is_not_sent() {
+        let mut app = app_with(|c| c.context.auto_compact = false);
+        app.context_limit = Some((32_768, "/models"));
+        push(&mut app, "user", 150_000); // all of it recent
+        app.turn_busy = true;
+        app.request_next();
+        assert!(!app.turn_busy && !app.waiting_for_response);
+        assert!(
+            last_note(&app).contains("was not sent"),
+            "{}",
+            last_note(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_retried_once_with_the_servers_count() {
+        let mut app = long_app();
+        app.turn_busy = true;
+        app.waiting_for_response = true;
+        let refused = "API error 400 Bad Request: request exceeds the context window: prompt \
+                       (300000 tokens) leaves no room to answer in the context (262144)";
+        app.handle_stream_failed(refused.into());
+        assert!(app.overflow_retried);
+        assert_eq!(app.context_used, Some((300_000, false)));
+        assert!(app.compaction.is_some(), "compacts before sending again");
+        app.handle_stream_failed(refused.into());
+        assert!(last_note(&app).starts_with("Error:"), "{}", last_note(&app));
+        assert!(!app.turn_busy);
     }
 
     /// Idle work with one staged segment, and more pending, in a context far
@@ -2000,6 +2413,7 @@ mod tests {
                 result: Err("summary ended without a normal stop".into()),
                 usage: None,
                 incomplete: true,
+                partial: None,
             },
         );
         app.maybe_idle_compact();
@@ -2012,6 +2426,7 @@ mod tests {
                 result: Err("failed to connect to server".into()),
                 usage: None,
                 incomplete: false,
+                partial: None,
             },
         );
         app.maybe_idle_compact();

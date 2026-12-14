@@ -289,6 +289,206 @@ pub fn summary_request(conv: &[Message], focus: Option<&str>, words: u32) -> Vec
     msgs
 }
 
+/// A cut-off summary shorter than this is not worth keeping.
+pub const SALVAGE_MIN_CHARS: usize = 1_000;
+
+/// What a full summary wrote before it reached its output cap, if that is
+/// worth keeping: up to its last complete line, with a note where it stops.
+/// The sections come in order, so what survives is the older history; the
+/// most recent messages stay verbatim anyway. None when the reasoning took
+/// the whole cap or too little was written.
+pub fn salvage_summary(text: &str) -> Option<String> {
+    let t = clean_summary(text);
+    let end = t.rfind('\n').or_else(|| t.rfind(". ").map(|i| i + 1))?;
+    let kept = t[..end].trim_end();
+    (kept.len() >= SALVAGE_MIN_CHARS).then(|| {
+        format!(
+            "{kept}\n\n[The summary was cut off here: it reached its output cap. The most \
+             recent messages follow verbatim.]"
+        )
+    })
+}
+
+/// Said before the summary instruction when the request had to be shortened.
+const FITTED_NOTE: &str = "To fit this request in the context window, the thinking of the \
+     older replies above was left out, long outputs may be shortened (marked where), and the \
+     most recent messages may be missing: they are kept as they are.";
+
+pub fn scaled(tokens: u64, scale: f64) -> u64 {
+    (tokens as f64 * scale).ceil() as u64
+}
+
+/// The full summary request when the conversation as it is does not fit the
+/// window with room for the summary. In order, until the estimate (times
+/// `scale`, the server's count over ours) is at most `target`: the thinking
+/// of the messages being `replaced` is left out, then the messages from
+/// `keep_from` on (they stay verbatim anyway), then the tool outputs and at
+/// last any text of the replaced messages are cut to a common length.
+/// Returns the messages and whether they fit.
+pub fn fitted_summary_request(
+    conv: &[Message],
+    replaced: &[usize],
+    keep_from: usize,
+    focus: Option<&str>,
+    words: u32,
+    target: u64,
+    scale: f64,
+) -> (Vec<Message>, bool) {
+    let instruction = user(format!("{FITTED_NOTE}\n\n{}", summary_prompt(focus, words)));
+    let target = target.saturating_sub(scaled(est_tokens(&instruction), scale));
+    let fits = |m: &[Message]| scaled(est_tokens_all(m), scale) <= target;
+    let mut msgs = conv.to_vec();
+    for &i in replaced {
+        msgs[i].reasoning_content = None;
+    }
+    if !fits(&msgs) {
+        msgs.truncate(keep_from.max(head_len(conv)));
+    }
+    let replaced: Vec<usize> = replaced
+        .iter()
+        .copied()
+        .filter(|&i| i < msgs.len())
+        .collect();
+    let tools: Vec<usize> = replaced
+        .iter()
+        .copied()
+        .filter(|&i| msgs[i].role == "tool")
+        .collect();
+    let ok = fits(&msgs)
+        || cap_contents(&mut msgs, &tools, target, scale)
+        || cap_contents(&mut msgs, &replaced, target, scale);
+    msgs.push(instruction);
+    (msgs, ok)
+}
+
+/// Shortest length a content is cut to while fitting a request.
+const MIN_KEPT_TOKENS: u64 = 64;
+
+/// Cut the contents of `msgs[picked]` to one common length, the longest
+/// that fits `target`; at worst to [`MIN_KEPT_TOKENS`]. Returns whether the
+/// estimate fits.
+fn cap_contents(msgs: &mut [Message], picked: &[usize], target: u64, scale: f64) -> bool {
+    let sizes: Vec<u64> = picked
+        .iter()
+        .map(|&i| msgs[i].content.as_deref().map_or(0, est_text_tokens))
+        .collect();
+    let fixed = est_tokens_all(msgs) - sizes.iter().sum::<u64>();
+    let total = |cap: u64| {
+        scaled(
+            fixed + sizes.iter().map(|&t| t.min(cap)).sum::<u64>(),
+            scale,
+        )
+    };
+    let Some(&largest) = sizes.iter().max() else {
+        return false;
+    };
+    // The largest cap that fits: total() grows with the cap.
+    let (mut lo, mut hi) = (MIN_KEPT_TOKENS, largest);
+    if total(lo) > target {
+        hi = lo;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if total(mid) <= target {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    for (&i, &t) in picked.iter().zip(&sizes) {
+        if t > lo
+            && let Some(text) = msgs[i].content.as_deref()
+        {
+            msgs[i].content = Some(shorten(text, lo));
+        }
+    }
+    est_tokens_all(msgs) as f64 * scale <= target as f64
+}
+
+/// `text` cut to about `tokens`, its start and end kept, with a marker.
+pub fn shorten(text: &str, tokens: u64) -> String {
+    // Room for the marker.
+    let budget = char_budget(text, tokens.saturating_sub(24).max(16));
+    let (out, info) = cap_output(text, budget);
+    match info {
+        Some((_, chars, _)) => out.replace(
+            "{MARKER}",
+            &format!("\n[… {chars} characters left out to save context …]\n"),
+        ),
+        None => out,
+    }
+}
+
+/// The server refused a request because it does not fit its context window
+/// (strata, llama.cpp, vLLM and OpenAI word it differently).
+pub fn is_context_overflow(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    [
+        "context window",
+        "context length",
+        "context_length",
+        "context size",
+        "exceed_context",
+        "maximum context",
+    ]
+    .iter()
+    .any(|k| e.contains(k))
+}
+
+/// The prompt size in such an error: llama.cpp's `n_prompt_tokens`, else
+/// the first "N tokens" above the window (the window itself is often quoted
+/// too), else the first one.
+pub fn overflow_prompt_tokens(error: &str, window: Option<u64>) -> Option<u64> {
+    if let Some((_, rest)) = error.split_once("\"n_prompt_tokens\"") {
+        let digits: String = rest
+            .trim_start_matches([':', ' '])
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(n) = digits.parse() {
+            return Some(n);
+        }
+    }
+    let mut counts = Vec::new();
+    let bytes = error.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b',') {
+                i += 1;
+            }
+            let digits: String = error[start..i]
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
+            if error[i..].starts_with(" tokens")
+                && let Ok(n) = digits.parse::<u64>()
+            {
+                counts.push(n);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    match window {
+        Some(w) => counts.iter().copied().find(|&n| n > w),
+        None => counts.first().copied(),
+    }
+}
+
+/// Note left in place of a tool output dropped to free context.
+pub fn dropped_output(text: &str) -> String {
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let first = &first[..floor_boundary(first, 160)];
+    format!(
+        "[Output dropped to free context space: {} tokens. It began: {}. Run the tool \
+         again if it is still needed.]",
+        est_text_tokens(text),
+        first.trim()
+    )
+}
+
 /// Thinking cap for one idle segment summary (`reasoning_budget_tokens`).
 pub const SEGMENT_THINK_BUDGET: u32 = 512;
 /// Output cap for one idle segment summary, thinking included. The prompt
@@ -614,5 +814,97 @@ mod tests {
         );
         assert_eq!(clean_summary("reasoning only closed</think>Text"), "Text");
         assert_eq!(clean_summary("  plain  "), "plain");
+    }
+
+    fn thought(role: &str, content: &str, reasoning: Option<&str>) -> Message {
+        Message {
+            reasoning_content: reasoning.map(str::to_owned),
+            ..msg(role, content)
+        }
+    }
+
+    #[test]
+    fn a_summary_cut_off_at_its_cap_is_kept_up_to_its_last_line() {
+        let mut text = String::new();
+        for i in 1..=40 {
+            text.push_str(&format!(
+                "- fact {i}: the order book for BTC/USD was read\n"
+            ));
+        }
+        text.push_str("8. Next st");
+        let kept = salvage_summary(&format!("<think>plan</think>{text}")).unwrap();
+        assert!(kept.contains("- fact 40:") && !kept.contains("8. Next st"));
+        assert!(!kept.contains("plan"));
+        assert!(kept.ends_with("follow verbatim.]"), "{kept}");
+        // Too little written, or the thinking took the whole cap.
+        assert_eq!(salvage_summary("1. Primary request: trade\n2. Key"), None);
+        assert_eq!(salvage_summary(&format!("<think>{text}")), None);
+    }
+
+    #[test]
+    fn window_errors_are_recognised_with_the_prompt_size() {
+        let strata = r#"API error 400 Bad Request: {"error": {"type": "invalid_request_error", "message": "request exceeds the context window: prompt (103269 tokens) leaves no room to answer in the context (98304); requests are never truncated"}}"#;
+        assert!(is_context_overflow(strata));
+        assert_eq!(overflow_prompt_tokens(strata, Some(98_304)), Some(103_269));
+        let llama = r#"API error 400 Bad Request: {"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error","n_prompt_tokens":103269,"n_ctx":98304}}"#;
+        assert!(is_context_overflow(llama));
+        assert_eq!(overflow_prompt_tokens(llama, Some(98_304)), Some(103_269));
+        let openai = "API error 400 Bad Request: This model's maximum context length is \
+                      128000 tokens. However, your messages resulted in 130,500 tokens.";
+        assert!(is_context_overflow(openai));
+        assert_eq!(overflow_prompt_tokens(openai, Some(128_000)), Some(130_500));
+        assert_eq!(overflow_prompt_tokens(openai, None), Some(128_000));
+        assert!(!is_context_overflow("failed to connect to server"));
+        assert_eq!(
+            overflow_prompt_tokens("API error 500: boom", Some(10)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_summary_request_is_fitted_thinking_first_then_tail_then_outputs() {
+        let big = "row 12345\n".repeat(2_000); // ≈ 15k tokens (digits count one each)
+        let conv = vec![
+            thought("system", "rules", None),
+            thought("user", "check the market", None),
+            thought("assistant", "reading", Some(&"hmm ".repeat(40_000))),
+            thought("tool", &big, None),
+            thought("assistant", "done", None),
+            thought("user", "go on", None),
+            thought("assistant", &"recent answer ".repeat(1_000), None),
+        ];
+        let replaced = [1, 2, 3, 4];
+        let total = est_tokens_all(&conv);
+        // Room for everything but the thinking: only that goes.
+        let target = total - est_tokens(&conv[2]) + 2_000;
+        let (out, ok) = fitted_summary_request(&conv, &replaced, 5, None, 1500, target, 1.0);
+        assert!(ok);
+        assert_eq!(out.len(), conv.len() + 1);
+        assert!(out[2].reasoning_content.is_none());
+        assert_eq!(out[3].content, conv[3].content);
+        assert!(
+            out.last()
+                .unwrap()
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("left out")
+        );
+        // Less room: the kept tail goes, then the tool output is cut.
+        let (out, ok) = fitted_summary_request(&conv, &replaced, 5, None, 1500, 6_000, 1.0);
+        assert!(ok, "{}", est_tokens_all(&out));
+        assert_eq!(out.len(), 6, "tail left out, instruction added");
+        let tool = out[3].content.as_deref().unwrap();
+        assert!(tool.contains("characters left out") && tool.starts_with("row 12345"));
+        assert!(est_tokens_all(&out) <= 6_000);
+        // No room at all: reported, not hidden.
+        let (_, ok) = fitted_summary_request(&conv, &replaced, 5, None, 1500, 100, 1.0);
+        assert!(!ok);
+    }
+
+    #[test]
+    fn a_dropped_output_says_what_it_was() {
+        let note = dropped_output("\n{\"symbol\": \"BTC/USD\"}\nmore\n");
+        assert!(note.contains("{\"symbol\": \"BTC/USD\"}") && note.contains("tokens"));
     }
 }

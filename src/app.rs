@@ -194,6 +194,8 @@ pub struct App {
     /// Set by a compaction, cleared by the next model reply: no automatic
     /// compaction twice in a row.
     pub compacted_since_reply: bool,
+    /// A request refused for its size was retried; cleared by the next reply.
+    pub(crate) overflow_retried: bool,
     /// Estimated size right after the last compaction.
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
@@ -521,6 +523,7 @@ impl App {
             warm_len: 0,
             served_revision: None,
             compacted_since_reply: false,
+            overflow_retried: false,
             last_compact_after: None,
             last_summary: None,
             thinking_level,
@@ -1459,6 +1462,24 @@ impl App {
     }
 
     pub fn handle_stream_failed(&mut self, error: String) {
+        // Our estimate said it fits, the server says not: with its count the
+        // next request compacts or drops older detail first. Once a reply.
+        if crate::compact::is_context_overflow(&error)
+            && !self.overflow_retried
+            && self.streaming_buffer.is_empty()
+            && let Some(n) = self.learn_request_overflow(&error)
+        {
+            self.overflow_retried = true;
+            self.waiting_for_response = false;
+            self.prompt_progress = None;
+            self.messages.push(ChatEntry::System(format!(
+                "The request did not fit the model's context ({} tokens): making room and \
+                 sending it again.",
+                crate::api::context::short(n),
+            )));
+            self.request_next();
+            return;
+        }
         self.auto.failed(&error);
         self.stop_turn();
         self.unqueue_input();
@@ -1945,6 +1966,7 @@ impl App {
         // The usage of this reply covers the conversation up to here.
         self.usage_conv_len = self.conversation.len();
         self.compacted_since_reply = false;
+        self.overflow_retried = false;
 
         self.turn_busy = !tool_calls.is_empty();
         let waits = |t: &&ToolCall| t.function.name == crate::autonomy::NEXT_CYCLE;

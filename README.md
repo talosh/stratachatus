@@ -456,6 +456,32 @@ Backend cancellation latency and cache reuse depend on the inference server;
 [docs/context-compression-benchmark.md](docs/context-compression-benchmark.md)
 has measurements on strata.
 
+When the context outgrows the window, Chatus avoids requests the server
+would refuse:
+
+- **The summary request is fitted to the window.** A full summary request
+  normally reuses the cached prompt. When the conversation plus room for
+  the summary (`summary_max_tokens`) would not fit, Chatus builds a shorter
+  request and the server reads it from scratch. First it leaves out the
+  thinking of the replies being replaced. If that is not enough, it leaves
+  out the recent messages, which stay verbatim anyway. After that it cuts
+  long outputs to a common length.
+- **A summary cut off at its cap is kept.** The summary may run past its
+  output cap. If at least 1,000 characters were written, the text up to the
+  last complete line is used, with a note that it was cut off. The next
+  attempt would read the same conversation and stop at the same cap.
+- **A request is never sent past the window.** If the summary fails and a
+  reply would still not fit, Chatus frees space without the model. First it
+  leaves out the thinking of older replies, oldest first. Then it replaces
+  the largest older tool outputs with a short note saying what they were. It
+  stops below the compaction threshold, and the recent messages stay
+  unchanged. If even that is not enough, the request is not sent, and
+  continuous operation is held.
+- **A refused request is retried once.** If the server still refuses a
+  request as too long, Chatus takes the prompt size the server reports and
+  makes room. Then it sends the request again, once per reply. Chatus
+  understands the wording of strata, llama.cpp, vLLM and OpenAI.
+
 ```toml
 [context]
 auto_compact = true

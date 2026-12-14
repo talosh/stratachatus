@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.34] - 2026-12-14
+
+### Fixed
+
+- A chat that outgrew the model's context no longer stays stuck. In the
+  trading chat, a summary ran into its output cap (4,096 tokens of thinking,
+  then 4,096 of answer) and was discarded. The turn then went out at full
+  size, and its tool results took the conversation past the 98,304-token
+  window. From then on every summary request and every turn was refused (20
+  in a row). Four changes:
+  - A full summary request that would not fit the window is rebuilt from
+    less. It leaves out the thinking of the replies being replaced, then the
+    recent messages, then cuts long outputs. On the stuck chat, 109K tokens
+    became 40K, and strata wrote a complete summary in 100 s.
+  - A summary that reached its cap is kept up to its last complete line,
+    with a note that it was cut off, if at least 1,000 characters were
+    written.
+  - A request that would leave no room to answer is not sent. Chatus first
+    leaves out the thinking of older replies, then the largest older tool
+    outputs, until it is below the threshold. On the stuck chat, dropping
+    one reply's thinking (a 34.7K-token loop) brought 106.9K down to 75.6K.
+    If that is not enough, the request is not sent and continuous operation
+    is held.
+  - When the server refuses a request as too long, Chatus takes the size
+    the server reports, makes room and sends the request again, once per
+    reply.
+
 ## [0.5.33] - 2026-12-13
 
 ### Added
