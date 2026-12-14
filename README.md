@@ -275,6 +275,17 @@ A project's `.mcp.json` is **not** started (a cloned repository could run any
 command that way); chatus lists its servers so you can copy them into the
 global file.
 
+**Handing work to Claude Code and Codex.** `contrib/agents-mcp.py` (install it
+as e.g. `/usr/local/bin/chatus-agents-mcp` and add it as a stdio server)
+offers `claude_task` / `claude_reply` (`claude -p`), `codex_task` /
+`codex_reply` (`codex exec`) and `agents_status` (usage left on each). Both
+agents work in the project folder and may edit files there unless the call
+passes `sandbox: "read-only"`. For Claude, the project's
+`.claude/settings.json` deny rules still apply, e.g. `"deny":
+["Edit(/live/**)", "Write(/live/**)"]` keeps it out of `live/`. Claude Code's
+own `claude mcp serve` is no substitute: its `Agent` tool asks before each
+file write, and an MCP client cannot answer, so every write is refused.
+
 ## Usage
 
 ```sh

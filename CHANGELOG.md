@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.39] - 2026-12-14
+
+### Added
+
+- `contrib/agents-mcp.py` 1.1.0: `claude_task` and `claude_reply` hand work
+  to Claude Code through `claude -p`. By default it may edit files in the
+  project folder (`--permission-mode acceptEdits`); `sandbox: "read-only"`
+  only looks. The project's `.claude/settings.json` deny rules still apply.
+  This replaces `claude mcp serve`, whose `Agent` tool asks before every file
+  write: an MCP client cannot answer, so the trading chat's Claude review
+  could not save its report.
+
+### Changed
+
+- `codex_task` edits files in the folder by default (`workspace-write`), as
+  the installed copy already did; `sandbox: "read-only"` only looks.
+
 ## [0.5.38] - 2026-12-14
 
 ### Changed
