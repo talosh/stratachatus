@@ -868,7 +868,7 @@ impl App {
             max_tokens,
             chat_template_kwargs: None,
             reasoning_effort: self.effective_thinking().wire().map(str::to_string),
-            reasoning_budget_tokens: self.thinking_budget,
+            reasoning_budget_tokens: self.live_budget(),
         }
     }
 

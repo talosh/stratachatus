@@ -759,6 +759,7 @@ impl App {
             }
         }
 
+        self.live.quick = input.ends_with(crate::live::MORE);
         self.turn_ultrathink = crate::thinking::wants_ultrathink(&input);
         if self.turn_ultrathink && self.thinking_level != crate::thinking::Level::Max {
             self.messages.push(ChatEntry::System(
@@ -1520,6 +1521,7 @@ impl App {
     /// Alt+Enter messages as user turns.
     pub fn inject_steer(&mut self) {
         for text in std::mem::take(&mut self.steer_input) {
+            self.live.quick = text.ends_with(crate::live::MORE);
             self.messages.push(ChatEntry::User(text.clone()));
             self.conversation.push(Message {
                 role: "user".into(),

@@ -501,6 +501,8 @@ pub struct LiveConfig {
     pub greet: bool,
     /// Replaces the text that tells the model how speech arrives (`live::NOTE`).
     pub note: String,
+    /// Most thinking tokens for a reaction while people are still talking (0: as the thinking level says).
+    pub quick_thinking: u32,
 }
 
 impl Default for LiveConfig {
@@ -510,6 +512,7 @@ impl Default for LiveConfig {
             url: "http://127.0.0.1:8097".into(),
             greet: true,
             note: String::new(),
+            quick_thinking: 200,
         }
     }
 }

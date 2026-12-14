@@ -19,7 +19,13 @@ pub const NOTE: &str = "Live voice is on: there is no `listen` tool and no liste
 arrives by itself as user messages, in lines such as `[S1 en] Good evening.`: voice 1, speaking English. `S?2` is a \
 voice that is not recognised yet; a line `[S?2 is S5]` says later who it was. The words come from speech recognition, \
 so some may be misheard. You hear the room also while you speak. Answer with the `speak` tool, then end your turn. If \
-what you heard needs no answer, end your turn without speaking.";
+what you heard needs no answer, end your turn without speaking. When a message ends with `[They are still talking.]`, the \
+conversation goes on and more will follow: react at once, as people do in a lively conversation, with one short sentence \
+if you are asked or have something to add, or end your turn without speaking and listen on; not every remark needs an \
+answer.";
+
+/// Stands at the end of a message that was sent while people went on talking.
+pub const MORE: &str = "[They are still talking.]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
@@ -29,9 +35,10 @@ pub enum Ev {
     Open(String),
     /// Settled words, to be appended as they are.
     Phrase(String),
-    /// Everybody has finished. `hush`: it was only "stop".
+    /// A message is complete. `hush`: it was only "stop"; `more`: people are still talking.
     Turn {
         hush: bool,
+        more: bool,
     },
     /// The own voice was interrupted and is silent already.
     Cut {
@@ -78,6 +85,8 @@ pub struct Live {
     pub sending: bool,
     /// The turn in progress answers something that was said.
     pub by_voice: bool,
+    /// The turn in progress reacts to people who are still talking: it thinks only briefly.
+    pub quick: bool,
     pub greeted: bool,
     pub feeding: bool,
     pub again: bool,
@@ -139,7 +148,10 @@ pub fn parse(line: &str) -> Option<Ev> {
         "mic" => Ev::Mic(on),
         "open" => Ev::Open(text()),
         "phrase" => Ev::Phrase(text()),
-        "turn" => Ev::Turn { hush },
+        "turn" => Ev::Turn {
+            hush,
+            more: v["more"].as_bool().unwrap_or(false),
+        },
         "cut" => Ev::Cut { hush },
         "voice" => Ev::Voice(on),
         "tick" => Ev::Level(v["level"].as_f64().unwrap_or(-100.0) as f32),
@@ -257,7 +269,20 @@ mod tests {
             t(r#"{"ev":"phrase","text":"[S1 uk] Добрий день"}"#),
             Ev::Phrase("[S1 uk] Добрий день".into())
         );
-        assert_eq!(t(r#"{"ev":"turn","hush":true}"#), Ev::Turn { hush: true });
+        assert_eq!(
+            t(r#"{"ev":"turn","hush":true}"#),
+            Ev::Turn {
+                hush: true,
+                more: false
+            }
+        );
+        assert_eq!(
+            t(r#"{"ev":"turn","hush":false,"more":true,"waited":3.1}"#),
+            Ev::Turn {
+                hush: false,
+                more: true
+            }
+        );
         assert_eq!(t(r#"{"ev":"tick","level":-42.0}"#), Ev::Level(-42.0));
         assert!(parse(r#"{"ev":"something new"}"#).is_none() && parse("nonsense").is_none());
     }

@@ -133,7 +133,7 @@ impl App {
                 self.live.closed = false;
                 self.live_feed();
             }
-            Ev::Turn { hush } => self.live_turn(hush),
+            Ev::Turn { hush, more } => self.live_turn(hush, more),
             Ev::Cut { hush } => {
                 self.live.cut = Some(Instant::now());
                 if hush && self.busy() {
@@ -174,8 +174,8 @@ impl App {
         );
     }
 
-    /// Everybody has finished.
-    fn live_turn(&mut self, hush: bool) {
+    /// A message is complete: everybody has finished, or (`more`) enough was said to react to while they go on.
+    fn live_turn(&mut self, hush: bool, more: bool) {
         if self.live.text.is_empty() || self.live.closed {
             return;
         }
@@ -193,17 +193,39 @@ impl App {
             self.live.closed = true;
             return;
         }
-        let text = std::mem::take(&mut self.live.text);
+        let mut text = std::mem::take(&mut self.live.text);
+        if more {
+            // at the end, so that the words already in the model's context stay as they are
+            text.push('\n');
+            text.push_str(live::MORE);
+        }
         self.live.by_voice = true;
         if self.compaction_blocks_input() {
             self.queued_input.push(text);
         } else if self.busy() {
-            self.steer_input.push(text); // into its next request, after the tool that runs
+            // into its next request, after the tool that runs; of several waiting parts only the last says that they go on
+            if let Some(m) = self.steer_input.last_mut()
+                && let Some(s) = m.strip_suffix(live::MORE)
+            {
+                *m = format!("{s}{text}");
+            } else {
+                self.steer_input.push(text);
+            }
         } else {
             self.scroll_top = None;
             self.live.sending = true;
             self.send_user_text(text.clone(), ChatEntry::User(text));
         }
+    }
+
+    /// Thinking tokens for the next request. Only a limit on what is written: the prompt, and with it what the server
+    /// has read already, stays the same.
+    pub(crate) fn live_budget(&self) -> Option<u32> {
+        let cap = self.config.live.quick_thinking;
+        if !self.live.quick || cap == 0 {
+            return self.thinking_budget;
+        }
+        Some(self.thinking_budget.map_or(cap, |b| b.min(cap)))
     }
 
     fn has_pictures(&self) -> bool {
@@ -310,6 +332,19 @@ mod tests {
     use crate::config::mcp_config::McpConfig;
     use crate::config::settings::AppConfig;
 
+    const DONE: Ev = Ev::Turn {
+        hush: false,
+        more: false,
+    };
+    const STOP: Ev = Ev::Turn {
+        hush: true,
+        more: false,
+    };
+    const PART: Ev = Ev::Turn {
+        hush: false,
+        more: true,
+    };
+
     fn app() -> App {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         std::mem::forget(rx);
@@ -332,7 +367,7 @@ mod tests {
         say(&mut a, " in the van.");
         say(&mut a, "[S2 uk] Добре.");
         assert!(a.live.talking() && said(&a).is_empty());
-        a.live_event(Ev::Turn { hush: false });
+        a.live_event(DONE);
         assert_eq!(
             said(&a),
             ["[S1 en] I left the lantern in the van.\n[S2 uk] Добре."]
@@ -345,7 +380,7 @@ mod tests {
         let mut a = app();
         a.turn_busy = true;
         say(&mut a, "[S1 en] And the keys?");
-        a.live_event(Ev::Turn { hush: false });
+        a.live_event(DONE);
         assert_eq!(a.steer_input, ["[S1 en] And the keys?"]);
         assert!(said(&a).is_empty());
     }
@@ -357,10 +392,10 @@ mod tests {
         a.live_event(Ev::Cut { hush: true });
         assert!(!a.busy());
         say(&mut a, "[S1 en] Stop.");
-        a.live_event(Ev::Turn { hush: true });
+        a.live_event(STOP);
         assert!(said(&a).is_empty() && !a.busy());
         say(&mut a, "[S1 en] Where are the keys?");
-        a.live_event(Ev::Turn { hush: false });
+        a.live_event(DONE);
         assert_eq!(said(&a), ["[S1 en] Stop.\n[S1 en] Where are the keys?"]);
     }
 
@@ -368,7 +403,7 @@ mod tests {
     async fn stop_with_nothing_to_stop_is_a_message() {
         let mut a = app();
         say(&mut a, "[S1 en] Should we stop?");
-        a.live_event(Ev::Turn { hush: true });
+        a.live_event(STOP);
         assert_eq!(said(&a).len(), 1);
     }
 
@@ -377,7 +412,53 @@ mod tests {
         let mut a = app();
         a.live_command(Some("off"));
         say(&mut a, "[S1 en] secret");
-        a.live_event(Ev::Turn { hush: false });
+        a.live_event(DONE);
         assert!(said(&a).is_empty() && a.live.pending().is_none() && a.live.badge().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_is_answered_at_once_and_briefly() {
+        let mut a = app();
+        say(&mut a, "[S1 en] Is the lantern broken?");
+        a.live_event(PART);
+        assert_eq!(
+            said(&a),
+            ["[S1 en] Is the lantern broken?\n[They are still talking.]"]
+        );
+        assert_eq!(a.live_budget(), Some(200));
+        // what follows waits together for the next request, and says once that they go on
+        say(&mut a, "[S2 en] I think so.");
+        a.live_event(PART);
+        say(&mut a, "[S1 en] Then we need a new one.");
+        a.live_event(PART);
+        assert_eq!(
+            a.steer_input,
+            ["[S2 en] I think so.\n[S1 en] Then we need a new one.\n[They are still talking.]"]
+        );
+        say(&mut a, "[S2 en] Yes.");
+        a.live_event(DONE);
+        assert_eq!(
+            a.steer_input,
+            ["[S2 en] I think so.\n[S1 en] Then we need a new one.\n[S2 en] Yes."]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_message_is_thought_about_as_set() {
+        let mut a = app();
+        a.live.quick = true;
+        say(&mut a, "[S1 en] What do you think?");
+        a.live_event(DONE);
+        assert!(!a.live.quick && a.live_budget() == a.thinking_budget);
+        // typed words too, also after a part
+        a.live.quick = true;
+        a.turn_busy = false;
+        a.send_user_text("And you?".into(), ChatEntry::User("And you?".into()));
+        assert!(!a.live.quick);
+        // the rest of the message arrives during the reaction: from then on as set
+        a.live.quick = true;
+        a.steer_input.push("[S1 en] That was all.".into());
+        a.inject_steer();
+        assert!(!a.live.quick);
     }
 }
