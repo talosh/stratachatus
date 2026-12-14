@@ -410,7 +410,8 @@ impl MemoryService {
     }
 
     /// Saved texts that bear on `query`, best first, at most `top_n`. Texts
-    /// already in `conversation` are left out: the model has them.
+    /// already in `conversation` are left out: the model has them, and so
+    /// are the scheduled messages and cycle prompts chatus sent itself.
     pub async fn recall(
         &self,
         query: &str,
@@ -465,6 +466,9 @@ impl MemoryService {
                 let conn = store.conn();
                 let guard = conn.lock().expect("poisoned");
                 item.content = crate::memory::retrieval::content(&guard, &item)?;
+                if item.kind.is_none() && is_sent_prompt(&item.content) {
+                    continue;
+                }
                 let text = one_line(&item.content);
                 if conversation.contains(&text) || out.iter().any(|o| one_line(&o.content) == text)
                 {
@@ -639,6 +643,22 @@ pub mod __test {
     pub use crate::memory::retrieval::{Match, matches};
     pub use crate::memory::schema::init as init_schema;
     pub use crate::memory::vectors::{Table, put as put_vector, search as search_vectors};
+}
+
+/// A scheduled message or a continuous-operation cycle prompt, as chatus
+/// sent it. They are the same few texts again and again, so each new one
+/// matches its own earlier copies best, and recalling those only repeats
+/// old instructions in front of the new ones.
+pub fn is_sent_prompt(text: &str) -> bool {
+    let header = |t: &str| {
+        t.starts_with("[Continuous operation \"") || t.starts_with("[Scheduled message \"")
+    };
+    let t = text.trim_start();
+    // A timestamp ("[10:51 UTC]") may come first.
+    header(t)
+        || t.strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .is_some_and(|(stamp, rest)| stamp.len() <= 40 && header(rest.trim_start()))
 }
 
 #[cfg(test)]
@@ -842,6 +862,35 @@ mod tests {
         assert_eq!(id.unwrap(), 2);
         svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
         assert!(recalled(&svc, "about cars", "").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompts_chatus_sent_itself_are_not_recalled() {
+        let (_d, svc, session) = service().await;
+        for text in [
+            "[Continuous operation \"Autonomous operation\" · cycle 11]\nReview your operational state and check the current orders.",
+            "[Scheduled message \"Operational watchdog\" (every 1h)]\nReview the operational state of the orders.",
+            "The operational state check found two stale orders on XRP.",
+        ] {
+            svc.archive_turn(session, "user", text.into())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            recalled(&svc, "operational state orders", "").await,
+            ["The operational state check found two stale orders on XRP."]
+        );
+        assert!(is_sent_prompt(
+            "[Sun 14 Dec 00:49] [Continuous operation \"x\" · cycle 2]\nGo"
+        ));
+        assert!(is_sent_prompt(
+            "[10:51 UTC]\n[Scheduled message \"w\" (every 1h)]\nGo"
+        ));
+        // A text that only mentions one is recalled as usual.
+        assert!(!is_sent_prompt(
+            "A reply that quotes [Continuous operation \"x\"]"
+        ));
+        assert!(!is_sent_prompt("[note] see [Continuous operation \"x\"]"));
     }
 
     #[tokio::test]

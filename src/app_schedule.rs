@@ -302,7 +302,14 @@ impl App {
             e.body,
             notes.join("\n")
         );
+        // The cycle's message under its header; the closing instruction is
+        // the same every cycle, so only the prompt view (/prompt) shows it.
+        shown.push_str(&format!("\n{}", e.body));
+        let closing = notes.last().cloned().unwrap_or_default();
         self.send_user_text(text, ChatEntry::System(shown));
+        self.messages.push(ChatEntry::Hidden(format!(
+            "also sent with this message:\n{closing}"
+        )));
     }
 
     /// next_cycle(minutes, reason).
@@ -852,8 +859,15 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert!(turns[0].contains("[Continuous operation \"Loop\" · cycle 1]\nKeep going."));
         assert!(turns[0].contains("call next_cycle with the minutes to wait (at most 60)"));
+        // The chat shows the cycle's message; the prompt view the closing note.
+        let n = app.messages.len();
         assert!(
-            matches!(app.messages.last(), Some(ChatEntry::System(t)) if t == "↻ Loop · cycle 1")
+            matches!(&app.messages[n - 2], ChatEntry::System(t) if t == "↻ Loop · cycle 1\nKeep going."),
+            "{:?}",
+            &app.messages[n - 2..]
+        );
+        assert!(
+            matches!(&app.messages[n - 1], ChatEntry::Hidden(t) if t.contains("call next_cycle"))
         );
         assert_eq!(app.auto_state(Instant::now()).0, State::Thinking);
         reply(&mut app);

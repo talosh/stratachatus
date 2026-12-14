@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.37] - 2026-12-14
+
+### Changed
+
+- Each continuous cycle now shows its message under the `↻ NAME (2/3) ·
+  cycle N` line in the chat. The closing instruction is the same every
+  cycle, so only the prompt view (`/prompt`) shows it.
+
+### Fixed
+
+- Memory recall no longer returns the scheduled messages and cycle prompts
+  chatus sent itself. Each cycle prompt was used as the search and found its
+  own earlier copies. In the trading chat, about 1,600 of a 2,200-character
+  cycle message were three old prompts from cycles 9, 11 and 16, and they
+  brought back the text the new variants replaced. Copies already saved
+  are skipped too (38 of the trading DB's 749 chunks).
+
 ## [0.5.36] - 2026-12-14
 
 ### Tests

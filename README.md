@@ -138,7 +138,7 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 ### How It Works
 
 1. **Automatic archival**: Each conversation turn is chunked (500 tokens, 50-token overlap), embedded, and stored in the project database
-2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
+2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. So are the scheduled messages and cycle prompts chatus sent itself: each one would mostly match its own earlier copies. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
 3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block
 4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories (thinking off, at most 2048 tokens, no strata conversation checkpoint). After `/clear` it runs in the background; `/exit` returns at once and leaves it to a detached `chatus --extract-session` process that survives closing the terminal or ssh, logging to `~/.cache/chatus/extract.log`
 5. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
@@ -755,7 +755,9 @@ starts when all of these are true:
 
 The model sees `[Continuous operation "NAME" · cycle N]`, the message, any
 running background tasks ("do not start them again") and how the last cycle
-failed, if it did. With `wait` set it can call `next_cycle(minutes, reason)`
+failed, if it did. The chat shows each cycle as `↻ NAME · cycle N` followed
+by the message. The closing instruction is the same every cycle, so only
+the prompt view (`/prompt`) shows it. With `wait` set it can call `next_cycle(minutes, reason)`
 (up to `wait`) when nothing useful can be done; a scheduled message, you or a
 finished background task can still start a turn sooner, and such a turn ends
 the wait unless it calls `next_cycle` again. Work handed to `bg_run` or
