@@ -659,6 +659,42 @@ fn hash_of(x: &impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
+/// Colour emoji marks as plain ones: ✅ and ☑ as ✓, ❌ and ❎ as ✗. The
+/// emoji presentation selector (U+FE0F) goes too, so ⚠️ is drawn as ⚠:
+/// terminals disagree on how wide such sequences are. Only the screen
+/// changes: the text sent to the model and saved stays as written.
+pub fn plain_text(s: &str) -> std::borrow::Cow<'_, str> {
+    let swapped = |c: char| {
+        matches!(
+            c,
+            '\u{2705}' | '\u{2611}' | '\u{274C}' | '\u{274E}' | '\u{FE0F}'
+        )
+    };
+    if !s.chars().any(swapped) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{2705}' | '\u{2611}' => out.push('\u{2713}'),
+            '\u{274C}' | '\u{274E}' => out.push('\u{2717}'),
+            '\u{FE0F}' => {}
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn plain_symbols(lines: &mut [Line]) {
+    for line in lines {
+        for span in &mut line.spans {
+            if let std::borrow::Cow::Owned(text) = plain_text(&span.content) {
+                span.content = text.into();
+            }
+        }
+    }
+}
+
 /// Screen rows of `lines` at `width`, wrapped as the chat wraps them.
 fn rows_of(lines: &[Line], width: u16) -> usize {
     if lines.is_empty() || width == 0 {
@@ -761,7 +797,8 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         };
         let key = hash_of(&(entry, live));
         let block = cache.blocks.entry(key).or_insert_with(|| {
-            let lines = entry_lines(app, theme, entry, live, area);
+            let mut lines = entry_lines(app, theme, entry, live, area);
+            plain_symbols(&mut lines);
             let rows = rows_of(&lines, area.width);
             Laid {
                 lines,
@@ -925,6 +962,8 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     pending_lines(&mut lines, app, theme, area.width);
 
     let visible_height = area.height.saturating_sub(2) as usize;
+    plain_symbols(&mut head);
+    plain_symbols(&mut lines);
     let head_rows = rows_of(&head, area.width);
     let tail_rows = rows_of(&lines, area.width);
     let total = head_rows + entries.iter().map(|(_, r)| r).sum::<usize>() + tail_rows;
@@ -999,6 +1038,25 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_check_marks_are_drawn_plain() {
+        assert_eq!(
+            plain_text("1. \u{2705} audit\n2. \u{274C} gate \u{26A0}\u{FE0F} \u{2611}\u{FE0F}"),
+            "1. \u{2713} audit\n2. \u{2717} gate \u{26A0} \u{2713}"
+        );
+        assert!(matches!(
+            plain_text("no marks ✓"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let mut lines = vec![Line::from(vec![
+            Span::raw("  \u{2705} "),
+            Span::styled("done", Style::default()),
+        ])];
+        plain_symbols(&mut lines);
+        assert_eq!(lines[0].spans[0].content, "  \u{2713} ");
+        assert_eq!(lines[0].width(), 8, "one column for the mark, not two");
+    }
 
     #[test]
     fn truncation_never_splits_a_character() {

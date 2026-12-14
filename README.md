@@ -544,6 +544,13 @@ It asks for this with llama.cpp's `return_progress` (strata supports it too);
 servers without it ignore the field and the plain indicator stays. It is not
 sent to api.openai.com, which rejects unknown fields.
 
+### Plain check marks
+
+The chat draws colour emoji check marks as plain ones: ✅ and ☑ as ✓, ❌ and
+❎ as ✗. It also drops the emoji presentation selector, so ⚠️ is drawn as ⚠.
+Terminals disagree on how wide those sequences are. Only the screen changes:
+what the model wrote is sent and saved as it was.
+
 ### Thinking
 
 Reasoning streamed in `reasoning_content` (strata, llama.cpp, vLLM) or

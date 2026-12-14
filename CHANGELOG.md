@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.38] - 2026-12-14
+
+### Changed
+
+- Colour emoji check marks are drawn as plain ones: ✅ and ☑ as ✓, ❌ and
+  ❎ as ✗. The emoji presentation selector (U+FE0F) is dropped too, so ⚠️
+  is drawn as ⚠; terminals disagree on how wide such sequences are. This
+  covers the whole chat: replies, reasoning, tool output, the prompt view
+  and the live reply. Only the screen changes: what the model wrote is
+  sent and saved as it was.
+
 ## [0.5.37] - 2026-12-14
 
 ### Changed
