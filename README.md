@@ -528,8 +528,12 @@ trading chat that was most of the context (36–75%), so it reached the
 threshold about every 13 minutes. With `"turn"`, a reply's thinking is sent
 only until the next user message (yours, a cycle or a scheduled message), as
 Qwen templates do with `preserve_thinking=false`. The chat and the
-transcript keep it. The server then reads the previous turn again without its
-thinking, which takes seconds.
+transcript keep it. The server then has to read the previous
+turn again without its thinking, at every new message. That is cheap when
+turns are short, and costly when one turn is a long run of tool calls, as in
+continuous operation: measured on the trading chat, a read of the whole context
+(25 to 70 seconds) at most new messages, about three times the time spent
+re-reading with `"all"`. Use `"turn"` only for chats of short turns.
 
 **What a full summary looks like.** It has eight sections with fixed
 headings: `## 1. Instructions`, `## 2. Facts and decisions`, then files and
