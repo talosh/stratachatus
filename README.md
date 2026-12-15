@@ -675,12 +675,17 @@ It asks for this with llama.cpp's `return_progress` (strata supports it too);
 servers without it ignore the field and the plain indicator stays. It is not
 sent to api.openai.com, which rejects unknown fields.
 
-### Plain check marks
+### Plain marks and emoji
 
-The chat draws colour emoji check marks as plain ones: ✅ and ☑ as ✓, ❌ and
-❎ as ✗. It also drops the emoji presentation selector, so ⚠️ is drawn as ⚠.
-Terminals disagree on how wide those sequences are. Only the screen changes:
-what the model wrote is sent and saved as it was.
+The chat draws colour emoji as plain text. Check and cross marks become ✓ and
+✗ (✅ ☑ ✔ as ✓, ❌ ❎ ✖ as ✗). Every other emoji becomes a word in brackets:
+colour circles and squares by colour (`[red]`, `[green]`), common signs by what
+they say (`[alert]` for 🚨, `[warning]` for ⚠️, `[star]`, `[up]`, `[down]`,
+`[fast]`, `[time]`, `[money]` and so on), anything else `[icon]`; the same one
+repeated is `[red x2]`, and selectors, skin tones and joined sequences count as
+one. Terminals disagree on how wide such sequences are, and the pictures add
+nothing to a log. Only the screen changes: what the model wrote is sent and
+saved as it was, and what you type is shown as typed.
 
 ### Thinking
 
