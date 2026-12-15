@@ -108,6 +108,11 @@ pub enum AppEvent {
     MemoryCheckpointDone {
         result: Result<bool, String>,
     },
+    /// From an `[[events]]` source (see `crate::events`).
+    Source {
+        name: String,
+        note: crate::events::Note,
+    },
     BackgroundTaskDone {
         label: String,
         result: String,

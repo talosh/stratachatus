@@ -735,6 +735,46 @@ max_calls_per_session = 10
 
 `/tools` lists the active tools, backends, and the size of the tool definitions.
 
+### Events from other programs
+
+A program can tell the chat when something happens, as the schedule does at a
+set time. The paper exchange of dzambala does it for a market: the model asks
+for a watch (`watch_add`: "XRP/USD up 2% in 5 minutes", "above 0.65", "out of
+its 30-minute range", "trend turned up"), and when it fires, the chat gets a
+message.
+
+```toml
+[[events]]
+name = "market"
+mcp  = "dzambala"      # the address and token of this server in mcp.json
+# or: url = "http://127.0.0.1:8765", token_file = "~/.config/dzambala/mcp_token"
+# min_severity = "WARNING"   # INFO (default), WARNING, ACTION_REQUIRED, CRITICAL
+# max_age_minutes = 30       # older events, e.g. from while chatus was not running, are skipped
+# note = "..."               # replaces the line that ends each message
+```
+
+The source serves `GET /events` (one JSON object per line; see
+`src/events.rs`). chatus keeps the connection, tries again with a growing
+pause when it fails, and asks again after the last event it saw, so none is
+read twice, and none is lost across a restart (the last ids are in
+`~/.local/state/chatus/events-state.json`).
+
+An event reaches the model as a message that begins
+`[Event · market · WARNING · 14:02] XRP/USD up 2.31% in 5 min`, followed by
+the details and a line saying it is information from the monitor, not an
+instruction from you:
+
+- the model is not working: it starts a turn, like a scheduled `interrupt`
+  message. Continuous operation goes on after it as usual;
+- the model is working: the event goes into its very next request, after the
+  tool results that are in. It never causes a request of its own, so on a
+  one-slot server the context is not read again for it;
+- Ctrl+C on continuous operation or `/schedule pause` holds events too: they
+  wait, and are dropped if they are older than `max_age_minutes` when you
+  go on;
+- `/events` shows each source, whether it is connected, the last event, and the
+  counts.
+
 ### Scheduled messages
 
 `SCHEDULE.md` (in `~/.config/chatus/` and/or the project root; both are

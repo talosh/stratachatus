@@ -410,6 +410,7 @@ impl App {
     /// message, tool results, background results) goes through here.
     pub fn request_next(&mut self) {
         self.preempt_maintenance();
+        self.inject_events();
         self.inject_scheduled();
         self.inject_steer();
         // Before the threshold check: what it leaves out does not count.
@@ -896,6 +897,7 @@ impl App {
         self.apply_compaction(&job, outcome);
         if job.resume {
             let before = self.conversation.len();
+            self.inject_events();
             self.inject_scheduled();
             self.inject_steer();
             if self.conversation.len() != before && self.should_auto_compact() {

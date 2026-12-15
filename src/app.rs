@@ -117,6 +117,8 @@ pub struct App {
     pub schedule_queue: Vec<crate::schedule::Entry>,
     /// Due `interrupt` messages for the next request.
     pub schedule_inject: Vec<crate::schedule::Entry>,
+    /// Streams of events from other programs (`[[events]]`).
+    pub events: crate::app_events::EventsState,
     /// The continuous operation loop (`when: continuous` in SCHEDULE.md).
     pub auto: crate::autonomy::Autonomy,
     /// A warm-up request is in flight.
@@ -484,6 +486,7 @@ impl App {
             scheduler: None,
             schedule_queue: Vec::new(),
             schedule_inject: Vec::new(),
+            events: Default::default(),
             auto: Default::default(),
             warming: false,
             warm_again: false,
@@ -935,6 +938,7 @@ impl App {
                 self.flush_chat();
                 self.queued_input.clear();
                 self.steer_input.clear();
+                self.events.pending.clear(); // they were about the old conversation
                 self.btw = None; // it was about the old conversation
                 let mut extracting = false;
                 // The extraction below covers what it was reading.
@@ -1016,6 +1020,10 @@ impl App {
                 } else {
                     self.warm_prefix();
                 }
+            }
+            "/events" => {
+                let text = self.events_report();
+                self.messages.push(ChatEntry::System(text));
             }
             "/schedule" => {
                 let text = self.handle_schedule_command(arg);

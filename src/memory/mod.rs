@@ -720,7 +720,9 @@ pub mod __test {
 /// old instructions in front of the new ones.
 pub fn is_sent_prompt(text: &str) -> bool {
     let header = |t: &str| {
-        t.starts_with("[Continuous operation \"") || t.starts_with("[Scheduled message \"")
+        t.starts_with("[Continuous operation \"")
+            || t.starts_with("[Scheduled message \"")
+            || t.starts_with("[Event · ")
     };
     let t = text.trim_start();
     // A timestamp ("[10:51 UTC]") may come first.
@@ -1022,6 +1024,7 @@ mod tests {
         for text in [
             "[Continuous operation \"Autonomous operation\" · cycle 11]\nReview your operational state and check the current orders.",
             "[Scheduled message \"Operational watchdog\" (every 1h)]\nReview the operational state of the orders.",
+            "[Event · market · WARNING · 14:02] XRP/USD up 2.31% in 5 min\nmid 0.6264 (the operational state of the orders is unchanged)",
             "The operational state check found two stale orders on XRP.",
         ] {
             svc.archive_turn(session, "user", text.into())

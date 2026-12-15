@@ -3,6 +3,7 @@ mod app;
 mod app_btw;
 mod app_commands;
 mod app_context;
+mod app_events;
 mod app_history;
 mod app_loop_guard;
 mod app_prompt_view;
@@ -21,6 +22,7 @@ mod compact;
 mod compression_ledger;
 mod config;
 mod event;
+mod events;
 mod history;
 mod line_edit;
 mod loop_guard;
@@ -341,6 +343,7 @@ async fn main() -> Result<()> {
             .or_else(dirs::cache_dir)
             .map(|d| autonomy::heartbeat_path(&d, &project_dir));
         app.auto_follow_schedule();
+        app.events_start(&mcp_config);
     }
     // Tool list and system messages are final now: prefill them while the
     // user types the first message ([context] warm_on_start).
@@ -540,6 +543,7 @@ async fn main() -> Result<()> {
                 | AppEvent::MemoryStatus { .. }
                 | AppEvent::MemoryExtractionDone { .. }
                 | AppEvent::MemoryCheckpointDone { .. }
+                | AppEvent::Source { .. }
                 | AppEvent::McpConnected { .. }
                 | AppEvent::McpError { .. }
                 | AppEvent::Error(_)
@@ -836,6 +840,7 @@ async fn main() -> Result<()> {
                     app.messages.push(app::ChatEntry::System(message));
                     app.warm_prefix();
                 }
+                AppEvent::Source { name, note } => app.source_note(&name, note),
                 AppEvent::MemoryCheckpointDone { result } => {
                     app.on_memory_checkpoint(result);
                 }

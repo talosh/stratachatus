@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.43] - 2026-12-15
+
+### Added
+
+- `[[events]]`: a program tells the chat when something happens. A source
+  (`mcp = "dzambala"` takes the address and token of that server in mcp.json,
+  or `url` and `token_file`) serves `GET /events`, one JSON object per line.
+  chatus keeps the connection, asks again after the last event it saw (the ids
+  are in `~/.local/state/chatus/events-state.json`: none is read twice, none is
+  lost across a restart), and skips events older than `max_age_minutes` or
+  below `min_severity`.
+- An event reaches the model as `[Event · market · WARNING · 14:02] XRP/USD up
+  2.31% in 5 min` with the details and a closing line that it is information,
+  not an instruction. When the model is idle it starts a turn like a scheduled
+  `interrupt` message; when it works, the event goes into its very next request
+  and never causes a request of its own. A held continuous loop or a paused
+  schedule gets none until it goes on.
+- `/events`: state, last event and counts of each source.
+- Recall of memories skips event messages, as it skips cycle prompts.
+
 ## [0.5.42] - 2026-12-15
 
 ### Added

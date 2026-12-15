@@ -93,6 +93,7 @@ impl App {
     /// continuous cycle if it is time. Writes the heartbeat.
     pub fn schedule_tick(&mut self) {
         self.schedule_send();
+        self.events_pump(); // after a compaction, or when the loop was started again
         self.auto_tick();
         self.auto_heartbeat(false);
     }

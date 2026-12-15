@@ -59,6 +59,11 @@ const COMMANDS: &[Command] = &[
         "[run NAME|pause|resume]",
         "scheduled messages (SCHEDULE.md)",
     ),
+    c(
+        "/events",
+        "",
+        "event sources ([[events]]): state and counts",
+    ),
     c("/remember", "<text>", "save a memory"),
     c("/remember-this", "", "save the last reply as a memory"),
     c("/memory", "[list]", "list memories"),

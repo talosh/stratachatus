@@ -27,6 +27,50 @@ pub struct AppConfig {
     pub history: HistoryConfig,
     #[serde(default)]
     pub thinking: ThinkingConfig,
+    /// Streams of events from other programs (`[[events]]`): a market monitor
+    /// that tells the chat when a coin moves, for example.
+    #[serde(default)]
+    pub events: Vec<EventSourceConfig>,
+}
+
+/// One `[[events]]` entry: a program that tells the chat when something
+/// happens. It serves `GET /events` (one JSON object per line); see
+/// `crate::events` for the lines. The address and the token come from an
+/// mcp.json server (`mcp`), or from `url` and `token_file`.
+#[derive(Debug, Deserialize, Clone)]
+pub struct EventSourceConfig {
+    /// What the messages call it: `[Event · market · WARNING · 14:02] ...`.
+    pub name: String,
+    /// Take the address and headers of this server in mcp.json (its path is
+    /// replaced by `/events`): the token stays in one place.
+    #[serde(default)]
+    pub mcp: String,
+    /// Or: the address of the program, without `/events`.
+    #[serde(default)]
+    pub url: String,
+    /// With `url`: a file with the bearer token.
+    #[serde(default)]
+    pub token_file: String,
+    /// Events below this severity are ignored: INFO, WARNING, ACTION_REQUIRED, CRITICAL.
+    #[serde(default = "default_event_severity")]
+    pub min_severity: String,
+    /// Events older than this are skipped, for example those that came while
+    /// chatus was not running.
+    #[serde(default = "default_event_age")]
+    pub max_age_minutes: u64,
+    /// Replaces the line that ends each event message.
+    #[serde(default)]
+    pub note: String,
+    #[serde(default = "default_true")]
+    pub on: bool,
+}
+
+fn default_event_severity() -> String {
+    "INFO".into()
+}
+
+fn default_event_age() -> u64 {
+    30
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -597,6 +641,7 @@ impl Default for AppConfig {
             tools: ToolsConfig::default(),
             history: HistoryConfig::default(),
             thinking: ThinkingConfig::default(),
+            events: Vec::new(),
         }
     }
 }
