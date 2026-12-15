@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.41] - 2026-12-15
+
+### Changed
+
+- No subagents on a server that runs one request at a time (`/props`
+  `total_slots` = 1, as strata says). There, two agents take turns, and
+  each turn re-reads its whole prompt. In the trading chat that came to
+  433k tokens re-read (about 6 minutes) where one after the other would
+  have read about 80k, plus 62k for the main chat afterwards.
+  - If Claude Code or Codex is connected (agents-mcp), the `subagent` tool's
+    description, and the answer to a call, point to `claude_task` /
+    `codex_task` instead: check usage with `agents_status`, start the task
+    with `bg_run` so the chat is not blocked, give it a self-contained
+    prompt, and do small tasks or ones with no usage left in the chat.
+  - If neither is connected, the tool is gone.
+  - `bg_run` with `subagent` is refused the same way.
+  - `[tools] subagents = "auto"` (the default), `"on"` or `"off"`. The
+    slot count is read at the start, before the first request, and on
+    `/server` and `/model` changes.
+
 ## [0.5.40] - 2026-12-14
 
 ### Added

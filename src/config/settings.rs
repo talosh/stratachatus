@@ -260,6 +260,9 @@ pub struct ToolsConfig {
     /// Defer MCP tools too (per server: `"alwaysLoadTools": true` in
     /// mcp.json keeps that server's tools in full).
     pub defer_mcp: bool,
+    /// The `subagent` tool: "auto" (off when the server runs one request
+    /// at a time, as its /props `total_slots` says), "on" or "off".
+    pub subagents: String,
 }
 
 impl Default for ToolsConfig {
@@ -269,6 +272,7 @@ impl Default for ToolsConfig {
                 .map(String::from)
                 .to_vec(),
             defer_mcp: true,
+            subagents: "auto".into(),
         }
     }
 }

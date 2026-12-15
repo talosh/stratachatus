@@ -34,6 +34,11 @@ pub fn limit_from_models(resp: &Value, model: &str) -> Option<u64> {
     limit_of_model(entry)
 }
 
+/// How many requests the server runs at once (llama.cpp and strata /props).
+pub fn slots_from_props(resp: &Value) -> Option<u32> {
+    as_u64(resp.get("total_slots")).and_then(|n| u32::try_from(n).ok())
+}
+
 pub fn limit_from_props(resp: &Value) -> Option<u64> {
     as_u64(resp.pointer("/default_generation_settings/n_ctx")).or_else(|| as_u64(resp.get("n_ctx")))
 }
@@ -71,6 +76,17 @@ pub fn grouped(n: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn slots_come_from_props() {
+        assert_eq!(slots_from_props(&json!({"total_slots": 1})), Some(1));
+        assert_eq!(
+            slots_from_props(&json!({"total_slots": 4, "n_ctx": 8192})),
+            Some(4)
+        );
+        assert_eq!(slots_from_props(&json!({"n_ctx": 8192})), None);
+        assert_eq!(slots_from_props(&json!({"total_slots": 0})), None);
+    }
 
     #[test]
     fn strata_models_response() {

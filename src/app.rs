@@ -245,6 +245,8 @@ pub struct App {
     /// Memory extraction during the session, while idle (see
     /// `maybe_memory_checkpoint`), and when the next one is due.
     pub memory_checkpoint: Option<tokio::task::JoinHandle<()>>,
+    /// Requests the server runs at once, if it says (/props total_slots).
+    pub server_slots: Option<u32>,
     pub next_checkpoint: std::time::Instant,
 }
 
@@ -557,6 +559,7 @@ impl App {
             chat_store: None,
             memory_disabled_reason: None,
             memory_checkpoint: None,
+            server_slots: None,
             next_checkpoint: std::time::Instant::now()
                 + std::time::Duration::from_secs(checkpoint_every * 60),
         })
@@ -646,11 +649,12 @@ impl App {
             return;
         };
         rt.spawn(async move {
-            let limit = client.context_limit(&model).await;
+            let (limit, slots) = tokio::join!(client.context_limit(&model), client.total_slots());
             let _ = tx.send(AppEvent::ContextLimit {
                 server,
                 model,
                 limit,
+                slots,
             });
         });
     }
@@ -2095,6 +2099,14 @@ impl App {
                     }
                 };
                 let inner_tool = args.tool.clone();
+                if inner_tool == "subagent" && !self.subagents_on() {
+                    tx.send(AppEvent::ToolResult {
+                        tool_call_id: call_id,
+                        result: self.subagents_off_message(),
+                        success: false,
+                    });
+                    return;
+                }
                 let inner_args_str = args.arguments.to_string();
                 let label = args.label.clone();
                 let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2134,6 +2146,14 @@ impl App {
                         crate::tools::policy::display(&inner_tool, &inner_args_str)
                     ),
                     success: true,
+                });
+                return;
+            }
+            "subagent" if !self.subagents_on() => {
+                tx.send(AppEvent::ToolResult {
+                    tool_call_id: call_id,
+                    result: self.subagents_off_message(),
+                    success: false,
                 });
                 return;
             }
@@ -3019,6 +3039,115 @@ mod app_tests {
         let config = AppConfig::default();
         let mcp_config = McpConfig::default();
         App::new(config, mcp_config, tx, None).unwrap()
+    }
+
+    // --- subagents on a server that runs one request at a time ---
+
+    fn subagent_def(app: &App) -> Option<ToolDefinition> {
+        app.all_tool_definitions()
+            .into_iter()
+            .find(|d| d.function.name == "subagent")
+            .or_else(|| {
+                // deferred: listed by name; the full definition is in the catalog
+                app.tool_definitions_for(Scope::Main)
+                    .into_iter()
+                    .find(|d| d.function.name == "subagent")
+            })
+    }
+
+    /// The text a tool call gets back, run as the main chat runs it.
+    fn call_result(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<AppEvent>,
+        name: &str,
+        args: &str,
+    ) -> String {
+        let tc = ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        };
+        app.pending_tool_calls.push(tc.clone());
+        app.execute_tool_call(tc);
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::Turn { event, .. } = ev
+                && let AppEvent::ToolResult {
+                    result, success, ..
+                } = *event
+            {
+                assert!(!success);
+                return result;
+            }
+        }
+        panic!("no tool result")
+    }
+
+    #[test]
+    fn one_slot_servers_get_no_subagents_but_claude_and_codex_if_connected() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        // Unknown, or several slots: as before.
+        assert!(app.subagents_on() && app.subagents_note().is_none());
+        app.server_slots = Some(4);
+        assert!(app.subagents_on());
+        assert!(
+            subagent_def(&app)
+                .unwrap()
+                .function
+                .description
+                .starts_with("Spawn")
+        );
+
+        // One slot, nobody to delegate to: no subagent tool at all.
+        app.server_slots = Some(1);
+        assert!(!app.subagents_on());
+        assert!(subagent_def(&app).is_none());
+        assert!(app.subagents_note().unwrap().contains("not connected"));
+        let said = call_result(
+            &mut app,
+            &mut rx,
+            "subagent",
+            r#"{"agents":[{"prompt":"x"}]}"#,
+        );
+        assert!(
+            said.contains("one request at a time") && said.ends_with("one step at a time."),
+            "{said}"
+        );
+        assert!(app.subagent_states.is_empty() && app.subagents_pending == 0);
+
+        // agents-mcp connected: the tool stays, pointing there, to run in the background.
+        for t in ["claude_task", "codex_task", "agents_status"] {
+            app.mcp_tool_map
+                .insert(format!("mcp_agents_{t}"), ("agents".into(), t.into()));
+        }
+        let d = subagent_def(&app).unwrap().function.description;
+        assert!(
+            d.contains("Claude Code (`mcp_agents_claude_task`) or Codex (`mcp_agents_codex_task`)"),
+            "{d}"
+        );
+        assert!(
+            d.contains("call `mcp_agents_agents_status` first") && d.contains("bg_run"),
+            "{d}"
+        );
+        assert!(app.subagents_note().unwrap().contains("Claude Code"));
+        let said = call_result(
+            &mut app,
+            &mut rx,
+            "bg_run",
+            r#"{"label":"a","tool":"subagent","arguments":{"agents":[{"prompt":"x"}]}}"#,
+        );
+        assert_eq!(said, d);
+        assert!(app.bg_tasks.summary().is_empty(), "nothing started");
+
+        // The setting wins over what the server says.
+        app.config.tools.subagents = "on".into();
+        assert!(app.subagents_on());
+        app.server_slots = Some(4);
+        app.config.tools.subagents = "off".into();
+        assert!(!app.subagents_on() && app.subagents_note().unwrap().contains("= \"off\""));
     }
 
     // --- submit_message ---

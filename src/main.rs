@@ -242,6 +242,12 @@ async fn main() -> Result<()> {
         });
     }
 
+    // How many requests the server runs at once decides whether there are
+    // subagents, so it is known before the first request too.
+    let slots_probe = {
+        let client = api::client::ApiClient::new(app.api_client.server().clone());
+        tokio::spawn(async move { client.total_slots().await })
+    };
     // MCP servers connect in parallel. Wait briefly for them before the
     // first request, so the tool list (part of the cached prompt prefix)
     // is complete from the start; late ones are still added.
@@ -280,6 +286,12 @@ async fn main() -> Result<()> {
             }
             _ => break,
         }
+    }
+    if let Ok(slots) = slots_probe.await {
+        app.server_slots = slots;
+    }
+    if let Some(note) = app.subagents_note() {
+        app.messages.push(app::ChatEntry::System(note));
     }
     if mcp_waiting > 0 {
         app.messages.push(app::ChatEntry::System(format!(
@@ -759,10 +771,12 @@ async fn main() -> Result<()> {
                     server,
                     model,
                     limit,
+                    slots,
                 } => {
                     // Ignore a lookup that finished after a /model or /server switch.
                     if server == app.active_server_name && model == app.active_model {
                         app.context_limit = limit;
+                        app.server_slots = slots;
                     }
                 }
                 AppEvent::ModelsLoaded(models) => {

@@ -68,6 +68,8 @@ pub enum AppEvent {
         server: String,
         model: String,
         limit: Option<(u64, &'static str)>,
+        /// Requests the server runs at once (/props total_slots).
+        slots: Option<u32>,
     },
     HealthCheck(bool),
     /// Summary request for a compaction finished.

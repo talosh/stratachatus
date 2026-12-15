@@ -58,6 +58,18 @@ impl ApiClient {
         Ok(req.send().await?.error_for_status()?.json().await?)
     }
 
+    /// How many requests the server runs at once, from /props `total_slots`
+    /// (llama.cpp, strata). None: not reported, or no answer within 3 s.
+    pub async fn total_slots(&self) -> Option<u32> {
+        let root = crate::api::context::server_root(self.server.url.trim_end_matches('/'));
+        let url = format!("{root}/props");
+        let v = tokio::time::timeout(std::time::Duration::from_secs(3), self.get_json(&url))
+            .await
+            .ok()?
+            .ok()?;
+        crate::api::context::slots_from_props(&v)
+    }
+
     /// Context window for `model`, with the endpoint it came from:
     /// `/models` first, then llama.cpp's `/props`. None if neither says.
     #[cfg(not(tarpaulin_include))]

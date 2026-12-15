@@ -247,6 +247,7 @@ answered as `tool_info`:
 [tools]
 deferred = ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
 defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": true
+subagents = "auto"    # "on", "off"; auto: off on a server that runs one request at a time
 ```
 
 `/tools` lists everything, what is deferred, and the token cost.
@@ -552,6 +553,33 @@ does not take a conversation-cache slot from the main chat. A server that runs
 one request at a time (strata) answers it between the main work's requests,
 and the main work waits for it meanwhile. Esc closes the panel (cancels it if
 still running); a new `/btw` replaces it.
+
+### Subagents and one-slot servers
+
+A server that runs one request at a time (strata; llama.cpp without
+`--parallel`) keeps one conversation loaded. Subagents there take turns,
+and each turn re-reads the agent's whole prompt, because the other agent's
+conversation replaced it. In one trading session two agents re-read about
+433,000 tokens (about 6 minutes of reading) where one after the other would
+have read about 80,000, and the main chat re-read its 62,000 tokens
+afterwards. So with `[tools] subagents = "auto"` (the default), chatus asks
+the server's `/props` for `total_slots` at the start, before the first
+request, and on `/server` and `/model` changes. With 1:
+
+- If Claude Code or Codex is connected through `contrib/agents-mcp.py`
+  (`*_claude_task`, `*_codex_task`), the `subagent` tool stays listed, but
+  its description, and the answer to a call, point there. The model is told
+  to check usage with `agents_status` first and to start the task with
+  `bg_run`, so the chat goes on and the result starts a turn of its own.
+  Calls to one MCP server run one at a time, so it starts the next task when
+  a result is in. The agent does not see the conversation or `SYSTEM.md`, so
+  its prompt must carry the rules. With no usage left, or for a small task,
+  the model does the work itself.
+- If neither is connected, there is no `subagent` tool.
+- `bg_run` with `subagent` is refused the same way.
+
+The start of the chat says which applies. `subagents = "on"` or `"off"`
+decides regardless of the server.
 
 ### Subagents on screen
 
