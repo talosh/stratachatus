@@ -13,6 +13,10 @@ use crate::tools::Tool;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
+/// Under bg_run nobody waits for the command, so long jobs (a codex run, a
+/// backtest) fit: 6 hours unless timeout_secs says otherwise, 12 at most.
+pub const BG_DEFAULT_TIMEOUT_SECS: u64 = 6 * 3600;
+pub const BG_MAX_TIMEOUT_SECS: u64 = 12 * 3600;
 
 pub struct ShellTool;
 
@@ -38,7 +42,10 @@ impl Tool for ShellTool {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_secs": {"type": "integer", "description": "Default 120, max 600"}
+                "timeout_secs": {
+                    "type": "integer",
+                    "description": "Default 120, max 600; under bg_run default 21600 (6h), max 43200 (12h)"
+                }
             },
             "required": ["command"]
         })
@@ -65,6 +72,17 @@ pub fn extract_timeout(arguments: &str) -> Duration {
         serde_json::from_str::<ShellArgs>(arguments)
             .ok()
             .and_then(|a| a.timeout_secs),
+    )
+}
+
+/// The timeout of a shell command run with bg_run.
+pub fn extract_bg_timeout(arguments: &str) -> Duration {
+    let secs = serde_json::from_str::<ShellArgs>(arguments)
+        .ok()
+        .and_then(|a| a.timeout_secs);
+    Duration::from_secs(
+        secs.unwrap_or(BG_DEFAULT_TIMEOUT_SECS)
+            .clamp(1, BG_MAX_TIMEOUT_SECS),
     )
 }
 
@@ -323,14 +341,50 @@ pub async fn run(
     ShellOutput { text: out, success }
 }
 
+/// Whether `command` starts something that outlives it: nohup, setsid,
+/// disown, or a lone `&` (not `&&`, `2>&1` or `&>`).
+fn detaches(command: &str) -> bool {
+    let words = command.split(|c: char| c.is_whitespace() || ";|()".contains(c));
+    if words
+        .clone()
+        .any(|w| matches!(w, "nohup" | "setsid" | "disown"))
+    {
+        return true;
+    }
+    let b = command.as_bytes();
+    let mut quote = None;
+    for i in 0..b.len() {
+        match (quote, b[i]) {
+            (None, q @ (b'\'' | b'"')) => quote = Some(q),
+            (Some(q), c) if c == q => quote = None,
+            (None, b'&')
+                if (i == 0 || !matches!(b[i - 1], b'&' | b'>' | b'<'))
+                    && b.get(i + 1).is_none_or(|n| !matches!(n, b'&' | b'>')) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Short advice for common mistakes, appended to the output.
 pub fn hints(command: &str, output: &str, timed_out: bool) -> Vec<String> {
     let mut h = Vec::new();
     if timed_out {
         h.push(format!(
             "Pass a larger timeout_secs (max {MAX_TIMEOUT_SECS}), or start long jobs with \
-             bg_run and check them with bg_status."
+             bg_run (up to 12h): you get a turn when they finish."
         ));
+    }
+    if detaches(command) {
+        h.push(
+            "This leaves a process running on its own: chatus cannot tell you when it \
+             finishes. For a long job use bg_run with shell instead (up to 12h, no nohup or \
+             &): its result starts a turn when it ends."
+                .into(),
+        );
     }
     let lower = output.to_ascii_lowercase();
     if [
@@ -370,6 +424,19 @@ pub fn hints(command: &str, output: &str, timed_out: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_commands_may_run_for_hours() {
+        assert_eq!(extract_bg_timeout(r#"{"command":"x"}"#).as_secs(), 6 * 3600);
+        assert_eq!(
+            extract_bg_timeout(r#"{"command":"x","timeout_secs":99999}"#).as_secs(),
+            12 * 3600
+        );
+        assert_eq!(
+            extract_bg_timeout(r#"{"command":"x","timeout_secs":1800}"#).as_secs(),
+            1800
+        );
+    }
 
     #[test]
     fn extract_command_and_timeout() {
@@ -495,6 +562,24 @@ mod tests {
             .contains("stdin is closed")
         );
         assert!(hints("ls", "ok", false).is_empty());
+        for c in [
+            "nohup codex exec x > log 2>&1 &",
+            "cd r && python run.py > out.log 2>&1 & echo \"pid $!\"",
+            "setsid ./job.sh",
+            "(sleep 5; touch f) & disown",
+            "./a & ./b",
+        ] {
+            assert!(hints(c, "", false)[0].contains("bg_run"), "{c}");
+        }
+        for c in [
+            "a && b",
+            "make 2>&1 | tail",
+            "cmd &> log",
+            "x >&2",
+            "grep '&' f",
+        ] {
+            assert!(!detaches(c), "{c}");
+        }
     }
 
     #[tokio::test]

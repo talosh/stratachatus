@@ -20,6 +20,8 @@ pub enum AppEvent {
     StreamFailed(u64, String),
     SubagentFailed {
         index: usize,
+        /// The request (`SubagentState::request`); a cut one's are dropped.
+        request: u64,
         error: String,
     },
     ToolResult {
@@ -42,6 +44,7 @@ pub enum AppEvent {
     },
     SubagentStream {
         index: usize,
+        request: u64,
         event: StreamEvent,
     },
     /// The /btw side request (`id` drops events of a replaced one).
@@ -65,6 +68,8 @@ pub enum AppEvent {
         server: String,
         model: String,
         limit: Option<(u64, &'static str)>,
+        /// Requests the server runs at once (/props total_slots).
+        slots: Option<u32>,
     },
     HealthCheck(bool),
     /// Summary request for a compaction finished.
@@ -87,6 +92,9 @@ pub enum AppEvent {
     Scroll(i32),
     Resize,
     Error(String),
+    /// A note for the chat from background work (never stderr: that would
+    /// write over the screen).
+    Notice(String),
     MemoryStatus {
         disabled: bool,
         reason: String,
@@ -94,6 +102,16 @@ pub enum AppEvent {
     /// Background extraction after /clear finished.
     MemoryExtractionDone {
         message: String,
+    },
+    /// Extraction during a session finished. Ok(true): the model was asked
+    /// (the prompt cache may need warming again); Ok(false): too little new.
+    MemoryCheckpointDone {
+        result: Result<bool, String>,
+    },
+    /// From an `[[events]]` source (see `crate::events`).
+    Source {
+        name: String,
+        note: crate::events::Note,
     },
     BackgroundTaskDone {
         label: String,

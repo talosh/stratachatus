@@ -5,6 +5,347 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.43] - 2026-12-15
+
+### Added
+
+- `[[events]]`: a program tells the chat when something happens. A source
+  (`mcp = "dzambala"` takes the address and token of that server in mcp.json,
+  or `url` and `token_file`) serves `GET /events`, one JSON object per line.
+  chatus keeps the connection, asks again after the last event it saw (the ids
+  are in `~/.local/state/chatus/events-state.json`: none is read twice, none is
+  lost across a restart), and skips events older than `max_age_minutes` or
+  below `min_severity`.
+- An event reaches the model as `[Event · market · WARNING · 14:02] XRP/USD up
+  2.31% in 5 min` with the details and a closing line that it is information,
+  not an instruction. When the model is idle it starts a turn like a scheduled
+  `interrupt` message; when it works, the event goes into its very next request
+  and never causes a request of its own. A held continuous loop or a paused
+  schedule gets none until it goes on.
+- `/events`: state, last event and counts of each source.
+- Recall of memories skips event messages, as it skips cycle prompts.
+
+## [0.5.42] - 2026-12-15
+
+### Added
+
+- `[context] keep_thinking = "turn"` sends a reply's thinking back only until
+  the next user message, as Qwen templates do with `preserve_thinking=false`.
+  The default `"all"` keeps it as before. In the trading chat, old thinking
+  was 36–75% of the context, and full compaction ran about every 13 minutes.
+  The server's token count is reduced by what is left out, rather than
+  replaced by an estimate.
+- `.chatus/compact.md`: a project's checklist of what summaries must keep,
+  added to every full and segment summary request (before `/compact`'s
+  focus) and read at each compaction.
+
+### Changed
+
+- The full summary has fixed section headings (`## 1. Instructions`,
+  `## 2. Facts and decisions`, …). When the conversation already starts with a
+  summary, the model builds on it instead of condensing it again: it copies
+  sections 1 and 2 over, changing only what later messages superseded or
+  completed, shortens done items to one line, and summarises in full only
+  what came after. Before, each of 11 compactions in a session condensed the
+  previous summary a little more.
+- Standing instructions a new summary drops are put back. Each line of the
+  earlier first section that no line of the new summary matches (70% of its
+  words) is added at the end of the new first section, marked as carried
+  over. The compaction note says how many.
+
+## [0.5.41] - 2026-12-15
+
+### Changed
+
+- No subagents on a server that runs one request at a time (`/props`
+  `total_slots` = 1, as strata says). There, two agents take turns, and
+  each turn re-reads its whole prompt. In the trading chat that came to
+  433k tokens re-read (about 6 minutes) where one after the other would
+  have read about 80k, plus 62k for the main chat afterwards.
+  - If Claude Code or Codex is connected (agents-mcp), the `subagent` tool's
+    description, and the answer to a call, point to `claude_task` /
+    `codex_task` instead: check usage with `agents_status`, start the task
+    with `bg_run` so the chat is not blocked, give it a self-contained
+    prompt, and do small tasks or ones with no usage left in the chat.
+  - If neither is connected, the tool is gone.
+  - `bg_run` with `subagent` is refused the same way.
+  - `[tools] subagents = "auto"` (the default), `"on"` or `"off"`. The
+    slot count is read at the start, before the first request, and on
+    `/server` and `/model` changes.
+
+## [0.5.40] - 2026-12-14
+
+### Added
+
+- A `memory` tool for the model: `save` keeps a note (kind project,
+  reference, feedback or user; project or global scope) and merges it with
+  an earlier note that says the same; `search` returns dated notes and
+  earlier conversation passages for a query. The tool needs no approval and
+  is listed only when memory is on. The `<memory>` block names it. Without
+  it, the trading chat's model looked for `.chatus/memory.db` and inserted
+  two notes by hand, without embeddings.
+- Memory extraction during a session: every `memory.extract_every_minutes`
+  (180 by default; 0 = only at the end), while chatus is idle and at least
+  4,000 new characters were said, the session's new passages are extracted
+  as at `/exit`, and the session stays open. A continuous loop never ended
+  its session, so a 13-hour trading session saved nothing until it ended. A
+  turn stops the extraction, and it tries again 20 minutes later. A due
+  cycle waits for it as it does for compression. The header shows `saving
+  memories`, and the prompt cache is warmed again afterwards.
+
+## [0.5.39] - 2026-12-14
+
+### Added
+
+- `contrib/agents-mcp.py` 1.1.0: `claude_task` and `claude_reply` hand work
+  to Claude Code through `claude -p`. By default it may edit files in the
+  project folder (`--permission-mode acceptEdits`); `sandbox: "read-only"`
+  only looks. The project's `.claude/settings.json` deny rules still apply.
+  This replaces `claude mcp serve`, whose `Agent` tool asks before every file
+  write: an MCP client cannot answer, so the trading chat's Claude review
+  could not save its report.
+
+### Changed
+
+- `codex_task` edits files in the folder by default (`workspace-write`), as
+  the installed copy already did; `sandbox: "read-only"` only looks.
+
+## [0.5.38] - 2026-12-14
+
+### Changed
+
+- Colour emoji check marks are drawn as plain ones: ✅ and ☑ as ✓, ❌ and
+  ❎ as ✗. The emoji presentation selector (U+FE0F) is dropped too, so ⚠️
+  is drawn as ⚠; terminals disagree on how wide such sequences are. This
+  covers the whole chat: replies, reasoning, tool output, the prompt view
+  and the live reply. Only the screen changes: what the model wrote is
+  sent and saved as it was.
+
+## [0.5.37] - 2026-12-14
+
+### Changed
+
+- Each continuous cycle now shows its message under the `↻ NAME (2/3) ·
+  cycle N` line in the chat. The closing instruction is the same every
+  cycle, so only the prompt view (`/prompt`) shows it.
+
+### Fixed
+
+- Memory recall no longer returns the scheduled messages and cycle prompts
+  chatus sent itself. Each cycle prompt was used as the search and found its
+  own earlier copies. In the trading chat, about 1,600 of a 2,200-character
+  cycle message were three old prompts from cycles 9, 11 and 16, and they
+  brought back the text the new variants replaced. Copies already saved
+  are skipped too (38 of the trading DB's 749 chunks).
+
+## [0.5.36] - 2026-12-14
+
+### Tests
+
+- Continuous operation with `pick: cycle`: each cycle sends its own variant
+  in turn, and the cycle line shows it (`↻ Loop (2/2) · cycle 2`).
+
+## [0.5.35] - 2026-12-14
+
+### Added
+
+- Scheduled messages can have several variants. With `- pick: cycle` or
+  `- pick: random`, an entry's text is split at `---` lines outside code
+  fences. `cycle` sends the variants in order. `random` deals them from a
+  shuffled deck: each once per round, and a round never starts with the
+  variant that just ran. A variant is chosen when the message is queued
+  (and for each continuous cycle). A queued message keeps its variant
+  through edits. The position survives restarts in the schedule state file.
+  The chat shows `◷ NAME (2/3)` and `/schedule` shows `3 variants, random`.
+  Without `pick`, the text is one message as before.
+
+### Fixed
+
+- The schedule state file is shared by every chatus. Each instance now
+  replaces only its own entries when it saves, and writes the file whole
+  (to a temporary file, then renamed). Before, the last instance to save
+  overwrote the others' last runs.
+
+## [0.5.34] - 2026-12-14
+
+### Fixed
+
+- A chat that outgrew the model's context no longer stays stuck. In the
+  trading chat, a summary ran into its output cap (4,096 tokens of thinking,
+  then 4,096 of answer) and was discarded. The turn then went out at full
+  size, and its tool results took the conversation past the 98,304-token
+  window. From then on every summary request and every turn was refused (20
+  in a row). Four changes:
+  - A full summary request that would not fit the window is rebuilt from
+    less. It leaves out the thinking of the replies being replaced, then the
+    recent messages, then cuts long outputs. On the stuck chat, 109K tokens
+    became 40K, and strata wrote a complete summary in 100 s.
+  - A summary that reached its cap is kept up to its last complete line,
+    with a note that it was cut off, if at least 1,000 characters were
+    written.
+  - A request that would leave no room to answer is not sent. Chatus first
+    leaves out the thinking of older replies, then the largest older tool
+    outputs, until it is below the threshold. On the stuck chat, dropping
+    one reply's thinking (a 34.7K-token loop) brought 106.9K down to 75.6K.
+    If that is not enough, the request is not sent and continuous operation
+    is held.
+  - When the server refuses a request as too long, Chatus takes the size
+    the server reports, makes room and sends the request again, once per
+    reply.
+
+## [0.5.33] - 2026-12-13
+
+### Added
+
+- Thinking that goes in circles is cut while it streams, and the model is
+  asked to act. A loop (at most 20 different lines among the last 40, for
+  2,000 characters: "OK." / "Let me do it." / "I'll call the shell tool.")
+  or thinking past `[thinking] max_chars` (50,000) ends the request; the
+  thinking stays on screen but not in the conversation, and a note quoting
+  the repeated lines (or the thinking's end) is sent instead, naming the
+  cycle in continuous operation. After `max_cuts` (2) cuts in a row the
+  turn ends as failed. Subagents too. Checked on 545 replies of the trading
+  chats: the four runaway loops (60k to 150k characters) would have been cut
+  at 20k to 50k, and one 60k deliberation at 50k; nothing else.
+  `[thinking] loop_guard = false` turns loop detection off; `/think` shows
+  the settings.
+
+## [0.5.32] - 2026-12-13
+
+### Added
+
+- Memory DB backups: once a day (and at the start) each memory DB is
+  copied with `VACUUM INTO`, compressed with zstd, to
+  `~/.local/state/chatus/backups/<db>/YYYYMMDD-HHMMSS.db.zst`; the newest
+  `[memory] backup_keep` (7) stay, every `backup_every_hours` (24).
+- Memory age limits, after the backup: archived conversation passages
+  older than `archive_keep_days` (180), and memories unused for
+  `memory_keep_days` (0 = never), go to a compressed log
+  (`logs/memory/<db>/`, rotated and purged like the transcript log), then
+  are deleted with their vectors and search entries; sessions left empty
+  too. If the log cannot be written, nothing is deleted. The chat says when
+  something was moved. `/history` shows the settings.
+
+### Fixed
+
+- End-of-session extraction of a chat that runs for months: it sent the
+  whole session in one request, which could not fit. It now reads what is
+  new since the last extraction, at most the newest 120,000 characters.
+- A memory DB's WAL file is cut back to 16 MiB after checkpoints instead of
+  staying at its largest size.
+
+## [0.5.31] - 2026-12-13
+
+### Fixed
+
+- The chat no longer goes blank once it is very tall. ratatui's paragraph
+  counts rows in a u16; when a chat passed about 65,500 rows (6 hours of
+  continuous operation with reasoning shown), that count wrapped around
+  and nothing was drawn while the model kept working. Since 0.5.30 the
+  paragraph gets only what is in view; now whole lines above the view are
+  left out too, so even one entry taller than 65,535 rows scrolls.
+
+### Added
+
+- `/quit`, the same as `/exit`, in the command menu (it already worked
+  when typed out); like `/exit` it is only filled in from a half-typed name.
+
+## [0.5.30] - 2026-12-13
+
+### Fixed
+
+- Long chats no longer get slow. Every frame used to lay out and wrap the
+  whole history three times, so it cost more each hour: 108 ms a frame
+  after 6 hours of continuous operation (294 ms with reasoning shown).
+  Entries are now laid out once and kept, and a frame draws only what is
+  in view: 2 ms, however long the chat has run.
+- Saving the chat no longer stalls the screen: it was cloned, serialized,
+  written and synced on the UI thread after every change (65 ms for that
+  chat's 8.6 MB). A thread writes it now, one write at a time.
+
+### Added
+
+- A transcript log for chats that run for months, and `[history]` settings.
+  The screen keeps the last `scrollback` entries (default 1000); older ones
+  go to `~/.local/state/chatus/logs/<folder>/*.jsonl.zst` (zstd-compressed
+  JSON lines, rotated every `log_rotate_mb`, deleted after `log_keep_days`
+  or past `log_max_mb`). A line at the top of the chat says how many and
+  where.
+- The compression ledger lets go of what only provenance needs, into the
+  same log: superseded records and the originals behind committed
+  summaries. In the chat above, 346 records and 1,142 archived messages
+  became 11 and 32; with the scrollback, its saved file went from 8.6 MB
+  to 2.8 MB.
+- `/history`: what is kept on screen, in the saved chat, in the ledger and
+  in the log.
+- Housekeeping at the start and daily: old log files, saved tool outputs
+  and research files past `cache_keep_days` (default 30), and chatus's own
+  logs (MCP servers' stderr, `extract.log`) cut back past 8 MiB.
+
+### Changed
+
+- Background tasks: the 32 newest finished ones are kept for `bg_status`,
+  each with only its last 100 output chunks (the ones ever shown).
+
+## [0.5.29] - 2026-12-13
+
+### Fixed
+
+- Stray text on the screen that stayed while you typed. Messages from
+  background work were printed to the terminal behind the screen's back:
+  "recovered N orphan session(s)" (after each restart whose memory
+  extraction had not run) and memory archive errors. They are notes in the
+  chat now. MCP servers and research runs, and whatever they start (claude,
+  codex), run in their own session without the terminal, so they cannot
+  open /dev/tty and write over the screen either.
+
+### Added
+
+- `Ctrl+L` repaints the whole screen.
+
+## [0.5.28] - 2026-12-13
+
+### Changed
+
+- Continuous operation runs on by itself: after each turn the next cycle
+  follows `pause` later. `next_cycle` is offered only when the entry sets
+  the new `wait:` key (`1m` to `12h`), and a wait is held to it. Without
+  `wait:` the model cannot park the loop; a wait left from before is
+  dropped. The cycle message says when the next cycle comes, and that work
+  handed to `bg_run` or subagents reports back with a turn of its own.
+- Shell commands under `bg_run` may run for hours: 6 by default, up to 12
+  (`timeout_secs`). Before, they had the foreground limit of 10 minutes, so
+  long jobs were started with `nohup … &`, whose end chatus never sees.
+- A shell command that leaves a process running on its own (`nohup`,
+  `setsid`, `disown`, a lone `&`) gets a hint to use `bg_run` instead.
+
+## [0.5.27] - 2026-12-13
+
+### Fixed
+
+- A `next_cycle` wait no longer outlives a turn that ends without asking
+  again. When a scheduled message, your message or a background result
+  starts a turn and the model does not call `next_cycle`, the loop goes on
+  after the usual pause, instead of sitting idle until the old time. A turn
+  whose request failed keeps the wait.
+- Memory extraction at `/exit` starts again after chatus was reinstalled
+  while it ran. It used to fail with "No such file or directory", because
+  the running binary's path then reads "… (deleted)"; it now runs the
+  binary installed at that path.
+
+### Changed
+
+- Queued messages look like this, with the label under the text:
+  `⎿  Queued · ctrl+x ctrl+s to send now`. The hint shows only when
+  something is queued, not for messages already going into the next request.
+
+## [0.5.26] - 2026-12-13
+
+### Changed
+
+- Queued messages have a quiet italic hint under them: "Ctrl+X Ctrl+S to
+  send now". The footer no longer repeats it.
+
 ## [0.5.25] - 2026-12-13
 
 ### Added

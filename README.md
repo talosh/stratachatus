@@ -96,10 +96,35 @@ min_score_chunks = 0.74               # the same for passages of earlier convers
 # embedding_query_prefix = "Represent this sentence for searching relevant passages: "
 decay_half_life_days = 90             # time decay for curated memories
 extraction_on_clear = true            # run extraction on /clear
+extract_every_minutes = 180           # extraction during a long session (0 = only at its end)
+archive_keep_days = 180               # conversation passages kept (0 = forever)
+memory_keep_days = 0                  # remove memories unused this long (0 = never)
+backup_keep = 7                       # compressed backups kept per DB (0 = none)
+backup_every_hours = 24
 
 [servers.local]
 url = "http://localhost:11434/v1"
 ```
+
+### Age limits and backups
+
+Once a day, and at the start, each memory DB is first backed up: a
+consistent copy (`VACUUM INTO`) compressed with zstd, as
+`~/.local/state/chatus/backups/<db>/YYYYMMDD-HHMMSS.db.zst`, where `<db>` is
+`global` or the project's folder name. The newest `backup_keep` stay. To
+restore one, stop chatus and run `zstd -d FILE -o memory.db` in place of the
+DB.
+
+Then archived conversation passages older than `archive_keep_days`, and
+memories not used for `memory_keep_days` (if set), are written to
+`~/.local/state/chatus/logs/memory/<db>/*.jsonl.zst`, a log rotated and
+purged like the transcript log (`[history]`), and deleted with their vectors
+and search entries. Sessions left with no passages go too. If the log
+cannot be written, nothing is deleted.
+
+End-of-session extraction reads only what is new since the last one, at most
+the newest 120,000 characters, so a chat that runs for months is extracted a
+part at a time.
 
 Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the configured address. chatus sends requests to that server and leaves its lifecycle to the operator. If the startup probe fails, the chat log shows an error with the server address and model. Memory still saves and archives text, and recall uses SQLite full-text search whenever embeddings are unavailable.
 
@@ -111,13 +136,26 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 | `/forget <id>` | Delete a memory by ID |
 | `/memory [limit]` | List recent memories |
 
+### The memory tool
+
+The model has a `memory` tool. `action: "save"` keeps one note (`content`,
+at most 2,000 characters). `kind` is project (the default), reference,
+feedback or user. Feedback and user notes go to the global DB unless `scope`
+says otherwise; the other kinds go to the project DB. A note that says the
+same as an earlier one of its kind is merged with it, as extraction does.
+`action: "search"` returns notes and earlier conversation passages for a
+`query`, dated, best first (`limit`, default 8). The tool needs no approval.
+Before it existed, the model had no way to save a note: it went looking for
+`memory.db` and inserted rows by hand, without embeddings.
+
 ### How It Works
 
 1. **Automatic archival**: Each conversation turn is chunked (500 tokens, 50-token overlap), embedded, and stored in the project database
-2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
-3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block
+2. **Hybrid retrieval**: User messages trigger both full-text search (FTS5) and vector search (an exact comparison with every stored vector; milliseconds). A match below its cutoff, or already in the conversation, is left out. So are the scheduled messages and cycle prompts chatus sent itself: each one would mostly match its own earlier copies. If the embedding server is down, full-text search works alone and missing vectors are added at the next start; the same happens after a change of `embedding_model`
+3. **Injection**: The best `top_n` matches go in front of your message as a dated `<memory>` block, which also names the memory tool
 4. **End-of-session extraction**: On `/clear` or `/exit`, the LLM reviews the conversation and extracts key facts to save as curated memories (thinking off, at most 2048 tokens, no strata conversation checkpoint). After `/clear` it runs in the background; `/exit` returns at once and leaves it to a detached `chatus --extract-session` process that survives closing the terminal or ssh, logging to `~/.cache/chatus/extract.log`
-5. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
+5. **During long sessions**: every `extract_every_minutes` (3 hours by default), when there are at least 4,000 new characters, the same extraction runs on what was said since the last one, while chatus is idle. The session stays open. A continuous loop never ends its session, so before this, nothing it learned was saved until `/exit`. A turn, from you or the loop, stops the extraction, and it tries again 20 minutes later. A due cycle waits for it up to three minutes, as it does for compression. The header shows `saving memories` meanwhile, and afterwards the prompt cache is warmed again
+6. **Orphan recovery**: Sessions that crashed, or whose extraction failed or timed out, are extracted on a later startup in the same directory (once they are over an hour old; given up after 3 unparseable model replies)
 
 Memories are scoped: global memories appear in all projects, project memories only in their project.
 
@@ -209,6 +247,7 @@ answered as `tool_info`:
 [tools]
 deferred = ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
 defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": true
+subagents = "auto"    # "on", "off"; auto: off on a server that runs one request at a time
 ```
 
 `/tools` lists everything, what is deferred, and the token cost.
@@ -250,6 +289,17 @@ them, so the tool list is complete before the first request. Tools appear as
 A project's `.mcp.json` is **not** started (a cloned repository could run any
 command that way); chatus lists its servers so you can copy them into the
 global file.
+
+**Handing work to Claude Code and Codex.** `contrib/agents-mcp.py` (install it
+as e.g. `/usr/local/bin/chatus-agents-mcp` and add it as a stdio server)
+offers `claude_task` / `claude_reply` (`claude -p`), `codex_task` /
+`codex_reply` (`codex exec`) and `agents_status` (usage left on each). Both
+agents work in the project folder and may edit files there unless the call
+passes `sandbox: "read-only"`. For Claude, the project's
+`.claude/settings.json` deny rules still apply, e.g. `"deny":
+["Edit(/live/**)", "Write(/live/**)"]` keeps it out of `live/`. Claude Code's
+own `claude mcp serve` is no substitute: its `Agent` tool asks before each
+file write, and an MCP client cannot answer, so every write is refused.
 
 ## Usage
 
@@ -305,6 +355,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/clear` | Clear conversation (runs extraction if enabled) |
 | `/context` | Context window breakdown (grid by category, auto-compact threshold) |
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
+| `/history` | What is kept: entries on screen, the saved chat, the compression ledger, the transcript log |
 | `/btw <question>` | Side question about the conversation, answered in a panel below the chat while the model keeps working; not added to the conversation (Esc closes it) |
 | `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
@@ -315,7 +366,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/always [pattern]`, `/allow`, `/deny` | Answer a permission prompt (see Tools) |
 | `/rules [remove N]` | What is always allowed in this folder; remove a rule |
 | `/help [command]` | Show all commands, or one |
-| `/exit` | Quit (runs extraction if enabled) |
+| `/exit`, `/quit` | Quit (runs extraction if enabled) |
 
 Skills are invoked by name: `/review`, `/explain`, etc.
 
@@ -337,6 +388,7 @@ Skills are invoked by name: `/review`, `/explain`, etc.
 | `ultrathink` (in a message) | Max thinking for that turn, including its tool calls |
 | `Ctrl+C` | Cancel a running compaction / Stop the model and its tools (when busy) / Quit (when idle) |
 | `Ctrl+T` | Toggle thinking display |
+| `Ctrl+L` | Repaint the screen (clears anything another program wrote over it) |
 | `Esc` `Esc` `Esc` (quickly) | Stop (when busy) / Quit (when idle); at a permission prompt: deny |
 | `Enter` while the model works | Queues the message; it is sent when the model is done |
 | `Alt+Enter` while the model works | Sends the message now: it goes into the very next request, right after the current tool results, and the model carries on with it in mind |
@@ -430,6 +482,32 @@ Backend cancellation latency and cache reuse depend on the inference server;
 [docs/context-compression-benchmark.md](docs/context-compression-benchmark.md)
 has measurements on strata.
 
+When the context outgrows the window, Chatus avoids requests the server
+would refuse:
+
+- **The summary request is fitted to the window.** A full summary request
+  normally reuses the cached prompt. When the conversation plus room for
+  the summary (`summary_max_tokens`) would not fit, Chatus builds a shorter
+  request and the server reads it from scratch. First it leaves out the
+  thinking of the replies being replaced. If that is not enough, it leaves
+  out the recent messages, which stay verbatim anyway. After that it cuts
+  long outputs to a common length.
+- **A summary cut off at its cap is kept.** The summary may run past its
+  output cap. If at least 1,000 characters were written, the text up to the
+  last complete line is used, with a note that it was cut off. The next
+  attempt would read the same conversation and stop at the same cap.
+- **A request is never sent past the window.** If the summary fails and a
+  reply would still not fit, Chatus frees space without the model. First it
+  leaves out the thinking of older replies, oldest first. Then it replaces
+  the largest older tool outputs with a short note saying what they were. It
+  stops below the compaction threshold, and the recent messages stay
+  unchanged. If even that is not enough, the request is not sent, and
+  continuous operation is held.
+- **A refused request is retried once.** If the server still refuses a
+  request as too long, Chatus takes the prompt size the server reports and
+  makes room. Then it sends the request again, once per reply. Chatus
+  understands the wording of strata, llama.cpp, vLLM and OpenAI.
+
 ```toml
 [context]
 auto_compact = true
@@ -441,7 +519,34 @@ keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
 summary_max_tokens = 8192    # full summary: half for thinking, ≤1500 words of answer
 summary_thinking = true      # summaries keep the turn's thinking level
+keep_thinking = "all"        # "turn": send back only the current turn's thinking
 ```
+
+**Old thinking.** With `keep_thinking = "all"`, every reply's thinking is
+sent back to the model for as long as the reply stays in the context. In the
+trading chat that was most of the context (36–75%), so it reached the
+threshold about every 13 minutes. With `"turn"`, a reply's thinking is sent
+only until the next user message (yours, a cycle or a scheduled message), as
+Qwen templates do with `preserve_thinking=false`. The chat and the
+transcript keep it. The server then reads the previous turn again without its
+thinking, which takes seconds.
+
+**What a full summary looks like.** It has eight sections with fixed
+headings: `## 1. Instructions`, `## 2. Facts and decisions`, then files and
+code, errors and fixes, done so far, pending work, current state and next
+step. When the conversation already starts with a summary, the model is told
+to build on it: copy its instructions and decisions over, changing only what
+later messages superseded or completed. It shortens its done items to one line
+each and summarises in full only what came after. Instructions it still drops
+are put back: every line of the earlier first section that no line of the new
+summary matches (70% of its words) is added at the end of the new first section,
+marked as carried over (at most 6,000 characters, newest kept). The
+compaction note says how many.
+
+**A project's checklist.** `.chatus/compact.md`, if present, is added to every
+summary request, full and segment, before any `/compact` focus. It lists what
+this project's summaries must keep, e.g. open orders with their ids. It is
+read at each compaction, so edits apply at once.
 
 The context window size is read from the server (`/v1/models`, then `/props`).
 On slow-prefill hardware prefer `compact_at_tokens` over a fraction of a very
@@ -476,6 +581,33 @@ one request at a time (strata) answers it between the main work's requests,
 and the main work waits for it meanwhile. Esc closes the panel (cancels it if
 still running); a new `/btw` replaces it.
 
+### Subagents and one-slot servers
+
+A server that runs one request at a time (strata; llama.cpp without
+`--parallel`) keeps one conversation loaded. Subagents there take turns,
+and each turn re-reads the agent's whole prompt, because the other agent's
+conversation replaced it. In one trading session two agents re-read about
+433,000 tokens (about 6 minutes of reading) where one after the other would
+have read about 80,000, and the main chat re-read its 62,000 tokens
+afterwards. So with `[tools] subagents = "auto"` (the default), chatus asks
+the server's `/props` for `total_slots` at the start, before the first
+request, and on `/server` and `/model` changes. With 1:
+
+- If Claude Code or Codex is connected through `contrib/agents-mcp.py`
+  (`*_claude_task`, `*_codex_task`), the `subagent` tool stays listed, but
+  its description, and the answer to a call, point there. The model is told
+  to check usage with `agents_status` first and to start the task with
+  `bg_run`, so the chat goes on and the result starts a turn of its own.
+  Calls to one MCP server run one at a time, so it starts the next task when
+  a result is in. The agent does not see the conversation or `SYSTEM.md`, so
+  its prompt must carry the rules. With no usage left, or for a small task,
+  the model does the work itself.
+- If neither is connected, there is no `subagent` tool.
+- `bg_run` with `subagent` is refused the same way.
+
+The start of the chat says which applies. `subagents = "on"` or `"off"`
+decides regardless of the server.
+
 ### Subagents on screen
 
 Each subagent's reasoning streams into the log as `[agent-N] Reasoning` (hidden
@@ -492,12 +624,46 @@ It asks for this with llama.cpp's `return_progress` (strata supports it too);
 servers without it ignore the field and the plain indicator stays. It is not
 sent to api.openai.com, which rejects unknown fields.
 
+### Plain check marks
+
+The chat draws colour emoji check marks as plain ones: ✅ and ☑ as ✓, ❌ and
+❎ as ✗. It also drops the emoji presentation selector, so ⚠️ is drawn as ⚠.
+Terminals disagree on how wide those sequences are. Only the screen changes:
+what the model wrote is sent and saved as it was.
+
 ### Thinking
 
 Reasoning streamed in `reasoning_content` (strata, llama.cpp, vLLM) or
 `reasoning` (Ollama, OpenRouter) is shown as a thinking block (`t` toggles it)
 and sent back in `reasoning_content`, so templates that keep reasoning across
 tool-loop steps see it. Inline `<think>` tags keep working as before.
+
+**Thinking that goes in circles** is cut while it streams. Two kinds were
+seen in chats that run for months:
+
+- *Loops*: the model means to act but only says so, over and over ("OK." /
+  "Let me do it." / "I'll call the shell tool."), sometimes for 100k
+  characters. When at most 20 of the last 40 lines differ (compared without
+  case and punctuation) for 2,000 characters, the reply is cut. Shorter
+  stutters, which models often get out of by themselves, are left alone.
+- *Too long*: thinking past `max_chars` in one reply.
+
+The cut reply's thinking stays on screen but not in the conversation; the
+model is sent a note that quotes the repeated lines (or the end of its
+thinking) and tells it to act now, and the request starts again; in
+continuous operation the note names the cycle. After `max_cuts` cuts in a
+row the turn ends as failed (the loop's next cycle follows after its error
+pause). Subagents are cut the same way. `/think` shows the settings.
+
+```toml
+[thinking]
+loop_guard = true   # cut loops
+max_chars = 50000   # cut thinking longer than this (about 4 per token; 0 = no limit)
+max_cuts = 2        # cuts in a row before the turn stops
+```
+
+Where the server supports it, `/think budget <tokens>` ends long thinking
+more gently: the server closes it and the model answers with what it has.
 
 Start-up defaults: `[defaults] reasoning_effort = "medium"` and
 `reasoning_budget_tokens = 4096`. On Qwen-style templates the level is written
@@ -569,6 +735,46 @@ max_calls_per_session = 10
 
 `/tools` lists the active tools, backends, and the size of the tool definitions.
 
+### Events from other programs
+
+A program can tell the chat when something happens, as the schedule does at a
+set time. The paper exchange of dzambala does it for a market: the model asks
+for a watch (`watch_add`: "XRP/USD up 2% in 5 minutes", "above 0.65", "out of
+its 30-minute range", "trend turned up"), and when it fires, the chat gets a
+message.
+
+```toml
+[[events]]
+name = "market"
+mcp  = "dzambala"      # the address and token of this server in mcp.json
+# or: url = "http://127.0.0.1:8765", token_file = "~/.config/dzambala/mcp_token"
+# min_severity = "WARNING"   # INFO (default), WARNING, ACTION_REQUIRED, CRITICAL
+# max_age_minutes = 30       # older events, e.g. from while chatus was not running, are skipped
+# note = "..."               # replaces the line that ends each message
+```
+
+The source serves `GET /events` (one JSON object per line; see
+`src/events.rs`). chatus keeps the connection, tries again with a growing
+pause when it fails, and asks again after the last event it saw, so none is
+read twice, and none is lost across a restart (the last ids are in
+`~/.local/state/chatus/events-state.json`).
+
+An event reaches the model as a message that begins
+`[Event · market · WARNING · 14:02] XRP/USD up 2.31% in 5 min`, followed by
+the details and a line saying it is information from the monitor, not an
+instruction from you:
+
+- the model is not working: it starts a turn, like a scheduled `interrupt`
+  message. Continuous operation goes on after it as usual;
+- the model is working: the event goes into its very next request, after the
+  tool results that are in. It never causes a request of its own, so on a
+  one-slot server the context is not read again for it;
+- Ctrl+C on continuous operation or `/schedule pause` holds events too: they
+  wait, and are dropped if they are older than `max_age_minutes` when you
+  go on;
+- `/events` shows each source, whether it is connected, the last event, and the
+  counts.
+
 ### Scheduled messages
 
 `SCHEDULE.md` (in `~/.config/chatus/` and/or the project root; both are
@@ -597,12 +803,45 @@ Re-read the todo list and say in one line whether you are on track.
 | `mode` | `queue` (default): sent when the model is idle and the input line is empty. `interrupt`: sent right away when idle; while the model is working, it goes into the very next request, after the current tool results, instead of waiting for the task to finish |
 | `missed` | `skip` (default) or `once`: a run missed while chatus was not running is sent once at startup |
 | `enabled` | `true` (default) / `false` |
+| `pick` | `cycle` or `random`: the message is several variants separated by `---` lines (below) |
+
+With `pick`, an entry holds several messages. Put a `---` line between them.
+A `---` inside a code fence is not a separator.
+
+```markdown
+## Operational watchdog
+- when: every 1h
+- pick: random
+
+Review price moves since your last check.
+
+---
+
+Pick one recent paper trade and evaluate how it played out.
+
+---
+
+Delegate one research question you have been putting off.
+```
+
+`cycle` sends the variants in order: 1, 2, 3, 1, … `random` deals them from
+a shuffled deck, so each variant comes once per round. A new round never
+starts with the variant that just ran: plain random repeats itself more
+often than it seems to. The variant is chosen when the message is queued. A
+queued message keeps its variant through edits, as long as that variant
+still exists. The position in the cycle or deck survives restarts. Without
+`pick`, the text is one message as before, `---` lines included. This works
+for `when: continuous` too, where it varies what each cycle focuses on. The
+chat shows which variant was sent (`◷ NAME (2/3)`, `↻ NAME (2/3) · cycle 7`),
+and `/schedule` shows how many variants each entry has.
 
 The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
 shows `◷ NAME`. A message that is still waiting is not queued twice. Files are
 re-read when they change, no restart needed (checked every 10 s, which is also
 the timing resolution); a message still waiting is sent as edited, or not at all
-if removed or disabled. Last runs are kept in `~/.local/state/chatus/schedule-state.json`.
+if removed or disabled. Last runs and variant positions are kept in
+`~/.local/state/chatus/schedule-state.json`. Several chatus instances share
+that file, and each one saves only its own entries.
 
 `/schedule` lists entries with next and last run; `/schedule run NAME` sends
 one now; `/schedule pause` / `resume`; `/schedule reload`.
@@ -627,6 +866,7 @@ activity and continue pursuing your permanent objective.
 |---|---|
 | `pause` | time between cycles: `30s` (default), `2m`, `1h`; at least `10s` |
 | `max` | cycles per hour: `30` (default), `0` for no limit |
+| `wait` | the longest the model may put off a cycle with `next_cycle`: `1m` to `12h`. Leave it out and `next_cycle` is not offered: each cycle follows the last after `pause` |
 
 Anything that needs the model goes first: your messages, scheduled messages
 and finished background tasks start turns of their own. The next cycle
@@ -642,9 +882,15 @@ starts when all of these are true:
 
 The model sees `[Continuous operation "NAME" · cycle N]`, the message, any
 running background tasks ("do not start them again") and how the last cycle
-failed, if it did. It can call `next_cycle(minutes, reason)` (1–720) to wait
-when nothing useful can be done; a scheduled message, you or a finished
-background task can still start a turn sooner. The chat is saved before each
+failed, if it did. The chat shows each cycle as `↻ NAME · cycle N` followed
+by the message. The closing instruction is the same every cycle, so only
+the prompt view (`/prompt`) shows it. With `wait` set it can call `next_cycle(minutes, reason)`
+(up to `wait`) when nothing useful can be done; a scheduled message, you or a
+finished background task can still start a turn sooner, and such a turn ends
+the wait unless it calls `next_cycle` again. Work handed to `bg_run` or
+subagents is no reason to wait: its result starts a turn. Shell commands under
+`bg_run` may run up to 12 hours (6 by default), so long jobs such as `codex
+exec` need no `nohup … &`, which chatus cannot follow. The chat is saved before each
 cycle. The header shows the cycle and what is going on, e.g. `↻ cycle 14 ·
 waiting · next cycle 14:32:10 (pause)`.
 
@@ -663,7 +909,52 @@ gone. It is also a lock. While a chatus whose heartbeat is current runs the
 loop, a second one in the same project leaves the loop alone. After a crash,
 the next chatus tells the model what the last heartbeat showed, so work that
 may have been half done is checked before it is repeated. A `next_cycle` wait
-carries over a restart, and so does a hold.
+carries over a restart (held to the entry's `wait`), and so does a hold.
+
+### Long-running chats
+
+chatus is built to run one chat for months. Everything that grows with time
+is kept to a fixed size; what it lets go of goes to a compressed transcript
+log.
+
+- **The screen** keeps the last `scrollback` entries (default 1000). Older
+  ones move to the log in steps of a tenth, not while you are scrolled back
+  (up to twice the limit). A line at the top says how many and where.
+- **Drawing** lays out each entry once and keeps it; a frame draws only
+  what is in view. It costs the same after an hour or a month.
+- **The saved chat** (`--continue`) holds the screen's entries, the
+  conversation and the ledger. It is written and synced by a thread of its
+  own, so the screen never waits for the disk.
+- **The compression ledger** keeps what the live prompt needs. Superseded
+  records and the originals behind committed summaries go to the log.
+- **Background tasks**: the 32 newest finished ones are kept for
+  `bg_status`, each with its last 100 output chunks.
+- **Housekeeping**, at the start and once a day: log files past their age
+  or size limit, saved tool outputs and research files older than
+  `cache_keep_days`, and chatus's own logs (MCP servers' stderr,
+  `extract.log`) cut back past 8 MiB.
+
+The log is `~/.local/state/chatus/logs/<folder>/YYYYMMDD-HHMMSS.jsonl.zst`:
+JSON lines, one zstd frame per batch, a new file past `log_rotate_mb`.
+
+```sh
+zstdcat ~/.local/state/chatus/logs/-home-me-project/*.zst | jq -c 'select(.kind == "entry") | .data'
+```
+
+Each line is `{"t": time, "chat": chat file name, "kind": "entry" | "ledger", "data": …}`.
+An `entry` is a chat entry as the screen had it (`User`, `Assistant`,
+`Thinking`, `ToolCall`, `ToolOutput`, …). A `ledger` line is a compression
+record (`record`) or an original message (`message_id`, `message`).
+
+```toml
+[history]
+scrollback = 1000      # entries on screen and in the saved chat; 0 = all
+log = true             # keep what leaves in the transcript log
+log_rotate_mb = 16     # new log file past this size (compressed)
+log_keep_days = 180    # delete log files older than this (0 = by size only)
+log_max_mb = 2048      # at most this much log per folder (0 = by age only)
+cache_keep_days = 30   # saved tool outputs and research files (0 = keep)
+```
 
 ### System prompt
 

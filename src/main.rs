@@ -3,7 +3,10 @@ mod app;
 mod app_btw;
 mod app_commands;
 mod app_context;
+mod app_events;
+mod app_history;
 mod app_live;
+mod app_loop_guard;
 mod app_prompt_view;
 mod app_schedule;
 mod app_skills;
@@ -20,9 +23,11 @@ mod compact;
 mod compression_ledger;
 mod config;
 mod event;
+mod events;
 mod history;
 mod line_edit;
 mod live;
+mod loop_guard;
 mod mcp;
 mod memory;
 mod migrate;
@@ -33,6 +38,7 @@ mod subagent;
 mod system_prompt;
 mod thinking;
 mod tools;
+mod transcript;
 mod triple_esc;
 mod ui;
 mod web;
@@ -185,6 +191,10 @@ async fn main() -> Result<()> {
 
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
     app.chat_store = chat_store;
+    if app.config.history.log {
+        app.transcript = transcript::Transcript::default_root()
+            .map(|root| transcript::Transcript::new(&root, &project_dir, &app.config.history));
+    }
     if let Some(chat) = saved_chat {
         app.restore_chat(chat);
     } else if continue_chat {
@@ -227,11 +237,21 @@ async fn main() -> Result<()> {
             if let Ok(n) = svc.recover_orphans(&api, model, resumed).await
                 && n > 0
             {
-                eprintln!("[memory] recovered {n} orphan session(s)");
+                // The screen is up by now: a note in the chat, not stderr.
+                let _ = tx.send(AppEvent::Notice(format!(
+                    "Memory: saved {n} earlier session{} that ended without it.",
+                    if n == 1 { "" } else { "s" }
+                )));
             }
         });
     }
 
+    // How many requests the server runs at once decides whether there are
+    // subagents, so it is known before the first request too.
+    let slots_probe = {
+        let client = api::client::ApiClient::new(app.api_client.server().clone());
+        tokio::spawn(async move { client.total_slots().await })
+    };
     // MCP servers connect in parallel. Wait briefly for them before the
     // first request, so the tool list (part of the cached prompt prefix)
     // is complete from the start; late ones are still added.
@@ -270,6 +290,12 @@ async fn main() -> Result<()> {
             }
             _ => break,
         }
+    }
+    if let Ok(slots) = slots_probe.await {
+        app.server_slots = slots;
+    }
+    if let Some(note) = app.subagents_note() {
+        app.messages.push(app::ChatEntry::System(note));
     }
     if mcp_waiting > 0 {
         app.messages.push(app::ChatEntry::System(format!(
@@ -319,6 +345,7 @@ async fn main() -> Result<()> {
             .or_else(dirs::cache_dir)
             .map(|d| autonomy::heartbeat_path(&d, &project_dir));
         app.auto_follow_schedule();
+        app.events_start(&mcp_config);
     }
     app.live_start();
     // Tool list and system messages are final now: prefill them while the
@@ -518,10 +545,13 @@ async fn main() -> Result<()> {
                 | AppEvent::ContextLimit { .. }
                 | AppEvent::MemoryStatus { .. }
                 | AppEvent::MemoryExtractionDone { .. }
+                | AppEvent::MemoryCheckpointDone { .. }
+                | AppEvent::Source { .. }
                 | AppEvent::McpConnected { .. }
                 | AppEvent::McpError { .. }
                 | AppEvent::Live(_)
-                | AppEvent::Error(_) => {}
+                | AppEvent::Error(_)
+                | AppEvent::Notice(_) => {}
                 // Stream, tool, subagent, compression and background events:
                 // the work is moving (see the heartbeat's "stalled").
                 _ => app.auto.progress = std::time::Instant::now(),
@@ -532,8 +562,14 @@ async fn main() -> Result<()> {
                     app.handle_stream_failed(e)
                 }
                 AppEvent::StreamFailed(..) => {}
-                AppEvent::SubagentFailed { index, error } => {
-                    app.handle_subagent_failed(index, error);
+                AppEvent::SubagentFailed {
+                    index,
+                    request,
+                    error,
+                } => {
+                    if app.subagent_request_current(index, request) {
+                        app.handle_subagent_failed(index, error);
+                    }
                 }
                 AppEvent::Key(key) => {
                     app.last_activity = std::time::Instant::now();
@@ -574,6 +610,12 @@ async fn main() -> Result<()> {
                         }
                         KeyCode::Char('p' | 'P') if alt => {
                             app.toggle_prompt_view();
+                            true
+                        }
+                        // Repaint everything: clears what another program
+                        // wrote over the screen.
+                        KeyCode::Char('l' | 'L') if ctrl => {
+                            terminal.clear()?;
                             true
                         }
                         _ => false,
@@ -739,10 +781,12 @@ async fn main() -> Result<()> {
                     server,
                     model,
                     limit,
+                    slots,
                 } => {
                     // Ignore a lookup that finished after a /model or /server switch.
                     if server == app.active_server_name && model == app.active_model {
                         app.context_limit = limit;
+                        app.server_slots = slots;
                     }
                 }
                 AppEvent::ModelsLoaded(models) => {
@@ -765,8 +809,17 @@ async fn main() -> Result<()> {
                     app.messages
                         .push(app::ChatEntry::System(format!("Error: {e}")));
                 }
-                AppEvent::SubagentStream { index, event } => {
-                    app.handle_subagent_stream(index, event);
+                AppEvent::Notice(note) => {
+                    app.messages.push(app::ChatEntry::System(note));
+                }
+                AppEvent::SubagentStream {
+                    index,
+                    request,
+                    event,
+                } => {
+                    if app.subagent_request_current(index, request) {
+                        app.handle_subagent_stream(index, event);
+                    }
                 }
                 AppEvent::Btw { id, event } => app.handle_btw_event(id, event),
                 AppEvent::BtwFailed { id, error } => app.handle_btw_failed(id, error),
@@ -792,6 +845,10 @@ async fn main() -> Result<()> {
                 AppEvent::MemoryExtractionDone { message } => {
                     app.messages.push(app::ChatEntry::System(message));
                     app.warm_prefix();
+                }
+                AppEvent::Source { name, note } => app.source_note(&name, note),
+                AppEvent::MemoryCheckpointDone { result } => {
+                    app.on_memory_checkpoint(result);
                 }
                 AppEvent::BackgroundTaskDone {
                     label,
@@ -834,7 +891,9 @@ async fn main() -> Result<()> {
         }
         if event_rx.is_empty() {
             app.maybe_idle_compact();
+            app.maybe_memory_checkpoint();
         }
+        app.keep_bounded();
         app.save_chat();
     }
 

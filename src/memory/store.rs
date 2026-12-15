@@ -28,6 +28,9 @@ impl Store {
         // as a reader cannot wait for its turn to write; it just fails.
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
         schema::init(&mut conn)?;
+        // The WAL is cut back to this after each checkpoint: a DB used for
+        // months does not keep its largest WAL forever.
+        conn.execute_batch("PRAGMA journal_size_limit = 16777216;")?;
 
         Ok(Self {
             scope,

@@ -25,6 +25,54 @@ pub struct AppConfig {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub live: LiveConfig,
+    #[serde(default)]
+    pub history: HistoryConfig,
+    #[serde(default)]
+    pub thinking: ThinkingConfig,
+    /// Streams of events from other programs (`[[events]]`): a market monitor
+    /// that tells the chat when a coin moves, for example.
+    #[serde(default)]
+    pub events: Vec<EventSourceConfig>,
+}
+
+/// One `[[events]]` entry: a program that tells the chat when something
+/// happens. It serves `GET /events` (one JSON object per line); see
+/// `crate::events` for the lines. The address and the token come from an
+/// mcp.json server (`mcp`), or from `url` and `token_file`.
+#[derive(Debug, Deserialize, Clone)]
+pub struct EventSourceConfig {
+    /// What the messages call it: `[Event · market · WARNING · 14:02] ...`.
+    pub name: String,
+    /// Take the address and headers of this server in mcp.json (its path is
+    /// replaced by `/events`): the token stays in one place.
+    #[serde(default)]
+    pub mcp: String,
+    /// Or: the address of the program, without `/events`.
+    #[serde(default)]
+    pub url: String,
+    /// With `url`: a file with the bearer token.
+    #[serde(default)]
+    pub token_file: String,
+    /// Events below this severity are ignored: INFO, WARNING, ACTION_REQUIRED, CRITICAL.
+    #[serde(default = "default_event_severity")]
+    pub min_severity: String,
+    /// Events older than this are skipped, for example those that came while
+    /// chatus was not running.
+    #[serde(default = "default_event_age")]
+    pub max_age_minutes: u64,
+    /// Replaces the line that ends each event message.
+    #[serde(default)]
+    pub note: String,
+    #[serde(default = "default_true")]
+    pub on: bool,
+}
+
+fn default_event_severity() -> String {
+    "INFO".into()
+}
+
+fn default_event_age() -> u64 {
+    30
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -159,8 +207,39 @@ pub struct MemoryConfig {
     /// Seconds /exit and /quit wait for end-of-session extraction to finish.
     #[serde(default = "default_extraction_timeout")]
     pub extraction_timeout_secs: u64,
+    /// Minutes between memory extractions during a session (0 = only when
+    /// it ends). A continuous loop never ends its session, so without these
+    /// nothing it learned was saved until /exit.
+    #[serde(default = "default_extract_every_minutes")]
+    pub extract_every_minutes: u64,
+    /// Days archived conversation passages stay in the DB (0 = keep). Older
+    /// ones are written to the memory log, then deleted with their vectors.
+    #[serde(default = "default_archive_keep_days")]
+    pub archive_keep_days: u64,
+    /// Days a saved memory may go unused before it is removed the same way
+    /// (0 = keep).
+    #[serde(default)]
+    pub memory_keep_days: u64,
+    /// Compressed backups kept of each memory DB (0 = none).
+    #[serde(default = "default_backup_keep")]
+    pub backup_keep: usize,
+    /// Hours between backups.
+    #[serde(default = "default_backup_every_hours")]
+    pub backup_every_hours: u64,
 }
 
+fn default_extract_every_minutes() -> u64 {
+    180
+}
+fn default_archive_keep_days() -> u64 {
+    180
+}
+fn default_backup_keep() -> usize {
+    7
+}
+fn default_backup_every_hours() -> u64 {
+    24
+}
 fn default_embedding_server() -> String {
     "local".into()
 }
@@ -206,6 +285,11 @@ impl Default for MemoryConfig {
             embed_max_chars: 0,
             global_db: None,
             extraction_timeout_secs: default_extraction_timeout(),
+            extract_every_minutes: default_extract_every_minutes(),
+            archive_keep_days: default_archive_keep_days(),
+            memory_keep_days: 0,
+            backup_keep: default_backup_keep(),
+            backup_every_hours: default_backup_every_hours(),
         }
     }
 }
@@ -222,6 +306,9 @@ pub struct ToolsConfig {
     /// Defer MCP tools too (per server: `"alwaysLoadTools": true` in
     /// mcp.json keeps that server's tools in full).
     pub defer_mcp: bool,
+    /// The `subagent` tool: "auto" (off when the server runs one request
+    /// at a time, as its /props `total_slots` says), "on" or "off".
+    pub subagents: String,
 }
 
 impl Default for ToolsConfig {
@@ -231,6 +318,7 @@ impl Default for ToolsConfig {
                 .map(String::from)
                 .to_vec(),
             defer_mcp: true,
+            subagents: "auto".into(),
         }
     }
 }
@@ -389,6 +477,74 @@ pub struct ContextConfig {
     /// 3113/3127 with it on). Idle segments then think at most
     /// 512 tokens (`reasoning_budget_tokens`).
     pub summary_thinking: bool,
+    /// Thinking sent back to the model: "all" (every reply's) or "turn"
+    /// (only since the latest user message, as Qwen templates do with
+    /// preserve_thinking=false). Old thinking was most of a long chat's
+    /// context (trading: 36–75%), so "turn" compacts far less often.
+    pub keep_thinking: String,
+}
+
+/// `[history]`: how much of a chat stays on screen and in its save, and
+/// the compressed transcript log that keeps the rest. Built for chats that
+/// run for months.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct HistoryConfig {
+    /// Chat entries kept on screen and in the saved chat; older ones move
+    /// to the transcript log. 0 = keep all (not for long runs).
+    pub scrollback: usize,
+    /// Write entries that leave the screen, and compression history the
+    /// ledger lets go, to `<state dir>/chatus/logs/<folder>/*.jsonl.zst`.
+    pub log: bool,
+    /// Start a new log file once the current one is this large (MiB,
+    /// compressed).
+    pub log_rotate_mb: u64,
+    /// Delete log files older than this many days (0 = by size only).
+    pub log_keep_days: u64,
+    /// Keep at most this much log per folder (MiB, compressed; 0 = by age
+    /// only). The oldest files go first.
+    pub log_max_mb: u64,
+    /// Delete saved tool outputs, fetched pages and research files older
+    /// than this many days (0 = keep).
+    pub cache_keep_days: u64,
+}
+
+/// `[thinking]`: cutting thinking that goes in circles (see `loop_guard`).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct ThinkingConfig {
+    /// Cut a reply whose thinking repeats the same lines over and over, and
+    /// ask the model to act.
+    pub loop_guard: bool,
+    /// Cut thinking longer than this many characters in one reply the same
+    /// way (about 4 per token; 0 = no limit). The server's own limit
+    /// (`/think budget`) ends thinking more gently where it is supported.
+    pub max_chars: usize,
+    /// Cuts in one turn before it is stopped instead.
+    pub max_cuts: u32,
+}
+
+impl Default for ThinkingConfig {
+    fn default() -> Self {
+        Self {
+            loop_guard: true,
+            max_chars: 50_000,
+            max_cuts: 2,
+        }
+    }
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            scrollback: 1000,
+            log: true,
+            log_rotate_mb: 16,
+            log_keep_days: 180,
+            log_max_mb: 2048,
+            cache_keep_days: 30,
+        }
+    }
 }
 
 impl Default for ContextConfig {
@@ -408,6 +564,7 @@ impl Default for ContextConfig {
             max_tool_output_tokens: 12000,
             summary_max_tokens: 8192,
             summary_thinking: true,
+            keep_thinking: "all".into(),
         }
     }
 }
@@ -484,6 +641,9 @@ impl Default for AppConfig {
             skills: SkillsConfig::default(),
             research: ResearchConfig::default(),
             tools: ToolsConfig::default(),
+            history: HistoryConfig::default(),
+            thinking: ThinkingConfig::default(),
+            events: Vec::new(),
             live: LiveConfig::default(),
         }
     }

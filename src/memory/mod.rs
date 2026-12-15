@@ -1,11 +1,13 @@
 //! Long-term memory: curated facts + conversation archive.
 
+pub mod tool;
 pub mod types;
 
 mod chunk;
 mod commands;
 mod embed;
 mod extract;
+mod maintain;
 mod retrieval;
 mod schema;
 mod store;
@@ -17,6 +19,7 @@ use std::sync::Arc;
 use rusqlite::params;
 
 pub use commands::{Command, parse as parse_command, save_ack};
+pub use maintain::Report as UpkeepReport;
 pub use types::{Kind, MemoryError, Paths, RetrievedItem, Scope};
 
 use crate::config::settings::{AppConfig, ServerConfig};
@@ -139,6 +142,32 @@ impl MemoryService {
         .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
     }
 
+    /// A note the model saved with the memory tool. One that says the same
+    /// as an existing note of its kind is merged with it, as extraction does.
+    /// Returns its id, and whether it is new.
+    pub async fn note(
+        &self,
+        content: String,
+        kind: Kind,
+        scope: Scope,
+    ) -> Result<(i64, bool), MemoryError> {
+        let emb = self
+            .embed
+            .embed(vec![content.clone()])
+            .await?
+            .and_then(|mut v| v.pop());
+        let store = match scope {
+            Scope::Global => Arc::clone(&self.global),
+            Scope::Project => Arc::clone(&self.project),
+        };
+        let model = self.embed.model().to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::memory::extract::upsert_extracted(store, kind, content, &model, emb)
+        })
+        .await
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
+    }
+
     pub async fn forget(&self, id: i64, scope: Scope) -> Result<bool, MemoryError> {
         let store = match scope {
             Scope::Global => Arc::clone(&self.global),
@@ -217,6 +246,61 @@ impl MemoryService {
         })
         .await
         .expect("join")
+    }
+
+    /// Back up both DBs and let go of what is past its age (see
+    /// `maintain`). `root`: `<state dir>/chatus`; backups go to
+    /// `root/backups/<db>/`, what is let go to `root/logs/memory/<db>/`.
+    /// `<db>` is `global`, or the project's folder name.
+    pub async fn maintain(
+        &self,
+        cfg: crate::config::settings::MemoryConfig,
+        history: crate::config::settings::HistoryConfig,
+        root: std::path::PathBuf,
+    ) -> Result<Vec<(Scope, UpkeepReport)>, MemoryError> {
+        let stores = [
+            (Scope::Global, Arc::clone(&self.global)),
+            (Scope::Project, Arc::clone(&self.project)),
+        ];
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (scope, store) in stores {
+                let name = Self::db_name(scope, &store.path);
+                let policy = maintain::Policy {
+                    archive_keep_days: cfg.archive_keep_days,
+                    memory_keep_days: cfg.memory_keep_days,
+                    backup_keep: cfg.backup_keep,
+                    backup_every: std::time::Duration::from_secs(
+                        cfg.backup_every_hours.max(1) * 3600,
+                    ),
+                    backup_dir: root.join("backups").join(&name),
+                };
+                let mut log = history.log.then(|| {
+                    crate::transcript::Transcript::at(
+                        root.join("logs").join("memory").join(&name),
+                        &history,
+                    )
+                });
+                out.push((scope, maintain::maintain(&store, &policy, log.as_mut())?));
+                if let Some(l) = &log {
+                    l.purge();
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
+    }
+
+    /// `global`, or the project's folder name (its DB is
+    /// `<project>/.chatus/memory.db`).
+    pub fn db_name(scope: Scope, path: &Path) -> String {
+        match scope {
+            Scope::Global => "global".into(),
+            Scope::Project => crate::transcript::Transcript::folder_name(
+                path.parent().and_then(Path::parent).unwrap_or(path),
+            ),
+        }
     }
 
     /// Starts a new session row in the project DB. Returns session_id.
@@ -353,11 +437,22 @@ impl MemoryService {
     }
 
     /// Saved texts that bear on `query`, best first, at most `top_n`. Texts
-    /// already in `conversation` are left out: the model has them.
+    /// already in `conversation` are left out: the model has them, and so
+    /// are the scheduled messages and cycle prompts chatus sent itself.
     pub async fn recall(
         &self,
         query: &str,
         conversation: &str,
+    ) -> Result<Vec<RetrievedItem>, MemoryError> {
+        self.find(query, conversation, self.top_n).await
+    }
+
+    /// As [`recall`](Self::recall), with at most `top_n` results.
+    pub async fn find(
+        &self,
+        query: &str,
+        conversation: &str,
+        top_n: usize,
     ) -> Result<Vec<RetrievedItem>, MemoryError> {
         // Without a vector, words alone decide.
         let embedded = self
@@ -376,7 +471,7 @@ impl MemoryService {
         // chunks are stored with their whitespace collapsed
         let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let conversation = one_line(conversation);
-        let (top_n, half_life) = (self.top_n, self.decay_half_life_days);
+        let half_life = self.decay_half_life_days;
         let cutoffs = self.cutoffs;
 
         tokio::task::spawn_blocking(move || {
@@ -408,6 +503,9 @@ impl MemoryService {
                 let conn = store.conn();
                 let guard = conn.lock().expect("poisoned");
                 item.content = crate::memory::retrieval::content(&guard, &item)?;
+                if item.kind.is_none() && is_sent_prompt(&item.content) {
+                    continue;
+                }
                 let text = one_line(&item.content);
                 if conversation.contains(&text) || out.iter().any(|o| one_line(&o.content) == text)
                 {
@@ -513,6 +611,38 @@ impl MemoryService {
         }
     }
 
+    /// Extraction during a session: what was said since the last one, when
+    /// it is at least `min_chars`. The session stays open, and the next
+    /// extraction (or the one at its end) starts where this one stopped.
+    /// Ok(false): too little new, the model was not asked.
+    pub async fn checkpoint(
+        &self,
+        api: &crate::api::client::ApiClient,
+        session_id: i64,
+        model_name: String,
+        min_chars: usize,
+    ) -> Result<bool, MemoryError> {
+        let store = Arc::clone(&self.project);
+        let pending = tokio::task::spawn_blocking(move || {
+            crate::memory::extract::pending_chars(&store, session_id)
+        })
+        .await
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))??;
+        if pending < min_chars {
+            return Ok(false);
+        }
+        crate::memory::extract::run(
+            api,
+            &self.embed,
+            Arc::clone(&self.project),
+            Arc::clone(&self.global),
+            session_id,
+            model_name,
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// Count an unparseable extraction reply for this session (kept in `meta`,
     /// so no schema change). Returns the total so far.
     async fn count_bad_extraction(&self, session_id: i64) -> Result<i64, MemoryError> {
@@ -582,6 +712,24 @@ pub mod __test {
     pub use crate::memory::retrieval::{Match, matches};
     pub use crate::memory::schema::init as init_schema;
     pub use crate::memory::vectors::{Table, put as put_vector, search as search_vectors};
+}
+
+/// A scheduled message or a continuous-operation cycle prompt, as chatus
+/// sent it. They are the same few texts again and again, so each new one
+/// matches its own earlier copies best, and recalling those only repeats
+/// old instructions in front of the new ones.
+pub fn is_sent_prompt(text: &str) -> bool {
+    let header = |t: &str| {
+        t.starts_with("[Continuous operation \"")
+            || t.starts_with("[Scheduled message \"")
+            || t.starts_with("[Event · ")
+    };
+    let t = text.trim_start();
+    // A timestamp ("[10:51 UTC]") may come first.
+    header(t)
+        || t.strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .is_some_and(|(stamp, rest)| stamp.len() <= 40 && header(rest.trim_start()))
 }
 
 #[cfg(test)]
@@ -760,6 +908,89 @@ mod tests {
         server(url)
     }
 
+    #[tokio::test]
+    async fn the_memory_tool_saves_merges_and_searches() {
+        let (_d, mut svc, _) = service().await;
+        svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
+        let run = |args: serde_json::Value| {
+            let svc = &svc;
+            async move { tool::execute(Some(svc), &args.to_string()).await }
+        };
+        let fact = "The XRP maker line stays closed after the 2026-12-14 review.";
+        let (text, ok) = run(serde_json::json!({"action": "save", "content": fact})).await;
+        assert!(
+            ok && text.starts_with("Saved as note #") && text.contains("(project/project)"),
+            "{text}"
+        );
+        let (text, ok) = run(serde_json::json!({"action": "save", "content": fact})).await;
+        assert!(ok && text.contains("already says this"), "{text}");
+        let (text, ok) = run(serde_json::json!(
+            {"action": "save", "kind": "feedback", "content": "Report in UTC times."}))
+        .await;
+        assert!(ok && text.contains("(global/feedback)"), "{text}");
+        assert_eq!(svc.list(Scope::Project, 10).await.unwrap().len(), 1);
+        assert_eq!(svc.list(Scope::Global, 10).await.unwrap().len(), 1);
+
+        let (text, ok) =
+            run(serde_json::json!({"action": "search", "query": "XRP maker line"})).await;
+        assert!(
+            ok && text.contains("project/project") && text.contains(fact),
+            "{text}"
+        );
+        // (The test embedder gives every text the same vector: no words, no vector.)
+        let (_e, empty, _) = service().await;
+        let (text, ok) =
+            tool::execute(Some(&empty), r#"{"action":"search","query":"zebra"}"#).await;
+        assert!(ok && text.starts_with("No saved notes"), "{text}");
+
+        for (args, says) in [
+            (
+                serde_json::json!({"action": "save", "content": " "}),
+                "content is empty",
+            ),
+            (
+                serde_json::json!({"action": "save", "content": "x".repeat(2001)}),
+                "2001 characters",
+            ),
+            (
+                serde_json::json!({"action": "save", "content": "x", "kind": "todo"}),
+                "unknown kind",
+            ),
+            (
+                serde_json::json!({"action": "save", "content": "x", "scope": "team"}),
+                "unknown scope",
+            ),
+            (serde_json::json!({"action": "search"}), "query is empty"),
+            (serde_json::json!({"action": "forget"}), "unknown action"),
+        ] {
+            let (text, ok) = run(args).await;
+            assert!(!ok && text.contains(says), "{text}");
+        }
+        let (text, ok) = tool::execute(None, r#"{"action":"search","query":"x"}"#).await;
+        assert!(!ok && text.contains("not available"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_reads_only_what_is_new_and_keeps_the_session_open() {
+        let (_d, svc, id) = service().await;
+        let down = ApiClient::new(dead_server());
+        // "hello" alone: too little to ask the model (it is down, and not asked).
+        assert!(!svc.checkpoint(&down, id, "m".into(), 4000).await.unwrap());
+        let long = "The spread gate stayed closed through the night. ".repeat(100);
+        svc.archive_turn(id, "assistant", long).await.unwrap();
+        assert!(svc.checkpoint(&down, id, "m".into(), 4000).await.is_err());
+        let up = chat_server(GOOD).await;
+        assert!(svc.checkpoint(&up, id, "m".into(), 4000).await.unwrap());
+        assert!(!ended(&svc, id), "the session goes on");
+        assert_eq!(svc.list(Scope::Project, 10).await.unwrap().len(), 1);
+        // Read: the next one has nothing new.
+        assert!(!svc.checkpoint(&down, id, "m".into(), 1).await.unwrap());
+        svc.archive_turn(id, "user", "And then?".into())
+            .await
+            .unwrap();
+        assert!(svc.checkpoint(&down, id, "m".into(), 1).await.is_err());
+    }
+
     async fn recalled(svc: &MemoryService, q: &str, conversation: &str) -> Vec<String> {
         let items = svc.recall(q, conversation).await.unwrap();
         items.into_iter().map(|i| i.content).collect()
@@ -785,6 +1016,36 @@ mod tests {
         assert_eq!(id.unwrap(), 2);
         svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
         assert!(recalled(&svc, "about cars", "").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompts_chatus_sent_itself_are_not_recalled() {
+        let (_d, svc, session) = service().await;
+        for text in [
+            "[Continuous operation \"Autonomous operation\" · cycle 11]\nReview your operational state and check the current orders.",
+            "[Scheduled message \"Operational watchdog\" (every 1h)]\nReview the operational state of the orders.",
+            "[Event · market · WARNING · 14:02] XRP/USD up 2.31% in 5 min\nmid 0.6264 (the operational state of the orders is unchanged)",
+            "The operational state check found two stale orders on XRP.",
+        ] {
+            svc.archive_turn(session, "user", text.into())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            recalled(&svc, "operational state orders", "").await,
+            ["The operational state check found two stale orders on XRP."]
+        );
+        assert!(is_sent_prompt(
+            "[Sun 14 Dec 00:49] [Continuous operation \"x\" · cycle 2]\nGo"
+        ));
+        assert!(is_sent_prompt(
+            "[10:51 UTC]\n[Scheduled message \"w\" (every 1h)]\nGo"
+        ));
+        // A text that only mentions one is recalled as usual.
+        assert!(!is_sent_prompt(
+            "A reply that quotes [Continuous operation \"x\"]"
+        ));
+        assert!(!is_sent_prompt("[note] see [Continuous operation \"x\"]"));
     }
 
     #[tokio::test]

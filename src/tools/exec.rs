@@ -1,5 +1,5 @@
 //! The one place that runs tools that need no app state: shell, file tools,
-//! grep, web tools, MCP tools. Used by the main conversation, foreground
+//! grep, web tools, MCP tools, memory. Used by the main conversation, foreground
 //! subagents, bg_run and background subagents. App-state tools (todo,
 //! bg_*, subagent, tool_info) are handled by their callers.
 
@@ -20,14 +20,38 @@ pub struct ExecEnv {
     pub mcp_servers: Arc<HashMap<String, Arc<Mutex<McpServer>>>>,
     /// Exposed name (mcp_<server>_<tool>) -> (server, tool).
     pub mcp_tool_map: Arc<HashMap<String, (String, String)>>,
+    /// For the memory tool; None when memory is off.
+    pub memory: Option<Arc<crate::memory::MemoryService>>,
 }
 
 pub fn is_stateless(name: &str) -> bool {
     matches!(
         name,
         "shell" | "read_file" | "write_file" | "edit_file" | "list_files" | "grep"
-    ) || crate::web::handles(name)
+    ) || name == crate::memory::tool::NAME
+        || crate::web::handles(name)
         || name.starts_with("mcp_")
+}
+
+/// Run a stateless tool for bg_run: a shell command may run for hours.
+pub async fn run_background(
+    name: &str,
+    arguments: &str,
+    env: &ExecEnv,
+    live: Option<mpsc::UnboundedSender<String>>,
+) -> (String, bool) {
+    if name != "shell" {
+        return run(name, arguments, env, live).await;
+    }
+    let Some(command) = crate::tools::shell::extract_command(arguments) else {
+        return (
+            "shell: arguments must be {\"command\": \"...\"}".into(),
+            false,
+        );
+    };
+    let timeout = crate::tools::shell::extract_bg_timeout(arguments);
+    let out = crate::tools::shell::run(&command, timeout, live).await;
+    (out.text, out.success)
 }
 
 /// Run a stateless tool. `live` receives shell output lines as they arrive.
@@ -56,6 +80,9 @@ pub async fn run(
         "list_files" => ListFilesTool.execute(arguments).await,
         "grep" => GrepTool.execute(arguments).await,
         n if crate::web::handles(n) => crate::web::execute(n, arguments).await,
+        crate::memory::tool::NAME => {
+            return crate::memory::tool::execute(env.memory.as_deref(), arguments).await;
+        }
         n if n.starts_with("mcp_") => return run_mcp(n, arguments, env).await,
         other => return (format!("Unknown tool: {other}"), false),
     };
