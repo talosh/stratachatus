@@ -61,6 +61,15 @@ pub struct EventSourceConfig {
     /// Replaces the line that ends each event message.
     #[serde(default)]
     pub note: String,
+    /// Events at or above this severity stop the reply the model is writing
+    /// (never a tool that runs) and are read at once; "off": they wait for its
+    /// next request. The thinking it lost is at most what it wrote so far.
+    #[serde(default = "default_event_interrupt")]
+    pub interrupt: String,
+    /// Thinking tokens for the first reply to an event: react fast, think
+    /// more only if acting (0: as the thinking level says).
+    #[serde(default = "default_event_thinking")]
+    pub react_thinking: u32,
     #[serde(default = "default_true")]
     pub on: bool,
 }
@@ -71,6 +80,14 @@ fn default_event_severity() -> String {
 
 fn default_event_age() -> u64 {
     30
+}
+
+fn default_event_interrupt() -> String {
+    "WARNING".into()
+}
+
+fn default_event_thinking() -> u32 {
+    1500
 }
 
 #[derive(Debug, Deserialize, Clone)]

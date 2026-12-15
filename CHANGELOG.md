@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.48] - 2026-12-15
+
+### Added
+
+- `[[events]] interrupt = "WARNING"` (default; "off" for none): an event at that
+  severity or above stops the reply the model is writing and is read at once,
+  instead of waiting for the end of a reply that may run a minute. Only while the
+  model is writing: a running tool, a tool waiting to run or for permission, or a
+  compaction is never stopped. At most one stopped reply in 30 seconds, so a flurry
+  of events costs one. A held loop or a paused schedule is not interrupted.
+- `[[events]] react_thinking = 1500` (0: none): the first reply to an event thinks
+  at most this many tokens, as ikuri's `quick_thinking` does for what it hears.
+  Later requests of the turn think as the level says.
+
 ## [0.5.47] - 2026-12-15
 
 ### Added

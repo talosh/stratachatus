@@ -137,6 +137,9 @@ pub struct App {
     pub thinking_buffer: String,
     pub in_thinking: bool,
     pub waiting_for_response: bool,
+    /// The model is writing a reply (set when it is asked, cleared when the
+    /// reply is complete or stopped): no tool runs.
+    pub streaming_reply: bool,
     /// The model is working: from a request until a reply without tool calls.
     /// See `busy`.
     pub turn_busy: bool,
@@ -502,6 +505,7 @@ impl App {
             thinking_buffer: String::new(),
             in_thinking: false,
             waiting_for_response: false,
+            streaming_reply: false,
             turn_busy: false,
             turn: 0,
             turn_tasks: tokio::task::JoinSet::new(),
@@ -1426,6 +1430,8 @@ impl App {
         self.reasoning_buffer.clear();
         self.reasoning_open = false;
         self.waiting_for_response = false;
+        self.streaming_reply = false;
+        self.events.quick = None;
         self.turn_busy = false;
         self.pending_tool_calls.clear();
         self.pending_permission = None;
@@ -1734,6 +1740,7 @@ impl App {
         let id = self.request_seq;
         self.last_token_usage = None;
         self.waiting_for_response = true;
+        self.streaming_reply = true;
         self.prompt_progress = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
@@ -1838,8 +1845,10 @@ impl App {
         }
     }
 
-    fn finalize_response(&mut self) {
+    pub(crate) fn finalize_response(&mut self) {
         self.waiting_for_response = false;
+        self.streaming_reply = false;
+        self.events.quick = None; // the first reply to an event is over
         self.served_revision = Some(self.context_revision);
         // Reset thinking state in case stream ended mid-think
         self.in_thinking = false;

@@ -763,6 +763,8 @@ mcp  = "dzambala"      # the address and token of this server in mcp.json
 # min_severity = "WARNING"   # INFO (default), WARNING, ACTION_REQUIRED, CRITICAL
 # max_age_minutes = 30       # older events, e.g. from while chatus was not running, are skipped
 # note = "..."               # replaces the line that ends each message
+# interrupt = "WARNING"      # from this severity an event stops the reply being written ("off": it waits)
+# react_thinking = 1500      # thinking tokens for the first reply to an event (0: as the level says)
 ```
 
 The source serves `GET /events` (one JSON object per line; see
@@ -781,6 +783,13 @@ instruction from you:
 - the model is working: the event goes into its very next request, after the
   tool results that are in. It never causes a request of its own, so on a
   one-slot server the context is not read again for it;
+- the model is only writing (thinking, answering, writing a tool call) and the
+  event is at `interrupt` severity (WARNING by default): the reply is stopped and
+  the event read at once, so a long reply does not make it wait. A tool that
+  runs, such as an order being placed, is never stopped, and a stopped reply
+  happens at most once in 30 seconds;
+- the first reply to an event thinks at most `react_thinking` tokens (1500 by
+  default): react fast, and think more only when acting;
 - Ctrl+C on continuous operation or `/schedule pause` holds events too: they
   wait, and are dropped if they are older than `max_age_minutes` when you
   go on;

@@ -5,7 +5,11 @@
 //! - the model is not working: it starts a turn at once, as a scheduled `interrupt` message does;
 //! - the model is working: it goes into the very next request (after the tool results that are in), not into a
 //!   request of its own;
-//! - a single-slot server therefore never reads the context twice for it.
+//! - a single-slot server therefore never reads the context twice for it;
+//! - an event at or above the source's `interrupt` severity does not wait for the end of the reply: while the model
+//!   is only writing (thinking, answering, writing a tool call) that reply is stopped and the event read at once. A
+//!   tool that runs is never stopped, and not more than one reply in `INTERRUPT_GAP`;
+//! - the first reply to an event thinks at most `react_thinking` tokens: react fast, think more when acting.
 //!
 //! Nothing is delivered while continuous operation is held (Ctrl+C) or the schedule is paused: the user took over.
 //! What waits longer than the source's `max_age_minutes` is dropped. The id of the last event of each source is kept
@@ -20,6 +24,9 @@ use crate::app::{App, ChatEntry};
 use crate::autonomy::Origin;
 use crate::config::mcp_config::McpConfig;
 use crate::events::{self, Event, Note, Source};
+
+/// Fewest seconds between two stopped replies: a flurry of events costs one.
+const INTERRUPT_GAP: Duration = Duration::from_secs(30);
 
 pub struct SourceState {
     pub src: Source,
@@ -38,6 +45,10 @@ pub struct Pending {
     max_age: Duration,
     shown: String,
     text: String,
+    /// May stop the reply in progress.
+    interrupts: bool,
+    /// Thinking cap for the first reply to it (0: none).
+    react: u32,
 }
 
 #[derive(Default)]
@@ -46,6 +57,9 @@ pub struct EventsState {
     pub pending: Vec<Pending>,
     /// Where the last id of each source is kept.
     pub state_path: Option<PathBuf>,
+    /// The next reply is the first one to an event: its thinking cap.
+    pub quick: Option<u32>,
+    last_interrupt: Option<Instant>,
 }
 
 impl Drop for SourceState {
@@ -154,13 +168,66 @@ impl App {
         }
         s.got += 1;
         let (name, note, max_age) = (s.src.name.clone(), s.src.note.clone(), s.src.max_age);
+        let interrupts = s
+            .src
+            .interrupt_rank
+            .is_some_and(|r| events::rank(&e.severity) >= r);
+        let react = s.src.react_thinking;
         self.events.pending.push(Pending {
             at: Instant::now(),
             max_age,
             shown: events::headline(&name, &e),
             text: events::message(&name, &e, &note),
+            interrupts,
+            react,
         });
+        self.events_interrupt();
         self.events_pump();
+    }
+
+    /// The model is writing a reply and nothing runs: stopping it loses only what it wrote so far.
+    fn writing_only(&self) -> bool {
+        self.streaming_reply
+            && self.turn_busy
+            && self.running_tool.is_none()
+            && self.pending_tool_calls.is_empty()
+            && self.pending_permission.is_none()
+            && self.subagents_pending == 0
+            && self.compaction.is_none()
+    }
+
+    /// An event that may not wait stops the reply in progress (see the module).
+    fn events_interrupt(&mut self) {
+        if !self.events.pending.iter().any(|p| p.interrupts)
+            || self.events_held()
+            || !self.writing_only()
+            || self
+                .events
+                .last_interrupt
+                .is_some_and(|t| t.elapsed() < INTERRUPT_GAP)
+        {
+            return;
+        }
+        self.events.last_interrupt = Some(Instant::now());
+        self.stop_turn();
+        self.messages
+            .push(ChatEntry::System("Reply stopped to read an event.".into()));
+    }
+
+    /// Thinking tokens for the next request: the first reply to an event is capped.
+    pub(crate) fn event_budget(&self) -> Option<u32> {
+        match self.events.quick {
+            Some(cap) if cap > 0 => Some(self.thinking_budget.map_or(cap, |b| b.min(cap))),
+            _ => self.thinking_budget,
+        }
+    }
+
+    fn events_react(&mut self, items: &[Pending]) {
+        if items.is_empty() {
+            return; // every request passes here: what was set for this reply stays
+        }
+        let cap = items.iter().map(|p| p.react).filter(|r| *r > 0).min();
+        self.events.quick = cap;
     }
 
     fn save_event_ids(&self) {
@@ -207,6 +274,7 @@ impl App {
             return;
         }
         let items = std::mem::take(&mut self.events.pending);
+        self.events_react(&items);
         let shown = items.iter().map(|p| p.shown.as_str()).collect::<Vec<_>>();
         let shown = Self::event_entry(&shown.join("\n"));
         let text = items
@@ -224,7 +292,9 @@ impl App {
         if self.events_held() {
             return;
         }
-        for p in std::mem::take(&mut self.events.pending) {
+        let items = std::mem::take(&mut self.events.pending);
+        self.events_react(&items);
+        for p in items {
             self.messages.push(Self::event_entry(&p.shown));
             self.conversation.push(Message {
                 role: "user".into(),
@@ -460,5 +530,144 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, ChatEntry::System(s) if s.contains("no server 'nope'")))
         );
+    }
+}
+
+#[cfg(test)]
+mod react_tests {
+    use super::*;
+    use crate::config::settings::{AppConfig, EventSourceConfig};
+    use chrono::Utc;
+
+    fn app(extra: &str) -> App {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        let c: EventSourceConfig = toml::from_str(&format!(
+            "name = \"market\"\nurl = \"http://127.0.0.1:9\"\n{extra}"
+        ))
+        .unwrap();
+        let config = AppConfig {
+            events: vec![c],
+            ..Default::default()
+        };
+        let mut a = App::new(config, McpConfig::default(), tx, None).unwrap();
+        a.events_start_with(&McpConfig::default(), None);
+        a
+    }
+
+    fn event(id: i64, sev: &str) -> Event {
+        Event {
+            id,
+            severity: sev.into(),
+            title: format!("event {id}"),
+            body: String::new(),
+            at: Some(Utc::now()),
+        }
+    }
+
+    /// The model is writing its reply.
+    fn writing(a: &mut App) {
+        a.conversation.push(Message {
+            role: "user".into(),
+            content: Some("cycle".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+        a.turn_busy = true;
+        a.streaming_reply = true;
+    }
+
+    fn said(a: &App) -> Vec<String> {
+        a.conversation
+            .iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content.clone())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_event_stops_a_reply_that_is_being_written_and_is_read_at_once() {
+        let mut a = app("");
+        writing(&mut a);
+        let turn = a.turn;
+        a.source_note("market", Note::Event(event(1, "WARNING")));
+        assert!(a.turn > turn, "the reply was stopped");
+        let t = said(&a);
+        assert_eq!(t.len(), 2, "{t:?}");
+        assert!(t[1].starts_with("[Event · market · WARNING"));
+        assert!(a.busy() && a.events.pending.is_empty());
+        assert!(a.messages.iter().any(
+            |m| matches!(m, ChatEntry::System(s) if s.contains("Reply stopped to read an event"))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_that_runs_is_never_stopped() {
+        let mut a = app("");
+        writing(&mut a);
+        a.running_tool = Some(("mcp_dzambala_submit_order".into(), Instant::now()));
+        let turn = a.turn;
+        a.source_note("market", Note::Event(event(1, "CRITICAL")));
+        assert_eq!(a.turn, turn);
+        assert_eq!(said(&a).len(), 1, "it waits for the next request");
+        assert_eq!(a.events.pending.len(), 1);
+        // nor tools waiting for their turn, or for permission
+        let mut b = app("");
+        writing(&mut b);
+        b.pending_tool_calls.push(crate::api::types::ToolCall {
+            id: "1".into(),
+            call_type: "function".into(),
+            function: crate::api::types::FunctionCall {
+                name: "shell".into(),
+                arguments: "{}".into(),
+            },
+        });
+        b.source_note("market", Note::Event(event(1, "CRITICAL")));
+        assert_eq!(b.events.pending.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_events_at_the_set_severity_stop_a_reply_and_not_more_than_one_in_a_while() {
+        let mut a = app("");
+        writing(&mut a);
+        let turn = a.turn;
+        a.source_note("market", Note::Event(event(1, "INFO")));
+        assert_eq!((a.turn, a.events.pending.len()), (turn, 1), "INFO waits");
+        let mut off = app("interrupt = \"off\"");
+        writing(&mut off);
+        off.source_note("market", Note::Event(event(1, "CRITICAL")));
+        assert_eq!(off.events.pending.len(), 1, "interrupt = off");
+        // a second event soon after the first stop waits
+        let mut b = app("");
+        writing(&mut b);
+        b.source_note("market", Note::Event(event(1, "WARNING")));
+        let turn = b.turn;
+        b.streaming_reply = true; // writing again
+        b.source_note("market", Note::Event(event(2, "WARNING")));
+        assert_eq!((b.turn, b.events.pending.len()), (turn, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_reply_to_an_event_thinks_briefly() {
+        let mut a = app("react_thinking = 800");
+        a.thinking_budget = Some(20_000);
+        assert_eq!(a.event_budget(), Some(20_000));
+        a.source_note("market", Note::Event(event(1, "WARNING"))); // idle: a turn starts
+        assert_eq!(a.event_budget(), Some(800));
+        a.thinking_budget = Some(300);
+        assert_eq!(
+            a.event_budget(),
+            Some(300),
+            "never more than the level allows"
+        );
+        a.finalize_response();
+        assert_eq!(a.event_budget(), Some(300), "the next reply is not capped");
+        a.thinking_budget = None;
+        assert_eq!(a.event_budget(), None);
+        let mut off = app("react_thinking = 0");
+        off.thinking_budget = Some(20_000);
+        off.source_note("market", Note::Event(event(1, "WARNING")));
+        assert_eq!(off.event_budget(), Some(20_000));
     }
 }

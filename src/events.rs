@@ -42,6 +42,10 @@ pub struct Source {
     pub min_rank: u8,
     pub max_age: Duration,
     pub note: String,
+    /// Events from this rank on stop the reply in progress; none: they wait.
+    pub interrupt_rank: Option<u8>,
+    /// Thinking tokens for the first reply to an event; 0: no cap.
+    pub react_thinking: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +90,15 @@ pub fn resolve(c: &EventSourceConfig, mcp: &McpConfig) -> Result<Source, String>
             c.min_severity
         ));
     }
+    let interrupt_rank = match c.interrupt.as_str() {
+        "off" | "" => None,
+        s if ["INFO", "WARNING", "ACTION_REQUIRED", "CRITICAL"].contains(&s) => Some(rank(s)),
+        s => {
+            return Err(format!(
+                "interrupt '{s}': off, INFO, WARNING, ACTION_REQUIRED or CRITICAL"
+            ));
+        }
+    };
     let (base, headers) = if !c.mcp.is_empty() {
         let e = mcp
             .mcp_servers
@@ -131,6 +144,8 @@ pub fn resolve(c: &EventSourceConfig, mcp: &McpConfig) -> Result<Source, String>
         min_rank: rank(&c.min_severity),
         max_age: Duration::from_secs(c.max_age_minutes.max(1) * 60),
         note: c.note.trim().to_string(),
+        interrupt_rank,
+        react_thinking: c.react_thinking,
     })
 }
 
@@ -434,6 +449,8 @@ mod tests {
             min_rank: 0,
             max_age: Duration::from_secs(60),
             note: String::new(),
+            interrupt_rank: None,
+            react_thinking: 0,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(connect(src, None, tx));
@@ -478,6 +495,8 @@ mod tests {
             min_rank: 0,
             max_age: Duration::from_secs(60),
             note: String::new(),
+            interrupt_rank: None,
+            react_thinking: 0,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(connect(src, Some(10), tx));
