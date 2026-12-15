@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.51] - 2026-12-15
+
+### Added
+
+- The librarian: the model files notes that hang loose under a top branch under topic
+  branches (new branches where three or more share a topic) and titles them. `/memory
+  organize` runs it until done; after each memory checkpoint one batch of 40 per memory
+  runs in the background. A batch is applied only when the reply is whole; notes stay under
+  their own kind; the text of a note is never changed.
+- The notes as files for people: `memory-tree/` next to each memory DB, a directory per
+  branch with `INDEX.md`, a file per note, written by a background thread at the lowest
+  priority when the databases have changed and settled (`memory.mirror`, on by default;
+  `/memory export` writes them now). Read-only copy; no model calls.
+
+### Changed
+
+- `/memory list` header without decoration.
+
 ## [0.5.50] - 2026-12-15
 
 ### Changed

@@ -241,6 +241,12 @@ pub struct MemoryConfig {
     /// Hours between backups.
     #[serde(default = "default_backup_every_hours")]
     pub backup_every_hours: u64,
+    /// Keep a copy of the notes as files for people to read, in
+    /// `memory-tree/` next to each memory DB, written by a background thread
+    /// of the lowest priority as the notes change. Editing the files changes
+    /// nothing.
+    #[serde(default = "default_true")]
+    pub mirror: bool,
 }
 
 fn default_extract_every_minutes() -> u64 {
@@ -305,6 +311,7 @@ impl Default for MemoryConfig {
             memory_keep_days: 0,
             backup_keep: default_backup_keep(),
             backup_every_hours: default_backup_every_hours(),
+            mirror: true,
         }
     }
 }

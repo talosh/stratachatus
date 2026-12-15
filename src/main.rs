@@ -175,7 +175,12 @@ async fn main() -> Result<()> {
     }
     let (memory, memory_disabled_reason) = if config.memory.enabled {
         match crate::memory::MemoryService::open(&config, &project_dir).await {
-            Ok(svc) => (Some(std::sync::Arc::new(svc)), None),
+            Ok(svc) => {
+                if config.memory.mirror {
+                    svc.start_mirror();
+                }
+                (Some(std::sync::Arc::new(svc)), None)
+            }
             Err(e) => {
                 eprintln!("[memory] disabled: {e}");
                 (None, Some(e.to_string()))

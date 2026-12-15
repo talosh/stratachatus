@@ -1362,7 +1362,7 @@ impl App {
                                     Scope::Global => "global",
                                     Scope::Project => "project",
                                 };
-                                let header = format!("── {label} ({}) ──", ms.len());
+                                let header = format!("{label} memory ({} newest)", ms.len());
                                 let _ = tx.send(crate::event::AppEvent::Notice(header));
                                 for m in ms {
                                     let _ = tx.send(crate::event::AppEvent::Notice(format!(
@@ -1379,6 +1379,61 @@ impl App {
                             }
                         }
                     }
+                });
+            }
+            Command::Export => {
+                tokio::spawn(async move {
+                    match svc.export_now().await {
+                        Ok(v) => {
+                            for (dir, files, written) in v {
+                                let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                                    "{}: {files} files, {written} written",
+                                    dir.display()
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(crate::event::AppEvent::Error(format!("export: {e}")));
+                        }
+                    }
+                });
+            }
+            Command::Organize => {
+                let api = self.api_client.clone();
+                let model = self.active_model.clone();
+                let _ = tx.send(crate::event::AppEvent::Notice(
+                    "Filing notes under topic branches (the model is asked in batches; \
+                     this can take a few minutes)."
+                        .into(),
+                ));
+                tokio::spawn(async move {
+                    let (mut notes, mut branches) = (0, 0);
+                    let mut idle_passes = 0;
+                    for _ in 0..30 {
+                        match svc.organize(&api, model.clone()).await {
+                            Ok(f) => {
+                                notes += f.notes;
+                                branches += f.branches;
+                                if f.offered == 0 || f.unsorted == 0 {
+                                    break;
+                                }
+                                // nothing filed twice running: the rest is left to later
+                                idle_passes = if f.notes == 0 { idle_passes + 1 } else { 0 };
+                                if idle_passes >= 2 {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(crate::event::AppEvent::Error(format!("organize: {e}")));
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                        "Filed {notes} notes, made {branches} branches (/memory export writes the files; \
+                         the memory tool's toc shows the tree)."
+                    )));
                 });
             }
             Command::Reindex | Command::Accept => {

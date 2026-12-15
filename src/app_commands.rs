@@ -66,7 +66,11 @@ const COMMANDS: &[Command] = &[
     ),
     c("/remember", "<text>", "save a memory"),
     c("/remember-this", "", "save the last reply as a memory"),
-    c("/memory", "[list]", "list memories"),
+    c(
+        "/memory",
+        "[list|organize|export]",
+        "list notes; file them under topics; write them as files",
+    ),
     c("/forget", "<id>", "delete a memory"),
     c("/skills", "", "list skills"),
     c("/tools", "", "list tools"),

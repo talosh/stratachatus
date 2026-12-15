@@ -9,6 +9,8 @@ mod commands;
 mod embed;
 mod extract;
 mod maintain;
+mod mirror;
+mod organize;
 mod retrieval;
 mod schema;
 mod store;
@@ -100,6 +102,34 @@ impl MemoryService {
                 max_chars: config.memory.embed_max_chars,
             },
         })
+    }
+
+    /// Start the thread that keeps the notes as files (see `mirror`).
+    pub fn start_mirror(&self) {
+        crate::memory::mirror::spawn(
+            [&self.global, &self.project]
+                .iter()
+                .map(|s| (s.path.clone(), crate::memory::mirror::dir_for(&s.path)))
+                .collect(),
+        );
+    }
+
+    /// Write the files now. Returns each directory and what was written.
+    pub async fn export_now(&self) -> Result<Vec<(std::path::PathBuf, usize, usize)>, MemoryError> {
+        let pairs: Vec<_> = [&self.global, &self.project]
+            .iter()
+            .map(|s| (s.path.clone(), crate::memory::mirror::dir_for(&s.path)))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (db, dir) in pairs {
+                let d = crate::memory::mirror::dump(&db, &dir)?;
+                out.push((dir, d.files, d.written));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| MemoryError::Http(format!("join error: {e}")))?
     }
 
     /// Save a curated memory. Writes into the requested scope.

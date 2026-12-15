@@ -161,8 +161,21 @@ top branches that hold notes. Older databases are upgraded when first opened: ev
 goes under the branch of its kind, with its number unchanged. A chatus older than this
 version cannot open an upgraded database (it says so and runs without memory).
 
-Design, research and what comes next (filing by the model in the background, replaced
-notes kept as history, a mirror as files): [docs/memory-tree-design.md](docs/memory-tree-design.md).
+**Filing.** Notes that still hang directly under a top branch (all of them after the
+upgrade, and new extracted ones) are filed under topic branches by the model: `/memory organize`
+runs it now, in batches of 40 notes per memory until nothing more can be filed, and after each
+memory checkpoint (every `memory.extract_every_minutes`, only while the chat is idle) one batch
+is filed in the background. It changes where a note is filed and its title, never its text, and a
+batch is applied only when the model's reply is whole.
+
+**Files for people.** `memory.mirror = true` (the default) keeps a copy of the notes as files in
+`memory-tree/` next to each memory DB (`<project>/.chatus/memory-tree/`,
+`~/.config/chatus/memory-tree/`): a directory per branch with an `INDEX.md`, a file per note. A
+background thread of the lowest priority looks at the databases every 20 seconds and, once they
+have changed and settled, writes only the files that differ and removes those no longer wanted.
+No model calls. Editing the files changes nothing. `/memory export` writes them now.
+
+Design, research and what comes next (replaced notes kept as history): [docs/memory-tree-design.md](docs/memory-tree-design.md).
 
 ### How It Works
 
