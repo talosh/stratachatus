@@ -890,6 +890,7 @@ async fn main() -> Result<()> {
         }
         if event_rx.is_empty() {
             app.maybe_idle_compact();
+            app.maybe_settle_thinking();
             app.maybe_memory_checkpoint();
         }
         app.keep_bounded();

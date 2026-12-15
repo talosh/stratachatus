@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.52] - 2026-12-15
+
+### Added
+
+- `[context] warm_after_turn` (on by default; with `keep_thinking` "turn" or "compact"): when
+  a reply ends and nothing else is going on, the finished turn's thinking is dropped at once,
+  as the next message would drop it, and the server is asked to read the conversation in the
+  idle time. The next message then waits for its own text only (end-to-end on strata with the
+  checkpoint ring: 1.82 s without, 0.37 s with, at 9K tokens; the read moves to the idle gap).
+  What the model sees is unchanged. A new message or event stops the read.
+
 ## [0.5.51] - 2026-12-15
 
 ### Added

@@ -1112,13 +1112,22 @@ impl App {
     /// `free`: the prompt changes anyway (a compaction was just applied), so
     /// nothing is read again that would not be read now.
     pub(crate) fn drop_thinking(&mut self, free: bool) -> usize {
+        self.drop_thinking_upto(free, false)
+    }
+
+    /// `finished`: the turn has ended, so its own thinking goes too (what
+    /// the next message would drop), not only that of the turns before it.
+    pub(crate) fn drop_thinking_upto(&mut self, free: bool, finished: bool) -> usize {
         let mode = self.config.context.keep_thinking.as_str();
         if mode != "turn" && mode != "compact" {
             return 0;
         }
-        let Some(last_user) = self.conversation.iter().rposition(|m| m.role == "user") else {
+        let Some(mut last_user) = self.conversation.iter().rposition(|m| m.role == "user") else {
             return 0;
         };
+        if finished {
+            last_user = self.conversation.len();
+        }
         if mode == "compact" && !free {
             let first = self.conversation[..last_user]
                 .iter()
@@ -1255,6 +1264,45 @@ impl App {
         self.warm_len = self.conversation.len();
         let request = self.build_request(self.conversation.to_vec(), Some(1));
         self.send_warm_up(request, WarmKind::Conversation);
+    }
+
+    /// A reply has ended and nothing else is going on: drop the finished
+    /// turn's thinking now, as the next message would, and have the server
+    /// read the result while we wait for that message. Without this the
+    /// first reply to it waits for the whole turn to be read again (40 s and
+    /// more in a long loop). The server keeps checkpoints at the starts of
+    /// the last turns, so it reads from the turn's start, not from the top,
+    /// and the next message then only adds itself.
+    pub fn maybe_settle_thinking(&mut self) {
+        let mode = self.config.context.keep_thinking.as_str();
+        if !self.config.context.warm_after_turn
+            || (mode != "turn" && mode != "compact")
+            || !self.idle()
+            || self.compaction.is_some()
+            || self.warming
+            || self.memory_checkpoint.is_some()
+            || self.subagents_pending > 0
+            || self.btw.as_ref().is_some_and(|b| !b.finished())
+            || self.clear_task.as_ref().is_some_and(|t| !t.is_finished())
+            || !self.streaming_buffer.is_empty()
+            || !self.assembling_tool_calls.is_empty()
+            || self.waiting_for_tools()
+            || self.tool_just_started()
+        {
+            return;
+        }
+        let mark = (
+            self.request_seq,
+            self.context_revision,
+            self.conversation.generation(),
+        );
+        if self.settle_checked == Some(mark) {
+            return;
+        }
+        self.settle_checked = Some(mark);
+        if self.drop_thinking_upto(false, true) > 0 {
+            self.warm_cache();
+        }
     }
 
     /// Prefill what every conversation starts with: the leading system
@@ -2341,6 +2389,62 @@ mod tests {
         assert!(!estimated && (1_800..=3_400).contains(&left), "{left}");
         assert_eq!(app.drop_settled_thinking(), 0, "nothing left to drop");
         assert_eq!(app.context_revision, revision + 1);
+    }
+
+    #[test]
+    fn a_finished_turn_drops_its_thinking_at_once_and_is_warmed_once() {
+        let build = |mode: &str, warm: bool| {
+            let mode = mode.to_string();
+            let mut app = app_with(move |c| {
+                c.context.keep_thinking = mode.clone();
+                c.context.warm_after_turn = warm;
+            });
+            push(&mut app, "user", 100);
+            for _ in 0..2 {
+                push(&mut app, "assistant", 100);
+                app.conversation.last_mut().unwrap().reasoning_content = Some("hmm ".repeat(50));
+                push(&mut app, "tool", 100);
+            }
+            push(&mut app, "assistant", 100);
+            app.conversation.last_mut().unwrap().reasoning_content = Some("done ".repeat(50));
+            app
+        };
+        let kept = |app: &App| {
+            app.conversation
+                .iter()
+                .filter(|m| m.reasoning_content.is_some())
+                .count()
+        };
+        let mut app = build("turn", true);
+        app.maybe_settle_thinking();
+        assert_eq!(
+            kept(&app),
+            0,
+            "the whole finished turn, not only the turns before it"
+        );
+        let rev = app.context_revision;
+        app.maybe_settle_thinking();
+        assert_eq!(
+            app.context_revision, rev,
+            "nothing more to do the second time"
+        );
+        // off, "all", and a turn still being written keep it
+        let mut app = build("turn", false);
+        app.maybe_settle_thinking();
+        assert_eq!(kept(&app), 3);
+        let mut app = build("all", true);
+        app.maybe_settle_thinking();
+        assert_eq!(kept(&app), 3);
+        // "compact" keeps its cap: a turn too long to read again waits for a compaction
+        let mut app = app_with(|c| {
+            c.context.keep_thinking = "compact".into();
+            c.context.thinking_reread_tokens = 100;
+        });
+        push(&mut app, "user", 100);
+        push(&mut app, "assistant", 3000);
+        app.conversation.last_mut().unwrap().reasoning_content = Some("hmm ".repeat(500));
+        app.maybe_settle_thinking();
+        assert_eq!(kept(&app), 1);
     }
 
     #[test]

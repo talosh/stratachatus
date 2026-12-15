@@ -550,6 +550,7 @@ summary_max_tokens = 8192    # full summary: half for thinking, ≤1500 words of
 summary_thinking = true      # summaries keep the turn's thinking level
 keep_thinking = "all"        # "turn": only the current turn's thinking; "compact": see below
 thinking_reread_tokens = 6000  # with "compact": the most the server may read again to drop it
+warm_after_turn = true       # "turn"/"compact": drop a finished turn's thinking at once and have the server read the result while idle
 ```
 
 **Old thinking.** With `keep_thinking = "all"`, every reply's thinking is
@@ -561,9 +562,18 @@ Qwen templates do with `preserve_thinking=false`. The chat and the
 transcript keep it. The server then has to read the previous
 turn again without its thinking, at every new message. That is cheap when
 turns are short, and costly when one turn is a long run of tool calls, as in
-continuous operation: measured on the trading chat, a read of the whole context
-(25 to 70 seconds) at most new messages, about three times the time spent
-re-reading with `"all"`. Use `"turn"` only for chats of short turns.
+continuous operation: measured on the trading chat with the older server, a
+read of the whole context (25 to 70 seconds) at most new messages.
+
+Two things make `"turn"` cheap now. A server with checkpoint ring (strata-wm
+Q6F-I2) rewinds to the start of the turn instead of reading everything: the
+median read fell from 46K to 13K tokens. And with `warm_after_turn = true`
+chatus drops a finished turn's thinking as soon as the reply ends and nothing
+else is going on, and has the server read the result at once, in the idle
+time: the model sees exactly what it would have seen at the next message, the
+waiting just moves. A new message or event stops the reading and the server
+keeps what it read. On a server without the ring the early read is a full
+read; leave `warm_after_turn` off there, or use `"compact"`.
 
 `"compact"` is the middle way: old thinking is dropped only when that costs
 (almost) nothing. A compaction changes the prompt from its summary on anyway,

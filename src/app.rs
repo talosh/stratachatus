@@ -185,6 +185,8 @@ pub struct App {
     pub(crate) legacy_staged: Vec<crate::app_context::Segment>,
     pub(crate) legacy_archive: Vec<crate::app_context::Segment>,
     pub(crate) idle_checked: Option<(u64, u64, u64, usize, Option<u64>, bool)>,
+    /// What `maybe_settle_thinking` last looked at: (request, context revision, conversation generation).
+    pub(crate) settle_checked: Option<(u64, u64, u64)>,
     pub(crate) warm_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) warm_seq: u64,
     /// Context revision of the conversation warm-up in flight.
@@ -533,6 +535,7 @@ impl App {
             legacy_staged: Vec::new(),
             legacy_archive: Vec::new(),
             idle_checked: None,
+            settle_checked: None,
             warm_task: None,
             warm_seq: 0,
             warm_revision: 0,

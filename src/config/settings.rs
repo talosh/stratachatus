@@ -512,6 +512,15 @@ pub struct ContextConfig {
     /// With "compact": the most the server may read again to drop old thinking
     /// (about 1,100 tokens a second).
     pub thinking_reread_tokens: u64,
+    /// With "turn" or "compact": when a reply ends and nothing else is
+    /// going on, drop the finished turn's thinking at once and have the
+    /// server read the conversation as the next message will send it, in
+    /// the idle time, instead of while that message waits. The model sees
+    /// exactly what it would have seen; only the waiting moves. A new
+    /// message or event stops the reading, and the server keeps what it
+    /// read.
+    #[serde(default = "default_true")]
+    pub warm_after_turn: bool,
 }
 
 /// `[history]`: how much of a chat stays on screen and in its save, and
@@ -596,6 +605,7 @@ impl Default for ContextConfig {
             summary_thinking: true,
             keep_thinking: "all".into(),
             thinking_reread_tokens: 6000,
+            warm_after_turn: true,
         }
     }
 }
