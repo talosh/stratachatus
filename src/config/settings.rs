@@ -431,6 +431,11 @@ pub struct ContextConfig {
     /// 3113/3127 with it on). Idle segments then think at most
     /// 512 tokens (`reasoning_budget_tokens`).
     pub summary_thinking: bool,
+    /// Thinking sent back to the model: "all" (every reply's) or "turn"
+    /// (only since the latest user message, as Qwen templates do with
+    /// preserve_thinking=false). Old thinking was most of a long chat's
+    /// context (trading: 36–75%), so "turn" compacts far less often.
+    pub keep_thinking: String,
 }
 
 /// `[history]`: how much of a chat stays on screen and in its save, and
@@ -513,6 +518,7 @@ impl Default for ContextConfig {
             max_tool_output_tokens: 12000,
             summary_max_tokens: 8192,
             summary_thinking: true,
+            keep_thinking: "all".into(),
         }
     }
 }

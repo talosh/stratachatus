@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.42] - 2026-12-15
+
+### Added
+
+- `[context] keep_thinking = "turn"` sends a reply's thinking back only until
+  the next user message, as Qwen templates do with `preserve_thinking=false`.
+  The default `"all"` keeps it as before. In the trading chat, old thinking
+  was 36–75% of the context, and full compaction ran about every 13 minutes.
+  The server's token count is reduced by what is left out, rather than
+  replaced by an estimate.
+- `.chatus/compact.md`: a project's checklist of what summaries must keep,
+  added to every full and segment summary request (before `/compact`'s
+  focus) and read at each compaction.
+
+### Changed
+
+- The full summary has fixed section headings (`## 1. Instructions`,
+  `## 2. Facts and decisions`, …). When the conversation already starts with a
+  summary, the model builds on it instead of condensing it again: it copies
+  sections 1 and 2 over, changing only what later messages superseded or
+  completed, shortens done items to one line, and summarises in full only
+  what came after. Before, each of 11 compactions in a session condensed the
+  previous summary a little more.
+- Standing instructions a new summary drops are put back. Each line of the
+  earlier first section that no line of the new summary matches (70% of its
+  words) is added at the end of the new first section, marked as carried
+  over. The compaction note says how many.
+
 ## [0.5.41] - 2026-12-15
 
 ### Changed

@@ -412,6 +412,8 @@ impl App {
         self.preempt_maintenance();
         self.inject_scheduled();
         self.inject_steer();
+        // Before the threshold check: what it leaves out does not count.
+        self.drop_settled_thinking();
         if self.compaction.is_none() && self.should_auto_compact() && self.activation_suffices() {
             self.activate_staged();
         }
@@ -430,6 +432,7 @@ impl App {
     /// not fit: a failed or impossible compaction must not end in a request
     /// the server refuses on every cycle.
     fn send_next_request(&mut self) {
+        self.drop_settled_thinking();
         if !self.fits_window() && !(self.drop_old_detail() && self.fits_window()) {
             self.context_full();
             return;
@@ -536,6 +539,7 @@ impl App {
                 cut - head, self.conversation.len() - cut
             )));
         }
+        let focus = self.summary_focus(focus);
         let mut request = self.summary_chat_request(
             snapshot,
             incremental.then(|| range.clone()),
@@ -765,7 +769,7 @@ impl App {
         let is_segment = segment.is_some();
         let (messages, cap) = match segment {
             Some(range) => (
-                compact::segment_request(snapshot, range),
+                compact::segment_request(snapshot, range, focus),
                 compact::SEGMENT_MAX_TOKENS,
             ),
             None => (
@@ -973,6 +977,19 @@ impl App {
         {
             return false;
         }
+        // Standing instructions of the summary being replaced that the new
+        // one dropped go back in.
+        let earlier = job
+            .snapshot
+            .get(range.clone())
+            .unwrap_or_default()
+            .iter()
+            .find(|m| compact::is_summary(m))
+            .and_then(|m| m.content.clone());
+        let (summary, carried) = match earlier {
+            Some(e) => compact::carry_forward(&e, &summary),
+            None => (summary, 0),
+        };
         let eligible = self.eligibility();
         let positions: Vec<_> = range.filter(|&i| eligible[i]).collect();
         let source_tokens: u64 = positions
@@ -1037,6 +1054,14 @@ impl App {
                  and the summary is kept as far as it got before its output cap"
                 .into(),
         };
+        let how = if carried > 0 {
+            format!(
+                "{how}; {carried} earlier instruction{} the summary left out put back",
+                plural(carried)
+            )
+        } else {
+            how
+        };
         self.messages.push(ChatEntry::System(format!(
             "Context compacted ({}{how}): ≈{} → ≈{} tokens in {secs:.0}s; summary {} tokens, \
              {kept} recent messages kept verbatim. /context shows the breakdown, /context \
@@ -1048,6 +1073,73 @@ impl App {
         )));
 
         true
+    }
+
+    /// Additional instructions for a summary: the project's checklist
+    /// (`.chatus/compact.md`), then `/compact`'s focus.
+    pub(crate) fn summary_focus(&self, focus: Option<String>) -> Option<String> {
+        let parts: Vec<String> = [self.compact_checklist(), focus]
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// What a summary of this project must keep: `.chatus/compact.md`, read
+    /// at each compaction (so edits apply at once). None if absent or empty.
+    pub(crate) fn compact_checklist(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.project_dir.join(".chatus/compact.md")).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    /// `[context] keep_thinking = "turn"`: the thinking of replies before the
+    /// latest user message is not sent again. The chat and the transcript
+    /// keep it; the conversation sent to the model drops it once a new user
+    /// message (yours, a cycle, a scheduled one) follows. The server then
+    /// reads the previous turn again, without its thinking: seconds.
+    pub(crate) fn drop_settled_thinking(&mut self) -> usize {
+        if self.config.context.keep_thinking != "turn" {
+            return 0;
+        }
+        let Some(last_user) = self.conversation.iter().rposition(|m| m.role == "user") else {
+            return 0;
+        };
+        let scale = self.estimate_scale();
+        let (mut dropped, mut counted) = (0, 0);
+        for i in 0..last_user {
+            let m = &self.conversation[i];
+            if m.role != "assistant" {
+                continue;
+            }
+            let Some(freed) = m.reasoning_content.as_deref().map(compact::est_text_tokens) else {
+                continue;
+            };
+            if self.conversation.update(i, |m| m.reasoning_content = None) {
+                dropped += 1;
+                if i < self.usage_conv_len {
+                    counted += freed;
+                }
+            }
+        }
+        if dropped > 0 {
+            // Edited messages have new IDs: retire the idle work planned on them.
+            let eligible = self.eligibility();
+            self.ledger.plan(&self.conversation, &eligible);
+            self.context_revision += 1;
+            self.request_seq += 1;
+            // The server's count less what was left out, rather than an
+            // estimate of everything: this happens every turn.
+            match self.context_used {
+                Some((used, false)) if self.usage_conv_len <= self.conversation.len() => {
+                    let left = used.saturating_sub(compact::scaled(counted, scale));
+                    self.context_used = Some((left, false));
+                }
+                _ => self.estimate_context(),
+            }
+        }
+        dropped
     }
 
     /// The server refused the summary request for its size: its count of
@@ -2097,6 +2189,132 @@ mod tests {
 
     /// Like the trading chat that stopped: older replies carry long thinking
     /// and the whole is past the window (32K here).
+    #[test]
+    fn the_projects_checklist_goes_into_every_summary_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_with(|_| {});
+        app.project_dir = tmp.path().to_path_buf();
+        assert_eq!(app.summary_focus(None), None);
+        assert_eq!(
+            app.summary_focus(Some("on tests".into())).as_deref(),
+            Some("on tests")
+        );
+        std::fs::create_dir_all(tmp.path().join(".chatus")).unwrap();
+        std::fs::write(
+            tmp.path().join(".chatus/compact.md"),
+            "\n- open orders with ids\n",
+        )
+        .unwrap();
+        assert_eq!(
+            app.summary_focus(None).as_deref(),
+            Some("- open orders with ids")
+        );
+        assert_eq!(
+            app.summary_focus(Some("on tests".into())).as_deref(),
+            Some("- open orders with ids\n\non tests")
+        );
+        let full = app.summary_chat_request(&app.conversation, None, Some("- open orders"));
+        let segment =
+            app.summary_chat_request(&app.conversation, Some(1..1), Some("- open orders"));
+        for r in [full, segment] {
+            let instruction = r.messages.last().unwrap().content.clone().unwrap();
+            assert!(instruction.contains("- open orders"), "{instruction}");
+        }
+    }
+
+    #[tokio::test]
+    async fn instructions_a_new_summary_drops_are_put_back() {
+        let mut app = long_app();
+        let head = compact::head_len(&app.conversation);
+        app.conversation.insert(
+            head,
+            compact::full_summary(
+                "## 1. Instructions\n- Never modify anything inside live/.\n- Report times in UTC.\n\
+                 ## 2. Facts and decisions\n- XRP maker line closed.",
+                None,
+            ),
+        );
+        assert!(app.start_compaction(CompactReason::Manual, None, false));
+        finish_summary(
+            &mut app,
+            Ok(
+                "## 1. Instructions\n- Report all times in UTC.\n## 2. Facts and decisions\n- XRP maker line closed.\n## 5. Done so far\n- audit",
+            ),
+        );
+        let summary = app.conversation[head].content.clone().unwrap();
+        assert!(
+            summary.contains("Carried over from the earlier summary"),
+            "{summary}"
+        );
+        assert!(summary.contains("- Never modify anything inside live/."));
+        assert_eq!(
+            summary.matches("UTC").count(),
+            1,
+            "kept in other words: not repeated"
+        );
+        let note = app
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                ChatEntry::System(t) if t.starts_with("Context compacted") => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            note.contains("1 earlier instruction the summary left out put back"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn with_keep_thinking_turn_only_the_current_turns_thinking_is_sent() {
+        let build = |keep: &str| {
+            let keep = keep.to_string();
+            let mut app = app_with(move |c| c.context.keep_thinking = keep);
+            push(&mut app, "user", 100);
+            for _ in 0..2 {
+                push(&mut app, "assistant", 100);
+                app.conversation.last_mut().unwrap().reasoning_content = Some("hmm ".repeat(700));
+                push(&mut app, "tool", 100);
+            }
+            push(&mut app, "user", 100); // a new cycle
+            push(&mut app, "assistant", 100);
+            app.conversation.last_mut().unwrap().reasoning_content = Some("now ".repeat(700));
+            app
+        };
+        let thinking = |app: &App| -> Vec<bool> {
+            app.conversation
+                .iter()
+                .filter(|m| m.role == "assistant")
+                .map(|m| m.reasoning_content.is_some())
+                .collect()
+        };
+
+        let mut all = build("all");
+        assert_eq!(all.drop_settled_thinking(), 0);
+        assert_eq!(thinking(&all), [true, true, true]);
+
+        let mut app = build("turn");
+        // The server counted everything but the last reply.
+        app.context_used = Some((5_000, false));
+        app.usage_conv_len = app.conversation.len() - 1;
+        let revision = app.context_revision;
+        assert_eq!(app.drop_settled_thinking(), 2);
+        assert_eq!(
+            thinking(&app),
+            [false, false, true],
+            "the turn in progress keeps it"
+        );
+        assert_eq!(app.context_revision, revision + 1);
+        // ~800 tokens of thinking each, scaled as the server counts (×1–2),
+        // taken off the real count.
+        let (left, estimated) = app.context_used.unwrap();
+        assert!(!estimated && (1_800..=3_400).contains(&left), "{left}");
+        assert_eq!(app.drop_settled_thinking(), 0, "nothing left to drop");
+        assert_eq!(app.context_revision, revision + 1);
+    }
+
     fn app_over_window() -> App {
         let mut app = app_with(|_| {});
         app.context_limit = Some((32_768, "/models"));

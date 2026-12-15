@@ -519,7 +519,34 @@ keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
 summary_max_tokens = 8192    # full summary: half for thinking, ≤1500 words of answer
 summary_thinking = true      # summaries keep the turn's thinking level
+keep_thinking = "all"        # "turn": send back only the current turn's thinking
 ```
+
+**Old thinking.** With `keep_thinking = "all"`, every reply's thinking is
+sent back to the model for as long as the reply stays in the context. In the
+trading chat that was most of the context (36–75%), so it reached the
+threshold about every 13 minutes. With `"turn"`, a reply's thinking is sent
+only until the next user message (yours, a cycle or a scheduled message), as
+Qwen templates do with `preserve_thinking=false`. The chat and the
+transcript keep it. The server then reads the previous turn again without its
+thinking, which takes seconds.
+
+**What a full summary looks like.** It has eight sections with fixed
+headings: `## 1. Instructions`, `## 2. Facts and decisions`, then files and
+code, errors and fixes, done so far, pending work, current state and next
+step. When the conversation already starts with a summary, the model is told
+to build on it: copy its instructions and decisions over, changing only what
+later messages superseded or completed. It shortens its done items to one line
+each and summarises in full only what came after. Instructions it still drops
+are put back: every line of the earlier first section that no line of the new
+summary matches (70% of its words) is added at the end of the new first section,
+marked as carried over (at most 6,000 characters, newest kept). The
+compaction note says how many.
+
+**A project's checklist.** `.chatus/compact.md`, if present, is added to every
+summary request, full and segment, before any `/compact` focus. It lists what
+this project's summaries must keep, e.g. open orders with their ids. It is
+read at each compaction, so edits apply at once.
 
 The context window size is read from the server (`/v1/models`, then `/props`).
 On slow-prefill hardware prefer `compact_at_tokens` over a fraction of a very
