@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.53] - 2026-12-15
+
+### Changed
+
+- With `[defaults] timestamp_messages = true`, an event from a monitor now carries the day
+  and zone in its header for the model (`[Event · market · WARNING · Tue 2026-12-15 08:53 UTC]`,
+  the time it happened, not the time it was read). Typed, Alt+Enter, scheduled and cycle
+  messages and loop-guard notes were stamped already. The chat shows events with the clock
+  time only, as before.
+
 ## [0.5.52] - 2026-12-15
 
 ### Added

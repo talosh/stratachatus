@@ -177,7 +177,7 @@ impl App {
             at: Instant::now(),
             max_age,
             shown: events::headline(&name, &e),
-            text: events::message(&name, &e, &note),
+            text: events::message(&name, &e, &note, self.config.defaults.timestamp_messages),
             interrupts,
             react,
         });

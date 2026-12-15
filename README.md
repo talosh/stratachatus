@@ -207,7 +207,7 @@ api_key = "sk-your-token-here"
 server = "local"
 model = "llama3:8b"
 show_thinking = true  # show/hide thinking blocks (default: true)
-timestamp_messages = false  # put the current UTC time before each user message
+timestamp_messages = false  # put the day and UTC time before each message the model gets (yours, scheduled, events)
 yolo = false  # run every tool without asking, like --yolo (--ask overrides)
 
 [theme]
@@ -1033,8 +1033,11 @@ unless the file asks for it.
 
 For the current time on every turn, `[defaults] timestamp_messages = true`
 puts `[Wed 2026-12-09 10:51 UTC]` on a line before each user message (off by
-default). It goes into the message, not the system prompt, so the prompt
-cache stays valid.
+default): the ones you type, Alt+Enter messages, scheduled and cycle messages
+and loop-guard notes. An event from a monitor carries the same stamp in its
+header (`[Event · market · WARNING · Tue 2026-12-15 08:53 UTC]`, the time it
+happened); the chat shows only the clock time. It goes into the message, not
+the system prompt, so the prompt cache stays valid.
 
 `/system` shows which file is in use, `/system show` prints it, and
 `/system reload` re-reads it into the running session. The server's prompt

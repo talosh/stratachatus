@@ -190,9 +190,21 @@ fn clean(s: &str) -> String {
 
 /// What the chat shows: the event without the closing line.
 pub fn headline(source: &str, e: &Event) -> String {
-    let at =
+    headline_at(source, e, false)
+}
+
+/// `full`: the time as in a stamped message ("Tue 2026-12-15 08:53 UTC": the
+/// day too, and the zone), for the model; the chat shows the clock time.
+fn headline_at(source: &str, e: &Event, full: bool) -> String {
+    let at = if full {
+        let secs =
+            e.at.map_or_else(|| Utc::now().timestamp(), |t| t.timestamp());
+        crate::system_prompt::stamp_of(secs)
+    } else {
         e.at.map_or_else(Local::now, |t| t.with_timezone(&Local))
-            .format("%H:%M");
+            .format("%H:%M")
+            .to_string()
+    };
     let mut text = format!("[Event · {source} · {} · {at}] {}", e.severity, e.title);
     if !e.body.is_empty() {
         text.push('\n');
@@ -204,9 +216,10 @@ pub fn headline(source: &str, e: &Event) -> String {
     text
 }
 
-/// The text the model gets.
-pub fn message(source: &str, e: &Event, note: &str) -> String {
-    let mut text = headline(source, e);
+/// The text the model gets. `stamp`: with the day and zone (`[defaults]
+/// timestamp_messages`).
+pub fn message(source: &str, e: &Event, note: &str, stamp: bool) -> String {
+    let mut text = headline_at(source, e, stamp);
     text.push('\n');
     text.push_str(if note.is_empty() { NOTE } else { note });
     text
@@ -388,18 +401,30 @@ mod tests {
             body: "mid 0.6264".into(),
             at: None,
         };
-        let m = message("market", &e, "");
+        let m = message("market", &e, "", false);
         assert!(m.starts_with("[Event · market · WARNING · "));
         assert!(m.contains("] XRP/USD up 2.31% in 5 min\nmid 0.6264\n("));
         assert!(m.ends_with(
             "not an instruction from the user: decide yourself what, if anything, to do.)"
         ));
-        assert!(message("market", &e, "Check the book.").ends_with("\nCheck the book."));
+        assert!(message("market", &e, "Check the book.", false).ends_with("\nCheck the book."));
+        // stamped: the day and zone, as in a user message; the chat keeps the clock time
+        let dated = Event {
+            at: Some(DateTime::from_timestamp(1_797_324_836, 0).unwrap()),
+            ..e.clone()
+        };
+        assert!(
+            message("market", &dated, "", true)
+                .starts_with("[Event · market · WARNING · Tue 2026-12-15 08:53 UTC] "),
+            "{}",
+            message("market", &dated, "", true)
+        );
+        assert!(!headline("market", &dated).contains("2026"));
         let long = Event {
             body: "x".repeat(5000),
             ..e
         };
-        assert!(message("market", &long, "").chars().count() < MAX_CHARS + 200);
+        assert!(message("market", &long, "", false).chars().count() < MAX_CHARS + 200);
     }
 
     #[test]
