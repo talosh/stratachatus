@@ -69,6 +69,10 @@ impl App {
         let path = dirs::state_dir()
             .or_else(dirs::cache_dir)
             .map(|d| d.join("chatus/events-state.json"));
+        self.events_start_with(mcp, path);
+    }
+
+    fn events_start_with(&mut self, mcp: &McpConfig, path: Option<PathBuf>) {
         let ids = path.as_deref().map(read_ids).unwrap_or_default();
         self.events.state_path = path;
         for c in self.config.events.clone().iter().filter(|c| c.on) {
@@ -204,7 +208,7 @@ impl App {
         }
         let items = std::mem::take(&mut self.events.pending);
         let shown = items.iter().map(|p| p.shown.as_str()).collect::<Vec<_>>();
-        let shown = ChatEntry::System(shown.join("\n"));
+        let shown = Self::event_entry(&shown.join("\n"));
         let text = items
             .iter()
             .map(|p| p.text.as_str())
@@ -221,7 +225,7 @@ impl App {
             return;
         }
         for p in std::mem::take(&mut self.events.pending) {
-            self.messages.push(ChatEntry::System(p.shown));
+            self.messages.push(Self::event_entry(&p.shown));
             self.conversation.push(Message {
                 role: "user".into(),
                 content: Some(p.text),
@@ -230,6 +234,15 @@ impl App {
                 reasoning_content: None,
             });
         }
+    }
+
+    /// An event in the chat: plain lines in the blue of waiting messages.
+    fn event_entry(text: &str) -> ChatEntry {
+        ChatEntry::Styled(
+            text.lines()
+                .map(|l| vec![(l.to_string(), crate::app::Tint::Queued)])
+                .collect(),
+        )
     }
 
     /// `/events`
@@ -285,8 +298,7 @@ mod tests {
                 .unwrap();
         config.events = vec![c];
         let mut a = App::new(config, McpConfig::default(), tx, None).unwrap();
-        a.events_start(&McpConfig::default());
-        a.events.state_path = None;
+        a.events_start_with(&McpConfig::default(), None);
         a
     }
 
@@ -322,9 +334,12 @@ mod tests {
         assert!(t[0].contains("XRP/USD up 2.31% in 5 min\nmid 0.6264\n(Sent by the monitor"));
         assert!(a.busy() && a.events.pending.is_empty());
         assert_eq!(a.auto.turn_origin(), Origin::Scheduled); // not the user: the loop goes on after it
-        let shown = a.messages.iter().any(
-            |m| matches!(m, ChatEntry::System(s) if s.starts_with("[Event · market") && !s.contains("Sent by")),
-        );
+        let shown = a.messages.iter().any(|m| {
+            matches!(m, ChatEntry::Styled(rows)
+                if rows[0][0].0.starts_with("[Event · market")
+                    && rows[0][0].1 == crate::app::Tint::Queued
+                    && !rows.iter().any(|r| r[0].0.contains("Sent by")))
+        });
         assert!(shown, "the chat shows it without the closing line");
     }
 
@@ -438,7 +453,7 @@ mod tests {
             ..Default::default()
         };
         let mut a = App::new(config, McpConfig::default(), tx, None).unwrap();
-        a.events_start(&McpConfig::default());
+        a.events_start_with(&McpConfig::default(), None);
         assert!(a.events.sources.is_empty());
         assert!(
             a.messages

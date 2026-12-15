@@ -264,6 +264,8 @@ pub enum Tint {
     User,
     Thinking,
     Border,
+    /// The blue of messages that wait to be sent, and of events.
+    Queued,
 }
 
 #[derive(Debug, Clone, Hash, serde::Serialize, serde::Deserialize)]
