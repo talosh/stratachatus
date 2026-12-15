@@ -1286,7 +1286,7 @@ impl App {
                     match svc.save(content, kind, scope).await {
                         Ok(id) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(save_ack(id, scope, kind)));
+                                tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
@@ -1312,7 +1312,7 @@ impl App {
                     match svc.save(content, kind, scope).await {
                         Ok(id) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(save_ack(id, scope, kind)));
+                                tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
@@ -1324,11 +1324,12 @@ impl App {
                 tokio::spawn(async move {
                     match svc.forget(id, scope).await {
                         Ok(true) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("forgot #{id}")));
+                            let _ =
+                                tx.send(crate::event::AppEvent::Notice(format!("forgot #{id}")));
                         }
                         Ok(false) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(format!("no memory #{id}")));
+                                tx.send(crate::event::AppEvent::Notice(format!("no memory #{id}")));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("forget: {e}")));
@@ -1350,9 +1351,9 @@ impl App {
                                     Scope::Project => "project",
                                 };
                                 let header = format!("── {label} ({}) ──", ms.len());
-                                let _ = tx.send(crate::event::AppEvent::Error(header));
+                                let _ = tx.send(crate::event::AppEvent::Notice(header));
                                 for m in ms {
-                                    let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                    let _ = tx.send(crate::event::AppEvent::Notice(format!(
                                         "#{} [{}] {}",
                                         m.id,
                                         m.kind.as_str(),
