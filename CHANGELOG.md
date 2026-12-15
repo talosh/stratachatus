@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.47] - 2026-12-15
+
+### Added
+
+- `[context] keep_thinking = "compact"`: old thinking is dropped when that costs
+  (almost) nothing: with every compaction, full or staged (the prompt changes from
+  the summary on anyway), and when what the server would read again is at most
+  `thinking_reread_tokens` (default 6000, about 5 s). After a long turn it stays
+  until the next compaction. A middle way between `"all"` (old thinking piles up,
+  and can feed loops) and `"turn"` (a read of the whole context at every new
+  message after a long turn).
+
 ## [0.5.46] - 2026-12-15
 
 ### Changed

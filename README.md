@@ -519,7 +519,8 @@ keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
 summary_max_tokens = 8192    # full summary: half for thinking, ≤1500 words of answer
 summary_thinking = true      # summaries keep the turn's thinking level
-keep_thinking = "all"        # "turn": send back only the current turn's thinking
+keep_thinking = "all"        # "turn": only the current turn's thinking; "compact": see below
+thinking_reread_tokens = 6000  # with "compact": the most the server may read again to drop it
 ```
 
 **Old thinking.** With `keep_thinking = "all"`, every reply's thinking is
@@ -534,6 +535,13 @@ turns are short, and costly when one turn is a long run of tool calls, as in
 continuous operation: measured on the trading chat, a read of the whole context
 (25 to 70 seconds) at most new messages, about three times the time spent
 re-reading with `"all"`. Use `"turn"` only for chats of short turns.
+
+`"compact"` is the middle way: old thinking is dropped only when that costs
+(almost) nothing. A compaction changes the prompt from its summary on anyway,
+so the thinking of what stays leaves with it; and after a short stretch (at
+most `thinking_reread_tokens` for the server to read again) it goes at once.
+After a long turn it stays until the next compaction. The chat and the
+transcript keep all thinking in every mode.
 
 **What a full summary looks like.** It has eight sections with fixed
 headings: `## 1. Instructions`, `## 2. Facts and decisions`, then files and
