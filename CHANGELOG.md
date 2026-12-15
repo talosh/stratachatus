@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.50] - 2026-12-15
+
+### Changed
+
+- Memory is a table of contents. Notes hang under branches (`/project/feedback/trading`),
+  branches under branches, up to four deep, in each of the two memories. The `memory` tool
+  has new actions: `toc` (browse), `open` (read a note), `branch` (make one), `move`
+  (re-file), and `save` takes a `parent` and a `title`; `search` takes `under` and shows
+  where each note is filed. The tool description teaches the model to browse or search,
+  and to file under the branch it would look in later. The `<memory>` block shows each
+  note's path and the top branches.
+- Database upgrade (schema 3): every existing note goes under the branch of its kind with
+  its number unchanged; checked on copies of the real databases. A chatus older than this
+  cannot open an upgraded database.
+- The text index is updated only when a note's text changes (it was rewritten for every
+  use count update).
+
 ## [0.5.49] - 2026-12-15
 
 ### Fixed

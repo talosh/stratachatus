@@ -583,12 +583,18 @@ impl App {
         if items.is_empty() {
             return None;
         }
+        let paths = svc.paths_of(&items).await;
+        let hint = svc.branch_hint().await;
         let mut s = String::from(
             "<memory>\nNotes recalled from earlier sessions (they may not be relevant to this \
-             message; if two disagree, trust the later date; the memory tool saves new ones \
-             and searches for more):\n",
+             message; if two disagree, trust the later date; the memory tool browses, \
+             searches and saves notes",
         );
-        for it in items {
+        if !hint.is_empty() {
+            s.push_str(&format!("; branches: {hint}"));
+        }
+        s.push_str("):\n");
+        for (it, path) in items.into_iter().zip(paths) {
             let scope = match it.scope {
                 crate::memory::Scope::Global => "global",
                 crate::memory::Scope::Project => "project",
@@ -597,7 +603,13 @@ impl App {
             // Dated, so that of two that disagree the newer one can win.
             let date = chrono::DateTime::from_timestamp(it.date, 0).unwrap_or_default();
             let date = date.with_timezone(&chrono::Local).format("%Y-%m-%d");
-            s.push_str(&format!("- [{scope}/{kind} {date}] {}\n", it.content));
+            match path {
+                Some(p) => s.push_str(&format!(
+                    "- [{p} {scope}#{} {date}] {}\n",
+                    it.id, it.content
+                )),
+                None => s.push_str(&format!("- [{scope}/{kind} {date}] {}\n", it.content)),
+            }
         }
         s.push_str("</memory>\n");
         Some(s)

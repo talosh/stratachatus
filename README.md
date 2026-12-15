@@ -136,17 +136,33 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 | `/forget <id>` | Delete a memory by ID |
 | `/memory [limit]` | List recent memories |
 
-### The memory tool
+### The memory tool and the table of contents
 
-The model has a `memory` tool. `action: "save"` keeps one note (`content`,
-at most 2,000 characters). `kind` is project (the default), reference,
-feedback or user. Feedback and user notes go to the global DB unless `scope`
-says otherwise; the other kinds go to the project DB. A note that says the
-same as an earlier one of its kind is merged with it, as extraction does.
-`action: "search"` returns notes and earlier conversation passages for a
-`query`, dated, best first (`limit`, default 8). The tool needs no approval.
-Before it existed, the model had no way to save a note: it went looking for
-`memory.db` and inserted rows by hand, without embeddings.
+Notes hang in a tree, like a table of contents. There are two memories, `/project`
+(this folder) and `/global`, and in each a top level of four branches: `user`,
+`feedback`, `project`, `reference`. A branch holds notes and further branches
+(`/project/feedback/trading`), at most four levels deep, about a dozen entries each.
+A note is named by its memory and number, `project#24`, and has a title, its text
+and a path. A note's kind is that of the top branch it hangs under.
+
+The model has one `memory` tool, which needs no approval:
+
+| action | does |
+|---|---|
+| `toc` | the table of contents: `path` (none: the top of both memories), `depth` levels of branches (default 2), each with its summary and count; for the named branch also its notes |
+| `open` | a note in full (`path: "project#24"`) |
+| `search` | notes and earlier conversation passages for a `query`, dated, with each note's branch; `under` limits it to a branch. It never depends on the tree: a note filed in the wrong place is still found |
+| `save` | one note (`content`, at most 2,000 characters, `title`) under `parent`; without it, under the top branch of its `kind` (the memory follows `scope`, or the kind: user and feedback are global). A note that says the same as an earlier one is merged with it |
+| `branch` | a new branch (`parent`, `name`, `summary`) |
+| `move` | re-files a note (`path`) under another branch (`parent`) of the same memory |
+
+The `<memory>` block in a message gives each recalled note with its path, and names the
+top branches that hold notes. Older databases are upgraded when first opened: every note
+goes under the branch of its kind, with its number unchanged. A chatus older than this
+version cannot open an upgraded database (it says so and runs without memory).
+
+Design, research and what comes next (filing by the model in the background, replaced
+notes kept as history, a mirror as files): [docs/memory-tree-design.md](docs/memory-tree-design.md).
 
 ### How It Works
 
