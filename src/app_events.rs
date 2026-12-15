@@ -204,7 +204,7 @@ impl App {
         }
         let items = std::mem::take(&mut self.events.pending);
         let shown = items.iter().map(|p| p.shown.as_str()).collect::<Vec<_>>();
-        let shown = ChatEntry::System(format!("⚡ {}", shown.join("\n⚡ ")));
+        let shown = ChatEntry::System(shown.join("\n"));
         let text = items
             .iter()
             .map(|p| p.text.as_str())
@@ -221,8 +221,7 @@ impl App {
             return;
         }
         for p in std::mem::take(&mut self.events.pending) {
-            self.messages
-                .push(ChatEntry::System(format!("⚡ {}", p.shown)));
+            self.messages.push(ChatEntry::System(p.shown));
             self.conversation.push(Message {
                 role: "user".into(),
                 content: Some(p.text),
@@ -324,7 +323,7 @@ mod tests {
         assert!(a.busy() && a.events.pending.is_empty());
         assert_eq!(a.auto.turn_origin(), Origin::Scheduled); // not the user: the loop goes on after it
         let shown = a.messages.iter().any(
-            |m| matches!(m, ChatEntry::System(s) if s.starts_with("⚡ [Event · market") && !s.contains("Sent by")),
+            |m| matches!(m, ChatEntry::System(s) if s.starts_with("[Event · market") && !s.contains("Sent by")),
         );
         assert!(shown, "the chat shows it without the closing line");
     }
