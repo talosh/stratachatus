@@ -10,6 +10,7 @@ use crate::memory::MemoryService;
 use crate::memory::store::Store;
 use crate::memory::tree::{self, Branch, NoteRow, Ref, scope_name};
 use crate::memory::types::{MemoryError, RetrievedItem, Scope};
+use crate::memory::vectors::{self, Table};
 
 /// Most notes listed for one branch; the rest are counted.
 const MAX_LISTED: usize = 60;
@@ -299,6 +300,137 @@ impl MemoryService {
             })
             .await?;
         Ok((scope, id, new, path))
+    }
+
+    /// Delete notes, or empty branches, the model names. One line for each,
+    /// saying what went (the title and where it was filed) or why it stayed.
+    /// Returns (text, how many went).
+    pub async fn forget_refs(&self, refs: &[Ref]) -> (String, usize) {
+        let mut lines = Vec::new();
+        let mut gone = 0;
+        for r in refs {
+            let one = if r.note.is_some() {
+                self.forget_note(r).await
+            } else {
+                self.forget_branch(r).await
+            };
+            match one {
+                Ok(t) => {
+                    gone += 1;
+                    lines.push(t);
+                }
+                Err(e) => lines.push(e),
+            }
+        }
+        (lines.join("\n"), gone)
+    }
+
+    async fn embed_one(&self, text: &str) -> Result<Option<Vec<f32>>, MemoryError> {
+        Ok(self
+            .embed
+            .embed(vec![text.to_string()])
+            .await?
+            .and_then(|mut v| v.pop()))
+    }
+
+    fn embed_model(&self) -> String {
+        self.embed.model().to_string()
+    }
+
+    async fn forget_note(&self, r: &Ref) -> Result<String, String> {
+        let (scope, n, path) = self.find_note(r).await?;
+        let id = n.id;
+        self.on_db(scope, move |conn| {
+            // The vector goes with it (ON DELETE CASCADE), the FTS entry too (triggers).
+            conn.execute("DELETE FROM memories WHERE id = ?", [id])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await?;
+        Ok(format!(
+            "Forgot {}#{id} \"{}\" (was under {path}).",
+            scope_name(scope),
+            n.title
+        ))
+    }
+
+    /// A branch with nothing in it and nothing below it, and not one of the
+    /// four at the top.
+    async fn forget_branch(&self, r: &Ref) -> Result<String, String> {
+        let scope = r.scope.ok_or("start the path with /project or /global")?;
+        let segs = r.segments.clone();
+        let shown = format!("/{}/{}", scope_name(scope), segs.join("/"));
+        if segs.len() < 2 {
+            return Err(format!(
+                "{shown} stays: the top branches (user, feedback, project, reference) cannot be removed"
+            ));
+        }
+        self.on_db(scope, move |conn| {
+            let b = match tree::resolve(conn, &segs).map_err(err)? {
+                Ok(Some(b)) => b,
+                Ok(None) => return Err(format!("{shown}: nothing to remove")),
+                Err((at, missing)) => return Err(missing_branch(conn, scope, at, &missing)),
+            };
+            let kids = tree::children(conn, Some(b.id)).map_err(err)?.len();
+            let notes = tree::count_below(conn, b.id).map_err(err)?;
+            if kids > 0 || notes > 0 {
+                return Err(format!(
+                    "{shown} stays: it still holds {} and {kids} branch{}. Forget or move \
+                     them first (a branch is removed only when it is empty)",
+                    plural(notes),
+                    if kids == 1 { "" } else { "es" }
+                ));
+            }
+            conn.execute("DELETE FROM branches WHERE id = ?", [b.id])
+                .map_err(|e| e.to_string())?;
+            Ok(format!("Removed the empty branch {shown}."))
+        })
+        .await
+    }
+
+    /// Rewrite a note in place (same number, same branch): new text, and
+    /// optionally a new title. Its search vector is made again.
+    pub async fn edit_note(
+        &self,
+        note: &Ref,
+        content: String,
+        title: Option<String>,
+    ) -> Result<String, String> {
+        let (scope, n, path) = self.find_note(note).await?;
+        let emb = self
+            .embed_one(&content)
+            .await
+            .map_err(|e| format!("could not make the search vector: {e}"))?;
+        let model = self.embed_model();
+        let id = n.id;
+        let new_title = match title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+        {
+            Some(t) => Some(t),
+            // a title that was only the start of the old text follows the new text
+            None if n.title == tree::derive_title(&n.content) => None,
+            None => Some(n.title.clone()),
+        };
+        self.on_db(scope, move |conn| {
+            let ts = chrono::Utc::now().timestamp();
+            conn.execute(
+                "UPDATE memories SET content = ?, title = ?, updated_at = ? WHERE id = ?",
+                rusqlite::params![content, new_title, ts, id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM memory_vectors WHERE id = ?", [id])
+                .map_err(|e| e.to_string())?;
+            if let Some(v) = emb {
+                vectors::put(conn, Table::Memories, id, &model, &v).map_err(err)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(format!(
+            "Rewrote {}#{id} (under {path}).",
+            scope_name(scope)
+        ))
     }
 
     /// Re-file a note under another branch of the same memory.

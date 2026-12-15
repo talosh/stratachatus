@@ -155,6 +155,8 @@ The model has one `memory` tool, which needs no approval:
 | `save` | one note (`content`, at most 2,000 characters, `title`) under `parent`; without it, under the top branch of its `kind` (the memory follows `scope`, or the kind: user and feedback are global). A note that says the same as an earlier one is merged with it |
 | `branch` | a new branch (`parent`, `name`, `summary`) |
 | `move` | re-files a note (`path`) under another branch (`parent`) of the same memory |
+| `edit` | rewrites a note in place (`path`, new `content`, optional `title`): same number, same branch, new search vector |
+| `forget` | deletes notes (`path`: one or several, `project#309 project#323`) or an empty branch; the top four branches stay. Final: the model is told to open a note and be sure first |
 
 The `<memory>` block in a message gives each recalled note with its path, and names the
 top branches that hold notes. Older databases are upgraded when first opened: every note

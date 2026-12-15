@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.55] - 2026-12-15
+
+### Added
+
+- The memory tool can now correct and clean up: `edit` rewrites a note in place (same number and
+  branch, search vector made again) and `forget` deletes notes (several at once) or an empty
+  branch. Before, the model could only add and move notes, and said it could not remove stale
+  ones. The tool text tells it to open a note before forgetting it, keep the better of two
+  duplicates, and not keep changing state (open orders, prices) as notes. `/forget` for you is
+  unchanged.
+
 ## [0.5.54] - 2026-12-15
 
 ### Changed

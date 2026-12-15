@@ -40,17 +40,24 @@ pub fn definition() -> ToolDefinition {
                 branch (`parent`, `name`, `summary`) when none fits; branches go at most 4 deep and \
                 should hold about 12 entries: split a crowded one. \"move\" re-files a note \
                 (`path` = the note, `parent` = the branch). Notes may be old or wrong: look at the \
-                date, and if you find one out of date, save the corrected one and say which it \
-                replaces."
+                date. To correct one, \"edit\" it (`path`, new `content`, optionally a new \
+                `title`): same number, same place. To remove what is obsolete, wrong or \
+                duplicated, \"forget\" it (`path`: one or several notes, like \
+                `project#309 project#323`, or an empty branch); a forgotten note is gone for \
+                good, so first \"open\" it and be sure, and when two notes say the same, keep \
+                the better one and forget the other. Do not keep changing state (open orders, \
+                prices, positions) as notes: files are for that; forget such notes as you find them."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["toc", "open", "search", "save", "branch", "move"]},
+                    "action": {"type": "string", "enum": ["toc", "open", "search", "save", "branch", "move", "edit", "forget"]},
                     "path": {
                         "type": "string",
-                        "description": "toc, open, move: a branch (/project/feedback) or a note \
-                            (project#24, global#3). toc without it: the top level of both memories"
+                        "description": "toc, open, move, edit: a branch (/project/feedback) or a note \
+                            (project#24, global#3); forget: one or more notes separated by spaces \
+                            (project#309 project#323), or an empty branch. toc without it: the top \
+                            level of both memories"
                     },
                     "depth": {"type": "integer", "description": "toc: levels of branches to show, default 2"},
                     "parent": {
@@ -58,11 +65,11 @@ pub fn definition() -> ToolDefinition {
                         "description": "save, branch, move: the branch to file under, like /project/feedback/trading"
                     },
                     "name": {"type": "string", "description": "branch: short name of the new branch, lower case words (maker-exits)"},
-                    "title": {"type": "string", "description": "save: short name of the note (at most 80 characters); branch: title of the branch"},
+                    "title": {"type": "string", "description": "save, edit: short name of the note (at most 80 characters); branch: title of the branch"},
                     "summary": {"type": "string", "description": "branch: one line saying what belongs in it (at most 200 characters)"},
                     "content": {
                         "type": "string",
-                        "description": format!("save: the note, at most {MAX_NOTE_CHARS} characters")
+                        "description": format!("save, edit: the note, at most {MAX_NOTE_CHARS} characters")
                     },
                     "kind": {
                         "type": "string",
@@ -135,6 +142,8 @@ pub async fn execute(svc: Option<&MemoryService>, arguments: &str) -> (String, b
         "open" => open(svc, args).await,
         "branch" => branch(svc, args).await,
         "move" => mv(svc, args).await,
+        "edit" => edit(svc, args).await,
+        "forget" => forget(svc, args).await,
         other => (
             format!("memory: unknown action '{other}' (toc, open, search, save, branch, move)"),
             false,
@@ -364,6 +373,52 @@ async fn mv(svc: &MemoryService, args: Args) -> (String, bool) {
         Ok(t) => (t, true),
         Err(e) => (format!("memory move: {e}"), false),
     }
+}
+
+async fn edit(svc: &MemoryService, args: Args) -> (String, bool) {
+    let note = match parse(args.path.as_deref(), "path") {
+        Ok(n) => n,
+        Err(e) => return (format!("memory edit: {e}"), false),
+    };
+    let content = args.content.unwrap_or_default().trim().to_string();
+    let chars = content.chars().count();
+    if content.is_empty() || chars > MAX_NOTE_CHARS {
+        return (
+            format!(
+                "memory edit: the new text has {chars} characters, between 1 and {MAX_NOTE_CHARS}"
+            ),
+            false,
+        );
+    }
+    match svc.edit_note(&note, content, args.title).await {
+        Ok(t) => (t, true),
+        Err(e) => (format!("memory edit: {e}"), false),
+    }
+}
+
+async fn forget(svc: &MemoryService, args: Args) -> (String, bool) {
+    let list = args.path.as_deref().unwrap_or("");
+    let mut refs = Vec::new();
+    for word in list
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+    {
+        match parse_ref(word) {
+            Ok(r) => refs.push(r),
+            Err(e) => return (format!("memory forget: {word}: {e}"), false),
+        }
+    }
+    if refs.is_empty() {
+        return (
+            "memory forget: name what to remove in `path`, like project#309 or \"project#309 project#323\"".into(),
+            false,
+        );
+    }
+    if refs.len() > 30 {
+        return ("memory forget: at most 30 at a time".into(), false);
+    }
+    let (text, gone) = svc.forget_refs(&refs).await;
+    (text, gone > 0)
 }
 
 fn scope_name(scope: Scope) -> &'static str {

@@ -1041,6 +1041,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_memory_tool_edits_and_forgets() {
+        let (_d, mut svc, _) = service().await;
+        svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
+        let run = |args: serde_json::Value| {
+            let svc = &svc;
+            async move { tool::execute(Some(svc), &args.to_string()).await }
+        };
+        let id_of = |text: &str| -> i64 {
+            text.split('#')
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        run(
+            serde_json::json!({"action": "branch", "parent": "/project/project", "name": "book",
+                                "summary": "orders"}),
+        )
+        .await;
+        let mut ids = Vec::new();
+        for (t, c) in [
+            (
+                "Book A",
+                "Open orders on 2026-12-14 (tea): bid 42926 and ask 44000 for BTC.",
+            ),
+            (
+                "Book B",
+                "Open orders on 2026-12-15 (cars): bid 43100 for BTC, nothing else.",
+            ),
+            (
+                "Rule",
+                "Maker exits cost less than market exits on the paper exchange.",
+            ),
+        ] {
+            let (text, ok) = run(serde_json::json!(
+                {"action": "save", "parent": "/project/project/book", "title": t, "content": c}))
+            .await;
+            assert!(ok, "{text}");
+            ids.push(id_of(&text));
+        }
+
+        // edit: same number, same place, new text found by search, old text gone
+        let (text, ok) = run(serde_json::json!(
+            {"action": "edit", "path": format!("project#{}", ids[2]), "content":
+             "Maker exits cost 4 bp less than market exits (measured 2026-12-15)."}))
+        .await;
+        assert!(
+            ok && text.contains(&format!("project#{}", ids[2]))
+                && text.contains("/project/project/book"),
+            "{text}"
+        );
+        let (text, _) =
+            run(serde_json::json!({"action": "open", "path": format!("project#{}", ids[2])})).await;
+        assert!(
+            text.contains("4 bp less") && !text.contains("on the paper exchange"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Rule"),
+            "a title the model chose is kept: {text}"
+        );
+        let (text, ok) =
+            run(serde_json::json!({"action": "edit", "path": "project#999", "content": "x"})).await;
+        assert!(!ok && text.contains("no note #999"), "{text}");
+        let (text, ok) =
+            run(serde_json::json!({"action": "edit", "path": format!("project#{}", ids[2])})).await;
+        assert!(!ok && text.contains("between 1 and"), "{text}");
+
+        // forget: several at once; what is not found is said, and the rest still goes
+        let (text, ok) = run(serde_json::json!(
+            {"action": "forget", "path": format!("project#{} project#{}, project#999", ids[0], ids[1])})).await;
+        assert!(
+            ok && text.contains("Forgot project#")
+                && text.contains("Book A")
+                && text.contains("no note #999"),
+            "{text}"
+        );
+        let (text, _) =
+            run(serde_json::json!({"action": "search", "query": "open orders bid BTC"})).await;
+        assert!(
+            !text.contains("42926") && !text.contains("43100"),
+            "gone from search: {text}"
+        );
+        let (text, _) =
+            run(serde_json::json!({"action": "toc", "path": "/project/project/book"})).await;
+        assert!(
+            text.contains(&format!("project#{}", ids[2])) && !text.contains("Book A"),
+            "{text}"
+        );
+        assert_eq!(svc.list(Scope::Project, 10).await.unwrap().len(), 1);
+
+        // a branch goes only when empty, and never a top one
+        let (text, ok) =
+            run(serde_json::json!({"action": "forget", "path": "/project/project/book"})).await;
+        assert!(!ok && text.contains("still holds 1 note"), "{text}");
+        let (text, ok) =
+            run(serde_json::json!({"action": "forget", "path": "/project/project"})).await;
+        assert!(!ok && text.contains("cannot be removed"), "{text}");
+        run(serde_json::json!({"action": "forget", "path": format!("project#{}", ids[2])})).await;
+        let (text, ok) =
+            run(serde_json::json!({"action": "forget", "path": "/project/project/book"})).await;
+        assert!(ok && text.contains("Removed the empty branch"), "{text}");
+        let (text, ok) = run(serde_json::json!({"action": "forget"})).await;
+        assert!(!ok && text.contains("name what to remove"), "{text}");
+    }
+
+    #[tokio::test]
     async fn the_memory_tool_saves_merges_and_searches() {
         let (_d, mut svc, _) = service().await;
         svc.embed = EmbeddingClient::new(embed_server().await, "t".into());
@@ -1093,7 +1203,7 @@ mod tests {
                 "unknown scope",
             ),
             (serde_json::json!({"action": "search"}), "query is empty"),
-            (serde_json::json!({"action": "forget"}), "unknown action"),
+            (serde_json::json!({"action": "erase"}), "unknown action"),
         ] {
             let (text, ok) = run(args).await;
             assert!(!ok && text.contains(says), "{text}");
