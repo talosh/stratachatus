@@ -1,5 +1,6 @@
 pub mod background;
 pub mod background_subagent;
+pub mod bare_call;
 pub mod catalog;
 pub mod exec;
 pub mod filesystem;

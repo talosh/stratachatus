@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.62] - 2026-12-16
+
+### Fixed
+
+- A model that called a deferred tool by its own name (`get_book` instead of
+  `use_tool(name="mcp_venue_get_book", ...)`) got nothing: the server returns a call to a tool
+  that was not offered as text, so the turn just ended, with the raw `<tool_call>` in the chat.
+  A reply that ends with such calls now runs them through `use_tool`, with the usual permission
+  checks, when each name belongs to exactly one deferred tool. Calls quoted in a reply stay text.
+
+### Changed
+
+- A conversation that is already larger than the context window is sent as it is to a strata
+  server that can summarise such a history (`"seamless_oversize"` in /health), before anything
+  is summarised or dropped here. If the server cannot, chatus makes room as before.
+
 ## [0.5.61] - 2026-12-16
 
 ### Changed

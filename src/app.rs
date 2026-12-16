@@ -205,6 +205,10 @@ pub struct App {
     pub compacted_since_reply: bool,
     /// A request refused for its size was retried; cleared by the next reply.
     pub(crate) overflow_retried: bool,
+    /// The request in flight does not fit the window: it was left to the server to compact.
+    pub(crate) oversize_sent: bool,
+    /// ... and the server could not: until a reply arrives, we make room ourselves.
+    pub(crate) oversize_refused: bool,
     /// Estimated size right after the last compaction.
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
@@ -549,6 +553,8 @@ impl App {
             served_revision: None,
             compacted_since_reply: false,
             overflow_retried: false,
+            oversize_sent: false,
+            oversize_refused: false,
             last_compact_after: None,
             last_summary: None,
             thinking_level,
@@ -1598,6 +1604,19 @@ impl App {
     }
 
     pub fn handle_stream_failed(&mut self, error: String) {
+        if std::mem::take(&mut self.oversize_sent) {
+            self.oversize_refused = true;
+            if crate::compact::is_context_overflow(&error) && self.streaming_buffer.is_empty() {
+                self.waiting_for_response = false;
+                self.prompt_progress = None;
+                self.server_wait = None;
+                self.messages.push(ChatEntry::System(
+                    "The server could not compact the conversation: compacting here.".into(),
+                ));
+                self.request_next();
+                return;
+            }
+        }
         // Our estimate said it fits, the server says not: with its count the
         // next request compacts or drops older detail first. Once a reply.
         if crate::compact::is_context_overflow(&error)
@@ -1843,6 +1862,7 @@ impl App {
         self.preempt_maintenance();
         self.request_seq += 1;
         let id = self.request_seq;
+        self.oversize_sent = false;
         self.last_token_usage = None;
         self.waiting_for_response = true;
         self.streaming_reply = true;
@@ -2086,13 +2106,24 @@ impl App {
     /// The rest of a reply: into the conversation, then its tool calls.
     fn finish_reply(&mut self, reply_content: Option<String>, reply_reasoning: Option<String>) {
         // One assistant message per reply: text, reasoning and tool calls.
-        let tool_calls: Vec<ToolCall> = if self.assembling_tool_calls.is_empty() {
+        let mut reply_content = reply_content;
+        let mut tool_calls: Vec<ToolCall> = if self.assembling_tool_calls.is_empty() {
             Vec::new()
         } else {
             let mut calls: Vec<(u32, ToolCall)> = self.assembling_tool_calls.drain().collect();
             calls.sort_by_key(|(idx, _)| *idx);
             calls.into_iter().map(|(_, tc)| tc).collect()
         };
+        if tool_calls.is_empty()
+            && let Some((text, calls)) = self.bare_tool_calls(reply_content.as_deref())
+        {
+            self.messages.push(ChatEntry::System(
+                "The model called a deferred tool by its own name: running it through use_tool."
+                    .into(),
+            ));
+            reply_content = Some(text);
+            tool_calls = calls;
+        }
         if !tool_calls.is_empty() {
             self.conversation.push(Message {
                 role: "assistant".into(),
@@ -2115,6 +2146,7 @@ impl App {
         self.usage_conv_len = self.conversation.len();
         self.compacted_since_reply = false;
         self.overflow_retried = false;
+        self.oversize_refused = false;
 
         self.turn_busy = !tool_calls.is_empty();
         let waits = |t: &&ToolCall| t.function.name == crate::autonomy::NEXT_CYCLE;
@@ -2124,6 +2156,17 @@ impl App {
             self.pending_tool_calls = tool_calls;
             self.process_next_tool_call();
         }
+    }
+
+    fn bare_tool_calls(&self, reply: Option<&str>) -> Option<(String, Vec<ToolCall>)> {
+        let reply = reply.filter(|r| r.contains("<tool_call>"))?;
+        let seq = self.request_seq;
+        crate::tools::bare_call::read(
+            &self.catalog(Scope::Main),
+            reply,
+            |name| self.mcp_tool_map.get(name).map(|(_, tool)| tool.clone()),
+            |i| format!("call_bare_{seq}_{i}"),
+        )
     }
 
     pub fn process_next_tool_call(&mut self) {

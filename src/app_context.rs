@@ -446,6 +446,9 @@ impl App {
             job.resume = true;
             return;
         }
+        if self.hand_to_server(crate::api::client::server_takes_oversize()) {
+            return;
+        }
         let mut over = self.over_compact_threshold();
         if over && self.should_auto_compact() && self.activation_suffices() {
             self.activate_staged();
@@ -462,6 +465,27 @@ impl App {
         } else {
             self.send_next_request();
         }
+    }
+
+    /// A conversation larger than the window, on a server that summarises
+    /// such a history in parts: it goes out whole, before anything is
+    /// summarised or dropped here. Returns whether it was sent.
+    fn hand_to_server(&mut self, takes_oversize: bool) -> bool {
+        if !takes_oversize
+            || self.oversize_refused
+            || !self.config.context.auto_compact
+            || self.fits_window()
+        {
+            return false;
+        }
+        self.messages.push(ChatEntry::System(format!(
+            "The conversation (≈{} tokens) is larger than the model's context: the server \
+             compacts it first. This can take a few minutes.",
+            short(self.estimate_prompt_tokens()),
+        )));
+        self.start_streaming();
+        self.oversize_sent = true;
+        true
     }
 
     /// Send the conversation as it is, after making room if a reply would
@@ -2903,6 +2927,47 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    fn oversized() -> crate::app::App {
+        let mut app = app_with(|c| c.context.auto_compact = true);
+        app.context_limit = Some((32_768, "test"));
+        app.conversation.push(Message {
+            role: "user".into(),
+            content: Some("word ".repeat(60_000)),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+        app.context_used = None;
+        app
+    }
+
+    #[tokio::test]
+    async fn an_oversized_conversation_goes_to_a_server_that_takes_it() {
+        let mut app = oversized();
+        let before = app.conversation.to_vec().len();
+        assert!(!app.hand_to_server(false));
+        assert!(app.hand_to_server(true));
+        assert!(app.oversize_sent && app.waiting_for_response);
+        assert!(app.compaction.is_none());
+        assert_eq!(app.conversation.to_vec().len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_fits_is_not_handed_over() {
+        let mut app = oversized();
+        app.context_limit = Some((1_000_000, "test"));
+        assert!(!app.hand_to_server(true));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_could_not_is_not_asked_twice() {
+        let mut app = oversized();
+        assert!(app.hand_to_server(true));
+        app.handle_stream_failed("server error: request exceeds the context window".into());
+        assert!(app.oversize_refused);
+        assert!(!app.hand_to_server(true));
     }
 
     #[test]
