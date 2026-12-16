@@ -393,6 +393,14 @@ fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme, width:
 }
 
 /// "Reading prompt 12.3k / 48.0k (25%, 2k cached) · ~1m 20s left".
+fn wait_label(secs: u64) -> String {
+    if secs == 0 {
+        "Waiting for compaction".to_string()
+    } else {
+        format!("Waiting for compaction ({secs}s)")
+    }
+}
+
 fn progress_label(pp: &crate::api::types::PromptProgress) -> String {
     use crate::api::context::short;
     let mut s = format!(
@@ -1005,9 +1013,10 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             2 => "\u{2022}\u{2022}\u{2022}",
             _ => "\u{2022}\u{2022}",
         };
-        let label = match app.prompt_progress {
-            Some(pp) => progress_label(&pp),
-            None => "Thinking".to_string(),
+        let label = match (app.prompt_progress, app.server_wait) {
+            (Some(pp), _) => progress_label(&pp),
+            (None, Some(secs)) => wait_label(secs),
+            (None, None) => "Thinking".to_string(),
         };
         lines.push(Line::from(Span::styled(
             format!("{label} {dots}"),

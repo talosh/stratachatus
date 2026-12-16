@@ -330,7 +330,7 @@ impl App {
     pub fn tool_output_limits(&self) -> (u64, Option<std::path::PathBuf>) {
         let mut max_tokens = self.config.context.max_tool_output_tokens;
         if max_tokens > 0
-            && let Some(t) = self.compact_threshold()
+            && let Some(t) = self.compact_threshold_for(false)
         {
             max_tokens = max_tokens.min((t / 4).max(1000));
         }
@@ -361,8 +361,18 @@ impl App {
     }
 
     pub fn compact_threshold(&self) -> Option<u64> {
+        self.compact_threshold_for(crate::api::client::server_waits())
+    }
+
+    /// `server_waits`: the server compacts this conversation and holds a
+    /// request until it has. Our own summary then waits until the prompt no
+    /// longer fits, whatever threshold is configured.
+    fn compact_threshold_for(&self, server_waits: bool) -> Option<u64> {
         let window = self.context_limit.map(|(n, _)| n);
         let t = self.config.context.threshold_tokens(window)?;
+        if server_waits && let Some(w) = window {
+            return Some(w.saturating_sub(reply_room(w) + estimate_margin(w)));
+        }
         // Whatever is configured, summaries start before a reply stops
         // fitting: from there on old messages are dropped instead.
         Some(window.map_or(t, |w| {
@@ -2117,7 +2127,7 @@ async fn summary_attempt(
                     progress.send_replace(SummaryProgress::Reading(pp));
                 }
                 StreamEvent::Usage(u) => usage = Some(u),
-                StreamEvent::ToolCallDelta(_) | StreamEvent::Done => {}
+                StreamEvent::ToolCallDelta(_) | StreamEvent::ServerWait(_) | StreamEvent::Done => {}
             }
         }
         (text, usage)
@@ -2888,6 +2898,17 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_server_that_waits_for_its_compaction_leaves_our_summary_as_the_last_resort() {
+        let mut app = app_with(|c| c.context.compact_at_tokens = 65_536);
+        app.context_limit = Some((147_456, "test"));
+        let w = 147_456;
+        let fits = w - reply_room(w) - estimate_margin(w);
+        assert_eq!(app.compact_threshold_for(false), Some(65_536));
+        assert_eq!(app.compact_threshold_for(true), Some(fits));
+        assert!(fits > w * 85 / 100, "the server starts to hold at 85 %");
     }
 
     #[test]

@@ -267,6 +267,10 @@ impl SseReader {
     }
 
     fn line(&mut self, line: &str, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<()> {
+        if let Some(secs) = line.trim().strip_prefix(": strata-seamless waiting ") {
+            let _ = tx.send(StreamEvent::ServerWait(secs.parse().unwrap_or(0)));
+            return Ok(());
+        }
         if let Some(data) = line.trim().strip_prefix("data:").map(str::trim) {
             if data == "[DONE]" {
                 self.done_line = true;
@@ -378,6 +382,7 @@ mod seamless_header_tests {
 }
 
 static SERVER_SEAMLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SERVER_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_SEAMLESS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The header goes out only to a server whose /health says it compacts (`"seamless": "opt-in"` or `"all"`),
@@ -387,10 +392,17 @@ pub fn seamless_on() -> bool {
         && std::env::var("CHATUS_SEAMLESS").map_or(true, |v| v != "0")
 }
 
+/// Does the server hold a request that is nearly too long until it has compacted the conversation? Then a summary
+/// of our own is the last resort.
+pub fn server_waits() -> bool {
+    seamless_on() && SERVER_WAITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What the server said about the active server's compaction (from /health), set by the context-limit lookup.
 pub fn set_server_seamless(on: bool) {
     SERVER_SEAMLESS.store(on, std::sync::atomic::Ordering::Relaxed);
     if !on {
+        SERVER_WAITS.store(false, std::sync::atomic::Ordering::Relaxed);
         *LAST_SEAMLESS.lock().unwrap() = None;
     }
 }
@@ -406,10 +418,15 @@ pub async fn probe_seamless(client: &ApiClient) -> bool {
     let root =
         crate::api::context::server_root(client.server().url.trim_end_matches('/')).to_string();
     match client.get_json(&format!("{root}/health")).await {
-        Ok(v) => matches!(
-            v.get("seamless").and_then(|s| s.as_str()),
-            Some("opt-in") | Some("all")
-        ),
+        Ok(v) => {
+            let on = matches!(
+                v.get("seamless").and_then(|s| s.as_str()),
+                Some("opt-in") | Some("all")
+            );
+            let waits = on && v.get("seamless_wait").and_then(|w| w.as_bool()) == Some(true);
+            SERVER_WAITS.store(waits, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
         Err(_) => false,
     }
 }
@@ -460,11 +477,26 @@ pub enum StreamEvent {
     Usage(crate::api::types::Usage),
     /// How far the server is in reading the prompt (before the first token).
     PromptProgress(PromptProgress),
+    /// The server holds the request until it has compacted the conversation;
+    /// seconds waited so far.
+    ServerWait(u64),
     Done,
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_waiting_comment_is_an_event_and_other_comments_are_not() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut r = super::SseReader::default();
+        r.feed(b": keep-alive\n\n: strata-seamless waiting 15\n\n", &tx)
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::StreamEvent::ServerWait(15))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn streaming_body_requests_usage() {
