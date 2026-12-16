@@ -48,6 +48,16 @@ impl StdioTransport {
             .stdout(std::process::Stdio::piped())
             .stderr(stderr)
             .kill_on_drop(true);
+        // Its own session, without our terminal: a server, or a program it
+        // starts (claude, codex), cannot open /dev/tty and write over the
+        // screen, and Ctrl+C there does not reach it.
+        // SAFETY: setsid is async-signal-safe and touches no Rust state.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
         if let Some(dir) = &entry.cwd {
             command.current_dir(dir);
         }

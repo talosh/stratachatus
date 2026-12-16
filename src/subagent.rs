@@ -29,6 +29,14 @@ pub struct SubagentState {
     pub phase_since: std::time::Instant,
     /// Reasoning characters in the current request.
     pub think_chars: usize,
+    /// Watches the thinking of the request in flight for loops.
+    pub guard: crate::loop_guard::LoopGuard,
+    /// Requests cut for their thinking in a row, none completing between.
+    pub cuts: u32,
+    /// Counts requests: events of one that was cut are dropped.
+    pub request: u64,
+    /// The request in flight.
+    pub task: Option<tokio::task::AbortHandle>,
 }
 
 impl SubagentState {
@@ -63,6 +71,10 @@ impl SubagentState {
             phase: Phase::Waiting,
             phase_since: std::time::Instant::now(),
             think_chars: 0,
+            guard: Default::default(),
+            cuts: 0,
+            request: 0,
+            task: None,
         }
     }
 

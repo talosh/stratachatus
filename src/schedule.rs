@@ -26,6 +26,14 @@
 //! enabled true (default) | false
 //! pause   continuous only: time between cycles (default 30s, at least 10s)
 //! max     continuous only: cycles per hour (default 30; 0 = no limit)
+//! wait    continuous only: the longest the model may put off the next cycle
+//!         with next_cycle (1m to 12h). Without it next_cycle is not offered
+//!         and each cycle follows the last after `pause`.
+//! pick    cycle | random: the message is several variants separated by
+//!         `---` lines (outside code fences), sent in turn (cycle) or from a
+//!         shuffled deck: each once per round, a round never starting with
+//!         the one just sent (random). Without it the text is one message,
+//!         `---` lines included.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -60,7 +68,21 @@ pub enum When {
 pub const DEFAULT_PAUSE: Duration = Duration::from_secs(30);
 /// Scheduled messages are checked every 10 s.
 pub const MIN_PAUSE: Duration = Duration::from_secs(10);
+/// next_cycle may put a cycle off by this much at most (`wait:`).
+pub const MIN_WAIT: Duration = Duration::from_secs(60);
+pub const MAX_WAIT: Duration = Duration::from_secs(12 * 3600);
 pub const DEFAULT_MAX_PER_HOUR: u32 = 30;
+
+/// How one of several message variants is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// No `pick:`: the text is one message.
+    One,
+    /// In turn: 1, 2, 3, 1, …
+    Cycle,
+    /// From a shuffled deck: each once per round.
+    Random,
+}
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -71,12 +93,20 @@ pub struct Entry {
     pub mode: Mode,
     pub missed: Missed,
     pub enabled: bool,
+    /// The text to send: `bodies[variant]`.
     pub body: String,
+    /// The variants (one without `pick:`).
+    pub bodies: Vec<String>,
+    pub pick: Pick,
+    /// Which variant `body` is (0-based).
+    pub variant: usize,
     pub source: PathBuf,
     /// Continuous: time between cycles.
     pub pause: Duration,
     /// Continuous: cycles per hour, 0 = no limit.
     pub max_per_hour: u32,
+    /// Continuous: the longest next_cycle wait; None: next_cycle is off.
+    pub wait: Option<Duration>,
 }
 
 impl Entry {
@@ -88,6 +118,41 @@ impl Entry {
     pub fn continuous(&self) -> bool {
         self.when == When::Continuous
     }
+
+    /// This entry with variant `v` as its text (the first if there is no `v`).
+    pub fn with_variant(&self, v: usize) -> Entry {
+        let v = if v < self.bodies.len() { v } else { 0 };
+        let mut e = self.clone();
+        e.variant = v;
+        e.body = self.bodies.get(v).cloned().unwrap_or_default();
+        e
+    }
+
+    /// "2/3" when there are several variants.
+    pub fn variant_label(&self) -> Option<String> {
+        (self.bodies.len() > 1).then(|| format!("{}/{}", self.variant + 1, self.bodies.len()))
+    }
+}
+
+/// Split a message into variants at `---` lines (three or more dashes and
+/// nothing else) outside code fences. Variants are trimmed.
+fn split_variants(body: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut in_code = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_code = !in_code;
+        }
+        if !in_code && t.len() >= 3 && t.bytes().all(|b| b == b'-') {
+            out.push(String::new());
+            continue;
+        }
+        let v = out.last_mut().expect("never empty");
+        v.push_str(line);
+        v.push('\n');
+    }
+    out.into_iter().map(|v| v.trim().to_string()).collect()
 }
 
 // --- cron ------------------------------------------------------------------
@@ -385,7 +450,11 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
                 break;
             };
             let k = k.trim().to_ascii_lowercase();
-            if !["when", "mode", "missed", "enabled", "pause", "max"].contains(&k.as_str()) {
+            if ![
+                "when", "mode", "missed", "enabled", "pause", "max", "wait", "pick",
+            ]
+            .contains(&k.as_str())
+            {
                 break;
             }
             settings.insert(k, v.trim().trim_matches('`').to_string());
@@ -443,9 +512,40 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             errors.push(ctx("no message text".into()));
             continue;
         }
+        let pick = match settings
+            .get("pick")
+            .map(|p| p.to_ascii_lowercase())
+            .as_deref()
+        {
+            None => Pick::One,
+            Some("cycle" | "cyclic" | "in turn" | "in order" | "rotate") => Pick::Cycle,
+            Some("random" | "shuffle") => Pick::Random,
+            Some(o) => {
+                errors.push(ctx(format!("pick '{o}' (use cycle or random)")));
+                continue;
+            }
+        };
+        let bodies = match pick {
+            Pick::One => vec![body.clone()],
+            _ => split_variants(&body),
+        };
+        if let Some(i) = bodies.iter().position(String::is_empty) {
+            errors.push(ctx(format!(
+                "variant {} of {} has no message text (variants are separated by --- lines)",
+                i + 1,
+                bodies.len()
+            )));
+            continue;
+        }
         let continuous = when == When::Continuous;
-        if !continuous && (settings.contains_key("pause") || settings.contains_key("max")) {
-            errors.push(ctx("pause and max are for 'when: continuous' only".into()));
+        if !continuous
+            && ["pause", "max", "wait"]
+                .iter()
+                .any(|k| settings.contains_key(*k))
+        {
+            errors.push(ctx(
+                "pause, max and wait are for 'when: continuous' only".into()
+            ));
             continue;
         }
         if continuous && mode == Mode::Interrupt {
@@ -478,6 +578,18 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
                 continue;
             }
         };
+        let wait = match settings.get("wait").map(|w| parse_span(w)) {
+            None => None,
+            Some(Ok(w)) if (MIN_WAIT..=MAX_WAIT).contains(&w) => Some(w),
+            Some(Ok(_)) => {
+                errors.push(ctx("wait must be from 1m to 12h".into()));
+                continue;
+            }
+            Some(Err(e)) => {
+                errors.push(ctx(e));
+                continue;
+            }
+        };
         entries.push(Entry {
             name,
             when,
@@ -485,10 +597,14 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             mode,
             missed,
             enabled,
-            body,
+            body: bodies[0].clone(),
+            bodies,
+            pick,
+            variant: 0,
             source: source.to_path_buf(),
             pause,
             max_per_hour,
+            wait,
         });
     }
     (entries, errors)
@@ -504,6 +620,8 @@ pub struct Scheduler {
     state_path: Option<PathBuf>,
     /// key -> last run (unix seconds)
     last: HashMap<String, i64>,
+    /// key -> where its variants stand
+    picks: HashMap<String, Picks>,
     /// key -> next run
     next: HashMap<String, DateTime<Local>>,
     loaded_at: DateTime<Local>,
@@ -511,6 +629,76 @@ pub struct Scheduler {
 
 /// Modification time and size: differs after an edit.
 type Stamp = (SystemTime, u64);
+
+/// Where an entry's variants stand, kept across restarts.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Picks {
+    /// Cycle: the variant sent next.
+    #[serde(default)]
+    next: usize,
+    /// Random: the variants still to come this round, in order.
+    #[serde(default)]
+    deck: Vec<usize>,
+    /// The variant sent last.
+    #[serde(default)]
+    last: Option<usize>,
+}
+
+/// The state file. Before variants it was the `last` map alone.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct State {
+    #[serde(default)]
+    last: HashMap<String, i64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    picks: HashMap<String, Picks>,
+}
+
+impl State {
+    fn read(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str::<State>(&text)
+            .ok()
+            .filter(|s| !s.last.is_empty() || !s.picks.is_empty())
+            .or_else(|| {
+                serde_json::from_str::<HashMap<String, i64>>(&text)
+                    .ok()
+                    .map(|last| State {
+                        last,
+                        picks: HashMap::new(),
+                    })
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// A random number below `n` (`n` > 0).
+fn random_below(n: usize) -> usize {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 8];
+    if ring::rand::SystemRandom::new().fill(&mut b).is_err() {
+        // Not for secrets: the clock will do.
+        let t = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        b = (t.as_nanos() as u64).to_le_bytes();
+    }
+    (u64::from_le_bytes(b) % n as u64) as usize
+}
+
+/// A new round of `n` variants in random order, not starting with `last`.
+fn shuffled(n: usize, last: Option<usize>) -> Vec<usize> {
+    let mut deck: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        deck.swap(i, random_below(i + 1));
+    }
+    if n > 1 && Some(deck[0]) == last {
+        let j = 1 + random_below(n - 1);
+        deck.swap(0, j);
+    }
+    deck
+}
 
 fn stamp_of(p: &Path) -> Option<Stamp> {
     let m = p.metadata().ok()?;
@@ -523,18 +711,15 @@ fn from_unix(s: i64) -> Option<DateTime<Local>> {
 
 impl Scheduler {
     pub fn load(files: Vec<PathBuf>, state_path: Option<PathBuf>, now: DateTime<Local>) -> Self {
-        let last = state_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let state = state_path.as_deref().map(State::read).unwrap_or_default();
         let mut s = Self {
             entries: Vec::new(),
             errors: Vec::new(),
             paused: false,
             files: files.into_iter().map(|p| (p, None)).collect(),
             state_path,
-            last,
+            last: state.last,
+            picks: state.picks,
             next: HashMap::new(),
             loaded_at: now,
         };
@@ -665,13 +850,68 @@ impl Scheduler {
         self.save();
     }
 
+    /// The variant to send this time, as the entry's `pick` says; the
+    /// returned copy carries it as its text. Advances and saves the state.
+    pub fn pick(&mut self, e: &Entry) -> Entry {
+        let n = e.bodies.len();
+        if n <= 1 || e.pick == Pick::One {
+            return e.with_variant(0);
+        }
+        let p = self.picks.entry(e.key()).or_default();
+        let v = match e.pick {
+            Pick::Cycle => {
+                let v = p.next % n;
+                p.next = (v + 1) % n;
+                v
+            }
+            _ => {
+                // An edit may have removed variants since the deck was dealt.
+                p.deck.retain(|&i| i < n);
+                if p.deck.is_empty() {
+                    p.deck = shuffled(n, p.last);
+                }
+                p.deck.remove(0)
+            }
+        };
+        p.last = Some(v);
+        self.save();
+        e.with_variant(v)
+    }
+
+    /// Write the state. Another chatus (another project) shares the file:
+    /// only this one's entries are replaced, the rest is kept as it is.
     fn save(&self) {
         let Some(p) = &self.state_path else { return };
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if let Ok(j) = serde_json::to_string_pretty(&self.last) {
-            let _ = std::fs::write(p, j);
+        let mine = |key: &str| {
+            self.files.iter().any(|(f, _)| {
+                key.strip_prefix(&*f.to_string_lossy())
+                    .is_some_and(|rest| rest.starts_with('#'))
+            })
+        };
+        let mut state = State::read(p);
+        state.last.retain(|k, _| !mine(k));
+        state.picks.retain(|k, _| !mine(k));
+        state.last.extend(
+            self.last
+                .iter()
+                .filter(|(k, _)| mine(k))
+                .map(|(k, v)| (k.clone(), *v)),
+        );
+        state.picks.extend(
+            self.picks
+                .iter()
+                .filter(|(k, _)| mine(k))
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        if let Ok(j) = serde_json::to_string_pretty(&state) {
+            // Whole or not at all: write aside, then rename over.
+            let tmp = p.with_extension(format!("json.{}", std::process::id()));
+            if std::fs::write(&tmp, j).is_ok() && std::fs::rename(&tmp, p).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -854,11 +1094,13 @@ mod tests {
 
     #[test]
     fn continuous_entries() {
-        let text = "## Loop\n- when: continuous\n- pause: 2m\n- max: 12 per hour\n\nGo on.\n\n\
+        let text = "## Loop\n- when: continuous\n- pause: 2m\n- max: 12 per hour\n- wait: 15m\n\nGo on.\n\n\
 ## Plain\n- when: continuously\n\nAgain.\n\n\
 ## Fast\n- when: continuous\n- pause: 5s\n\nx\n\n\
 ## Pushy\n- when: continuous\n- mode: interrupt\n\nx\n\n\
-## Hourly\n- when: every 1h\n- pause: 1m\n\nx\n";
+## Hourly\n- when: every 1h\n- pause: 1m\n\nx\n\n\
+## Long\n- when: continuous\n- wait: 1d\n\nx\n\n\
+## Short\n- when: continuous\n- wait: 30s\n\nx\n";
         let (e, err) = parse(text, Path::new("/p/SCHEDULE.md"));
         assert_eq!(e.len(), 2, "{err:?}");
         assert!(e[0].continuous());
@@ -866,6 +1108,16 @@ mod tests {
         assert_eq!(e[0].max_per_hour, 12);
         assert_eq!(e[0].body, "Go on.");
         assert_eq!((e[1].pause, e[1].max_per_hour), (DEFAULT_PAUSE, 30));
+        assert_eq!(e[0].wait, Some(Duration::from_secs(900)));
+        assert_eq!(e[1].wait, None, "no wait: next_cycle is off");
+        assert!(
+            err[3].contains("'Long'") && err[3].contains("unit"),
+            "{err:?}"
+        );
+        assert!(
+            err[4].contains("'Short'") && err[4].contains("1m to 12h"),
+            "{err:?}"
+        );
         assert!(err[0].contains("'Fast'") && err[0].contains("at least 10s"));
         assert!(err[1].contains("'Pushy'") && err[1].contains("interrupt"));
         assert!(err[2].contains("'Hourly'") && err[2].contains("are for 'when: continuous' only"));
@@ -995,5 +1247,119 @@ mod tests {
         assert!(s.take_due(later).is_empty());
         let much_later = later + chrono::Duration::minutes(61);
         assert_eq!(s.take_due(much_later).len(), 1);
+    }
+
+    const VARIANTS: &str = "## Watch\n- when: every 1h\n- pick: random\n\nLook at prices.\n\n---\n\n\
+Review a trade.\n```\n---\nnot a separator in code\n```\n\n----\n\nDelegate research.\n\n\
+## Plain\n- when: every 2h\n\nOne message\n---\nwith a rule in it.\n\n\
+## Turns\n- when: every 3h\n- pick: cycle\n\na\n---\nb\n---\nc\n\n\
+## Hole\n- when: every 1h\n- pick: random\n\na\n---\n---\nc\n\n\
+## Odd\n- when: every 1h\n- pick: sometimes\n\na\n";
+
+    #[test]
+    fn variants_are_split_at_rules_only_with_pick() {
+        let (e, err) = parse(VARIANTS, Path::new("/p/SCHEDULE.md"));
+        let names: Vec<_> = e.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Watch", "Plain", "Turns"]);
+        assert_eq!(e[0].pick, Pick::Random);
+        assert_eq!(e[0].bodies.len(), 3);
+        assert_eq!(e[0].bodies[0], "Look at prices.");
+        assert!(e[0].bodies[1].contains("not a separator in code"));
+        assert_eq!(e[0].bodies[2], "Delegate research.");
+        assert_eq!(e[0].body, e[0].bodies[0]);
+        // Without pick: one message, the rule included, as before.
+        assert_eq!(e[1].pick, Pick::One);
+        assert_eq!(e[1].bodies, ["One message\n---\nwith a rule in it."]);
+        assert_eq!(e[1].variant_label(), None);
+        assert_eq!(e[2].with_variant(1).variant_label().as_deref(), Some("2/3"));
+        assert_eq!(err.len(), 2, "{err:?}");
+        assert!(err[0].contains("'Hole'") && err[0].contains("variant 2 of 3"));
+        assert!(err[1].contains("pick 'sometimes'"));
+    }
+
+    fn scheduler_with(text: &str, state: &Path) -> (tempfile::TempDir, Scheduler) {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join(FILE_NAME);
+        std::fs::write(&file, text).unwrap();
+        let s = Scheduler::load(vec![file], Some(state.to_path_buf()), Local::now());
+        (d, s)
+    }
+
+    #[test]
+    fn cycle_goes_in_turn_and_carries_on_after_a_restart() {
+        let st = tempfile::tempdir().unwrap();
+        let state = st.path().join("state.json");
+        let text = "## T\n- when: every 1h\n- pick: cycle\n\na\n---\nb\n---\nc\n";
+        let (d, mut s) = scheduler_with(text, &state);
+        let e = s.entries[0].clone();
+        let sent: Vec<_> = (0..4).map(|_| s.pick(&e).body).collect();
+        assert_eq!(sent, ["a", "b", "c", "a"]);
+        // A new chatus with the same files and state goes on with b.
+        let mut s = Scheduler::load(
+            s.files.iter().map(|(p, _)| p.clone()).collect(),
+            Some(state),
+            Local::now(),
+        );
+        assert_eq!(s.pick(&e).body, "b");
+        drop(d);
+    }
+
+    #[test]
+    fn random_deals_each_variant_once_a_round_never_twice_in_a_row() {
+        let st = tempfile::tempdir().unwrap();
+        let text = "## R\n- when: every 1h\n- pick: random\n\na\n---\nb\n---\nc\n---\nd\n";
+        let (_d, mut s) = scheduler_with(text, &st.path().join("state.json"));
+        let e = s.entries[0].clone();
+        let mut last = None;
+        let mut firsts = HashSet::new();
+        for _ in 0..50 {
+            let mut round: Vec<usize> = (0..4).map(|_| s.pick(&e).variant).collect();
+            assert_ne!(Some(round[0]), last, "a round starts with what just ran");
+            firsts.insert(round[0]);
+            last = round.last().copied();
+            round.sort_unstable();
+            assert_eq!(round, [0, 1, 2, 3]);
+        }
+        assert!(firsts.len() > 1, "the order is shuffled");
+        // Two variants: alternates, and an edit down to one still works.
+        let d = tempfile::tempdir().unwrap();
+        let (_d2, mut s) = scheduler_with(
+            "## R\n- when: every 1h\n- pick: random\n\na\n---\nb\n",
+            &d.path().join("s.json"),
+        );
+        let e = s.entries[0].clone();
+        let seq: Vec<_> = (0..6).map(|_| s.pick(&e).variant).collect();
+        assert!(seq.windows(2).all(|w| w[0] != w[1]), "{seq:?}");
+        let mut one = e.clone();
+        one.bodies.truncate(1);
+        assert_eq!(s.pick(&one).body, "a");
+    }
+
+    #[test]
+    fn state_file_keeps_old_runs_and_other_projects() {
+        let st = tempfile::tempdir().unwrap();
+        let state = st.path().join("state.json");
+        // The format before variants: the last-run map alone.
+        std::fs::write(&state, r#"{"/elsewhere/SCHEDULE.md#X": 1797000000}"#).unwrap();
+        let text = "## T\n- when: every 1h\n- pick: cycle\n\na\n---\nb\n";
+        let (_d, mut s) = scheduler_with(text, &state);
+        let e = s.entries[0].clone();
+        s.mark_run(&e, Local::now());
+        assert_eq!(s.pick(&e).body, "a");
+        let saved = State::read(&state);
+        assert_eq!(
+            saved.last.get("/elsewhere/SCHEDULE.md#X"),
+            Some(&1797000000)
+        );
+        assert!(saved.last.contains_key(&e.key()));
+        assert_eq!(saved.picks[&e.key()].next, 1);
+        // Another chatus wrote meanwhile: its entries survive this save.
+        let mut other = State::read(&state);
+        other.last.insert("/other/SCHEDULE.md#Y".into(), 5);
+        std::fs::write(&state, serde_json::to_string(&other).unwrap()).unwrap();
+        assert_eq!(s.pick(&e).body, "b");
+        let saved = State::read(&state);
+        assert_eq!(saved.last.get("/other/SCHEDULE.md#Y"), Some(&5));
+        assert_eq!(saved.picks[&e.key()].next, 0);
     }
 }

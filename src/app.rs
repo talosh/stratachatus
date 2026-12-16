@@ -82,6 +82,17 @@ pub struct App {
     pub scroll_top: Option<usize>,
     /// Set by the renderer: the largest useful scroll_top and the log height.
     pub chat_max_scroll: std::cell::Cell<usize>,
+    /// Laid-out chat entries, kept between frames.
+    pub render_cache: std::cell::RefCell<crate::ui::chat::RenderCache>,
+    /// Entries moved from the screen to the transcript log.
+    pub scrollback_dropped: u64,
+    /// Where they go (None: not kept, as in tests or with `[history] log = false`).
+    pub transcript: Option<crate::transcript::Transcript>,
+    /// A transcript write failed; said once.
+    pub transcript_failed: bool,
+    /// The ledger revision last pruned.
+    pub ledger_pruned_at: Option<u64>,
+    pub last_housekeeping: Option<std::time::Instant>,
     pub chat_view_height: std::cell::Cell<usize>,
     /// Mouse capture on (wheel scrolls the log); /mouse toggles it.
     pub mouse_scroll: bool,
@@ -106,6 +117,8 @@ pub struct App {
     pub schedule_queue: Vec<crate::schedule::Entry>,
     /// Due `interrupt` messages for the next request.
     pub schedule_inject: Vec<crate::schedule::Entry>,
+    /// Streams of events from other programs (`[[events]]`).
+    pub events: crate::app_events::EventsState,
     /// The continuous operation loop (`when: continuous` in SCHEDULE.md).
     pub auto: crate::autonomy::Autonomy,
     /// A warm-up request is in flight.
@@ -124,6 +137,9 @@ pub struct App {
     pub thinking_buffer: String,
     pub in_thinking: bool,
     pub waiting_for_response: bool,
+    /// The model is writing a reply (set when it is asked, cleared when the
+    /// reply is complete or stopped): no tool runs.
+    pub streaming_reply: bool,
     /// The model is working: from a request until a reply without tool calls.
     /// See `busy`.
     pub turn_busy: bool,
@@ -169,6 +185,8 @@ pub struct App {
     pub(crate) legacy_staged: Vec<crate::app_context::Segment>,
     pub(crate) legacy_archive: Vec<crate::app_context::Segment>,
     pub(crate) idle_checked: Option<(u64, u64, u64, usize, Option<u64>, bool)>,
+    /// What `maybe_settle_thinking` last looked at: (request, context revision, conversation generation).
+    pub(crate) settle_checked: Option<(u64, u64, u64)>,
     pub(crate) warm_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) warm_seq: u64,
     /// Context revision of the conversation warm-up in flight.
@@ -183,6 +201,8 @@ pub struct App {
     /// Set by a compaction, cleared by the next model reply: no automatic
     /// compaction twice in a row.
     pub compacted_since_reply: bool,
+    /// A request refused for its size was retried; cleared by the next reply.
+    pub(crate) overflow_retried: bool,
     /// Estimated size right after the last compaction.
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
@@ -201,6 +221,14 @@ pub struct App {
     pub reasoning_open: bool,
     /// Reasoning text of the reply being streamed.
     pub reasoning_buffer: String,
+    /// Watches the thinking of the reply being streamed for loops.
+    pub loop_guard: crate::loop_guard::LoopGuard,
+    /// Replies cut for their thinking in a row, none completing between.
+    pub loop_cuts: u32,
+    /// The reply being streamed is inside an inline `<think>`.
+    pub inline_think: bool,
+    /// The request in flight, to cut it alone.
+    pub stream_task: Option<tokio::task::AbortHandle>,
     /// The server's progress in reading the prompt of the request in flight;
     /// shown instead of "Thinking" until the first token.
     pub prompt_progress: Option<crate::api::types::PromptProgress>,
@@ -221,10 +249,16 @@ pub struct App {
     /// Where the chat is saved for --continue; main() sets it (None in tests).
     pub chat_store: Option<crate::resume::ChatStore>,
     pub memory_disabled_reason: Option<String>,
+    /// Memory extraction during the session, while idle (see
+    /// `maybe_memory_checkpoint`), and when the next one is due.
+    pub memory_checkpoint: Option<tokio::task::JoinHandle<()>>,
+    /// Requests the server runs at once, if it says (/props total_slots).
+    pub server_slots: Option<u32>,
+    pub next_checkpoint: std::time::Instant,
 }
 
 /// Theme color roles for `ChatEntry::Styled`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Tint {
     Fg,
     Muted,
@@ -235,9 +269,11 @@ pub enum Tint {
     User,
     Thinking,
     Border,
+    /// The blue of messages that wait to be sent, and of events.
+    Queued,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ChatEntry {
     /// Pre-styled lines of (text, color) spans, e.g. the /context grid.
     Styled(Vec<Vec<(String, Tint)>>),
@@ -412,6 +448,7 @@ impl App {
             .and_then(crate::thinking::Level::parse)
             .unwrap_or(crate::thinking::Level::Default);
         let thinking_budget = config.defaults.reasoning_budget_tokens;
+        let checkpoint_every = config.memory.extract_every_minutes;
         Ok(Self {
             messages: Vec::new(),
             conversation: conversation.into(),
@@ -434,6 +471,12 @@ impl App {
             show_prompt: config.defaults.show_prompt,
             scroll_top: None,
             chat_max_scroll: Default::default(),
+            render_cache: Default::default(),
+            scrollback_dropped: 0,
+            transcript: None,
+            transcript_failed: false,
+            ledger_pruned_at: None,
+            last_housekeeping: None,
             chat_view_height: Default::default(),
             mouse_scroll: config.defaults.mouse_scroll,
             config,
@@ -450,6 +493,7 @@ impl App {
             scheduler: None,
             schedule_queue: Vec::new(),
             schedule_inject: Vec::new(),
+            events: Default::default(),
             auto: Default::default(),
             warming: false,
             warm_again: false,
@@ -463,6 +507,7 @@ impl App {
             thinking_buffer: String::new(),
             in_thinking: false,
             waiting_for_response: false,
+            streaming_reply: false,
             turn_busy: false,
             turn: 0,
             turn_tasks: tokio::task::JoinSet::new(),
@@ -490,12 +535,14 @@ impl App {
             legacy_staged: Vec::new(),
             legacy_archive: Vec::new(),
             idle_checked: None,
+            settle_checked: None,
             warm_task: None,
             warm_seq: 0,
             warm_revision: 0,
             warm_len: 0,
             served_revision: None,
             compacted_since_reply: false,
+            overflow_retried: false,
             last_compact_after: None,
             last_summary: None,
             thinking_level,
@@ -505,6 +552,10 @@ impl App {
             tool_output_dir: None,
             reasoning_open: false,
             reasoning_buffer: String::new(),
+            loop_guard: Default::default(),
+            loop_cuts: 0,
+            inline_think: false,
+            stream_task: None,
             prompt_progress: None,
             last_activity: std::time::Instant::now(),
             subagent_states: Vec::new(),
@@ -519,6 +570,10 @@ impl App {
             resume_session: None,
             chat_store: None,
             memory_disabled_reason: None,
+            memory_checkpoint: None,
+            server_slots: None,
+            next_checkpoint: std::time::Instant::now()
+                + std::time::Duration::from_secs(checkpoint_every * 60),
         })
     }
 
@@ -531,11 +586,18 @@ impl App {
         if items.is_empty() {
             return None;
         }
+        let paths = svc.paths_of(&items).await;
+        let hint = svc.branch_hint().await;
         let mut s = String::from(
             "<memory>\nNotes recalled from earlier sessions (they may not be relevant to this \
-             message; if two disagree, trust the later date):\n",
+             message; if two disagree, trust the later date; the memory tool browses, \
+             searches and saves notes",
         );
-        for it in items {
+        if !hint.is_empty() {
+            s.push_str(&format!("; branches: {hint}"));
+        }
+        s.push_str("):\n");
+        for (it, path) in items.into_iter().zip(paths) {
             let scope = match it.scope {
                 crate::memory::Scope::Global => "global",
                 crate::memory::Scope::Project => "project",
@@ -544,7 +606,13 @@ impl App {
             // Dated, so that of two that disagree the newer one can win.
             let date = chrono::DateTime::from_timestamp(it.date, 0).unwrap_or_default();
             let date = date.with_timezone(&chrono::Local).format("%Y-%m-%d");
-            s.push_str(&format!("- [{scope}/{kind} {date}] {}\n", it.content));
+            match path {
+                Some(p) => s.push_str(&format!(
+                    "- [{p} {scope}#{} {date}] {}\n",
+                    it.id, it.content
+                )),
+                None => s.push_str(&format!("- [{scope}/{kind} {date}] {}\n", it.content)),
+            }
         }
         s.push_str("</memory>\n");
         Some(s)
@@ -605,11 +673,18 @@ impl App {
             return;
         };
         rt.spawn(async move {
-            let limit = client.context_limit(&model).await;
+            crate::api::client::set_server_seamless(false);
+            let (limit, slots, seamless) = tokio::join!(
+                client.context_limit(&model),
+                client.total_slots(),
+                crate::api::client::probe_seamless(&client)
+            );
+            crate::api::client::set_server_seamless(seamless);
             let _ = tx.send(AppEvent::ContextLimit {
                 server,
                 model,
                 limit,
+                slots,
             });
         });
     }
@@ -645,6 +720,12 @@ impl App {
             ));
         } else {
             out.push('\n');
+        }
+        if crate::api::client::seamless_on() {
+            out.push_str(&format!(
+                "  Server compaction: on (the server compacts in the background; last reply: {})\n",
+                crate::api::client::last_seamless().unwrap_or_else(|| "none yet".into())
+            ));
         }
         if let Some(ref u) = self.last_token_usage {
             out.push_str(&format!(
@@ -822,9 +903,13 @@ impl App {
         if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
             let svc = svc.clone();
             let content = input.clone();
+            // Into the chat, not stderr: that would write over the screen.
+            let tx = self.event_tx.clone();
             tokio::spawn(async move {
                 if let Err(e) = svc.archive_turn(sid, "user", content).await {
-                    eprintln!("[memory] archive user turn: {e}");
+                    let _ = tx.send(crate::event::AppEvent::Error(format!(
+                        "memory: archiving your message failed: {e}"
+                    )));
                 }
             });
         }
@@ -880,11 +965,19 @@ impl App {
             }
             "/clear" => {
                 self.stop_turn();
+                // All of the old chat on disk before the new one starts.
+                self.flush_chat();
                 self.save_chat();
+                self.flush_chat();
                 self.queued_input.clear();
                 self.steer_input.clear();
+                self.events.pending.clear(); // they were about the old conversation
                 self.btw = None; // it was about the old conversation
                 let mut extracting = false;
+                // The extraction below covers what it was reading.
+                if let Some(t) = self.memory_checkpoint.take() {
+                    t.abort();
+                }
                 if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id)
                     && self.config.memory.extraction_on_clear
                 {
@@ -961,6 +1054,10 @@ impl App {
                     self.warm_prefix();
                 }
             }
+            "/events" => {
+                let text = self.events_report();
+                self.messages.push(ChatEntry::System(text));
+            }
             "/schedule" => {
                 let text = self.handle_schedule_command(arg);
                 if !text.is_empty() {
@@ -993,6 +1090,10 @@ impl App {
             "/context" => {
                 let report = self.context_report();
                 self.messages.push(ChatEntry::Styled(report));
+            }
+            "/history" => {
+                let text = self.history_report();
+                self.messages.push(ChatEntry::System(text));
             }
             "/compact" => {
                 self.start_compaction(
@@ -1212,7 +1313,7 @@ impl App {
                     match svc.save(content, kind, scope).await {
                         Ok(id) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(save_ack(id, scope, kind)));
+                                tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
@@ -1238,7 +1339,7 @@ impl App {
                     match svc.save(content, kind, scope).await {
                         Ok(id) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(save_ack(id, scope, kind)));
+                                tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
@@ -1250,11 +1351,12 @@ impl App {
                 tokio::spawn(async move {
                     match svc.forget(id, scope).await {
                         Ok(true) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("forgot #{id}")));
+                            let _ =
+                                tx.send(crate::event::AppEvent::Notice(format!("forgot #{id}")));
                         }
                         Ok(false) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(format!("no memory #{id}")));
+                                tx.send(crate::event::AppEvent::Notice(format!("no memory #{id}")));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("forget: {e}")));
@@ -1275,10 +1377,10 @@ impl App {
                                     Scope::Global => "global",
                                     Scope::Project => "project",
                                 };
-                                let header = format!("── {label} ({}) ──", ms.len());
-                                let _ = tx.send(crate::event::AppEvent::Error(header));
+                                let header = format!("{label} memory ({} newest)", ms.len());
+                                let _ = tx.send(crate::event::AppEvent::Notice(header));
                                 for m in ms {
-                                    let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                    let _ = tx.send(crate::event::AppEvent::Notice(format!(
                                         "#{} [{}] {}",
                                         m.id,
                                         m.kind.as_str(),
@@ -1292,6 +1394,61 @@ impl App {
                             }
                         }
                     }
+                });
+            }
+            Command::Export => {
+                tokio::spawn(async move {
+                    match svc.export_now().await {
+                        Ok(v) => {
+                            for (dir, files, written) in v {
+                                let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                                    "{}: {files} files, {written} written",
+                                    dir.display()
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(crate::event::AppEvent::Error(format!("export: {e}")));
+                        }
+                    }
+                });
+            }
+            Command::Organize => {
+                let api = self.api_client.clone();
+                let model = self.active_model.clone();
+                let _ = tx.send(crate::event::AppEvent::Notice(
+                    "Filing notes under topic branches (the model is asked in batches; \
+                     this can take a few minutes)."
+                        .into(),
+                ));
+                tokio::spawn(async move {
+                    let (mut notes, mut branches) = (0, 0);
+                    let mut idle_passes = 0;
+                    for _ in 0..30 {
+                        match svc.organize(&api, model.clone()).await {
+                            Ok(f) => {
+                                notes += f.notes;
+                                branches += f.branches;
+                                if f.offered == 0 || f.unsorted == 0 {
+                                    break;
+                                }
+                                // nothing filed twice running: the rest is left to later
+                                idle_passes = if f.notes == 0 { idle_passes + 1 } else { 0 };
+                                if idle_passes >= 2 {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(crate::event::AppEvent::Error(format!("organize: {e}")));
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                        "Filed {notes} notes, made {branches} branches (/memory export writes the files; \
+                         the memory tool's toc shows the tree)."
+                    )));
                 });
             }
             Command::Reindex | Command::Accept => {
@@ -1356,6 +1513,8 @@ impl App {
         self.reasoning_buffer.clear();
         self.reasoning_open = false;
         self.waiting_for_response = false;
+        self.streaming_reply = false;
+        self.events.quick = None;
         self.turn_busy = false;
         self.pending_tool_calls.clear();
         self.pending_permission = None;
@@ -1419,6 +1578,24 @@ impl App {
     }
 
     pub fn handle_stream_failed(&mut self, error: String) {
+        // Our estimate said it fits, the server says not: with its count the
+        // next request compacts or drops older detail first. Once a reply.
+        if crate::compact::is_context_overflow(&error)
+            && !self.overflow_retried
+            && self.streaming_buffer.is_empty()
+            && let Some(n) = self.learn_request_overflow(&error)
+        {
+            self.overflow_retried = true;
+            self.waiting_for_response = false;
+            self.prompt_progress = None;
+            self.messages.push(ChatEntry::System(format!(
+                "The request did not fit the model's context ({} tokens): making room and \
+                 sending it again.",
+                crate::api::context::short(n),
+            )));
+            self.request_next();
+            return;
+        }
         self.auto.failed(&error);
         self.stop_turn();
         self.unqueue_input();
@@ -1646,14 +1823,20 @@ impl App {
         let id = self.request_seq;
         self.last_token_usage = None;
         self.waiting_for_response = true;
+        self.streaming_reply = true;
         self.prompt_progress = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
+        self.loop_guard = crate::loop_guard::LoopGuard::new(
+            self.config.thinking.max_chars,
+            self.config.thinking.loop_guard,
+        );
+        self.inline_think = false;
         let request = self.build_request(self.conversation.to_vec(), None);
         let tx = self.turn_tx();
         let client = ApiClient::new(self.api_client.server().clone());
         while self.turn_tasks.try_join_next().is_some() {}
-        self.turn_tasks.spawn(async move {
+        self.stream_task = Some(self.turn_tasks.spawn(async move {
             let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
             let forward = async {
                 while let Some(event) = stream_rx.recv().await {
@@ -1664,7 +1847,7 @@ impl App {
             if let Err(e) = sent {
                 tx.send(AppEvent::StreamFailed(id, format!("{e:#}")));
             }
-        });
+        }));
     }
 
     pub fn handle_stream_event(&mut self, event: StreamEvent) {
@@ -1680,12 +1863,20 @@ impl App {
                 }
                 self.streaming_buffer.push_str(&text);
                 self.reasoning_buffer.push_str(&text);
+                if let Some(verdict) = self.loop_guard.feed(&text) {
+                    self.cut_thinking(verdict);
+                }
             }
             StreamEvent::Token(text) => {
                 self.waiting_for_response = false;
                 self.streaming_token_count += 1;
                 self.close_reasoning();
                 self.streaming_buffer.push_str(&text);
+                if self.inline_thinking(&text)
+                    && let Some(verdict) = self.loop_guard.feed(&text)
+                {
+                    self.cut_thinking(verdict);
+                }
             }
             StreamEvent::ToolCallDelta(delta) => {
                 self.waiting_for_response = false;
@@ -1731,13 +1922,16 @@ impl App {
                 self.last_token_usage = Some(usage);
             }
             StreamEvent::Done => {
+                self.loop_cuts = 0;
                 self.finalize_response();
             }
         }
     }
 
-    fn finalize_response(&mut self) {
+    pub(crate) fn finalize_response(&mut self) {
         self.waiting_for_response = false;
+        self.streaming_reply = false;
+        self.events.quick = None; // the first reply to an event is over
         self.served_revision = Some(self.context_revision);
         // Reset thinking state in case stream ended mid-think
         self.in_thinking = false;
@@ -1774,51 +1968,7 @@ impl App {
         let mut reply_reasoning: Option<String> = None;
         if !self.streaming_buffer.is_empty() {
             let text = std::mem::take(&mut self.streaming_buffer);
-
-            // Parse think tags and split into Thinking + Assistant entries
-            let mut remaining = text.as_str();
-            let mut assistant_content = String::new();
-
-            while !remaining.is_empty() {
-                if let Some(think_start) = remaining.find("<think>") {
-                    // Content before <think> is assistant text
-                    let before = &remaining[..think_start];
-                    if !before.trim().is_empty() {
-                        assistant_content.push_str(before);
-                    }
-
-                    remaining = &remaining[think_start + "<think>".len()..];
-
-                    if let Some(think_end) = remaining.find("</think>") {
-                        let thinking = &remaining[..think_end];
-                        if !thinking.trim().is_empty() {
-                            self.messages.push(ChatEntry::Thinking {
-                                content: trim_message(thinking).to_string(),
-                                collapsed: false,
-                            });
-                        }
-                        remaining = &remaining[think_end + "</think>".len()..];
-                    } else {
-                        // Unclosed think tag — treat rest as thinking
-                        if !remaining.trim().is_empty() {
-                            self.messages.push(ChatEntry::Thinking {
-                                content: trim_message(remaining).to_string(),
-                                collapsed: false,
-                            });
-                        }
-                        remaining = "";
-                    }
-                } else {
-                    assistant_content.push_str(remaining);
-                    remaining = "";
-                }
-            }
-
-            if !assistant_content.trim().is_empty() {
-                self.messages.push(ChatEntry::Assistant(
-                    trim_message(&assistant_content).to_string(),
-                ));
-            }
+            let assistant_content = self.show_streamed(&text);
 
             // Reasoning that arrived in its own field (strata, llama.cpp) goes
             // back in `reasoning_content`; inline <think> text stays in the
@@ -1832,21 +1982,80 @@ impl App {
             };
             reply_content = Some(content);
             reply_reasoning = (!reasoning.is_empty()).then_some(reasoning);
+            self.archive_reply(archived);
+        }
+        self.finish_reply(reply_content, reply_reasoning);
+    }
 
-            // Archive assistant turn
-            if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
-                let final_text = archived;
-                if !final_text.trim().is_empty() {
-                    let svc = svc.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = svc.archive_turn(sid, "assistant", final_text).await {
-                            eprintln!("[memory] archive assistant turn: {e}");
-                        }
-                    });
+    /// Show a streamed reply: its `<think>` parts as thinking, the rest as
+    /// the answer. Returns the answer.
+    pub(crate) fn show_streamed(&mut self, text: &str) -> String {
+        let mut remaining = text;
+        let mut assistant_content = String::new();
+
+        while !remaining.is_empty() {
+            if let Some(think_start) = remaining.find("<think>") {
+                // Content before <think> is assistant text
+                let before = &remaining[..think_start];
+                if !before.trim().is_empty() {
+                    assistant_content.push_str(before);
                 }
+
+                remaining = &remaining[think_start + "<think>".len()..];
+
+                if let Some(think_end) = remaining.find("</think>") {
+                    let thinking = &remaining[..think_end];
+                    if !thinking.trim().is_empty() {
+                        self.messages.push(ChatEntry::Thinking {
+                            content: trim_message(thinking).to_string(),
+                            collapsed: false,
+                        });
+                    }
+                    remaining = &remaining[think_end + "</think>".len()..];
+                } else {
+                    // Unclosed think tag — treat rest as thinking
+                    if !remaining.trim().is_empty() {
+                        self.messages.push(ChatEntry::Thinking {
+                            content: trim_message(remaining).to_string(),
+                            collapsed: false,
+                        });
+                    }
+                    remaining = "";
+                }
+            } else {
+                assistant_content.push_str(remaining);
+                remaining = "";
             }
         }
 
+        if !assistant_content.trim().is_empty() {
+            self.messages.push(ChatEntry::Assistant(
+                trim_message(&assistant_content).to_string(),
+            ));
+        }
+        assistant_content
+    }
+
+    /// Archive the text of a reply in the memory DB.
+    fn archive_reply(&mut self, archived: String) {
+        if let (Some(svc), Some(sid)) = (&self.memory, self.memory_session_id) {
+            let final_text = archived;
+            if !final_text.trim().is_empty() {
+                let svc = svc.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = svc.archive_turn(sid, "assistant", final_text).await {
+                        let _ = tx.send(crate::event::AppEvent::Error(format!(
+                            "memory: archiving the reply failed: {e}"
+                        )));
+                    }
+                });
+            }
+        }
+    }
+
+    /// The rest of a reply: into the conversation, then its tool calls.
+    fn finish_reply(&mut self, reply_content: Option<String>, reply_reasoning: Option<String>) {
         // One assistant message per reply: text, reasoning and tool calls.
         let tool_calls: Vec<ToolCall> = if self.assembling_tool_calls.is_empty() {
             Vec::new()
@@ -1876,6 +2085,7 @@ impl App {
         // The usage of this reply covers the conversation up to here.
         self.usage_conv_len = self.conversation.len();
         self.compacted_since_reply = false;
+        self.overflow_retried = false;
 
         self.turn_busy = !tool_calls.is_empty();
         let waits = |t: &&ToolCall| t.function.name == crate::autonomy::NEXT_CYCLE;
@@ -1991,6 +2201,14 @@ impl App {
                     }
                 };
                 let inner_tool = args.tool.clone();
+                if inner_tool == "subagent" && !self.subagents_on() {
+                    tx.send(AppEvent::ToolResult {
+                        tool_call_id: call_id,
+                        result: self.subagents_off_message(),
+                        success: false,
+                    });
+                    return;
+                }
                 let inner_args_str = args.arguments.to_string();
                 let label = args.label.clone();
                 let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2030,6 +2248,14 @@ impl App {
                         crate::tools::policy::display(&inner_tool, &inner_args_str)
                     ),
                     success: true,
+                });
+                return;
+            }
+            "subagent" if !self.subagents_on() => {
+                tx.send(AppEvent::ToolResult {
+                    tool_call_id: call_id,
+                    result: self.subagents_off_message(),
+                    success: false,
                 });
                 return;
             }
@@ -2182,7 +2408,7 @@ impl App {
             // Cancelling drops the run future; child processes are killed
             // with it (kill_on_drop).
             let (result, success) = tokio::select! {
-                r = crate::tools::exec::run(&tool_name, &arguments, &env, live) => r,
+                r = crate::tools::exec::run_background(&tool_name, &arguments, &env, live) => r,
                 _ = abort_rx => return, // cancelled: already recorded
             };
             let _ = forward.await;
@@ -2280,8 +2506,11 @@ impl App {
                     }
                     _ => self.messages.push(ChatEntry::SubagentThinking {
                         index,
-                        content: text,
+                        content: text.clone(),
                     }),
+                }
+                if let Some(verdict) = self.subagent_states[index].guard.feed(&text) {
+                    self.cut_subagent_thinking(index, verdict);
                 }
             }
             StreamEvent::Token(text) => {
@@ -2336,6 +2565,7 @@ impl App {
             }
             StreamEvent::Usage(_) => {}
             StreamEvent::Done => {
+                self.subagent_states[index].cuts = 0;
                 self.finalize_subagent(index);
             }
         }
@@ -2561,12 +2791,18 @@ impl App {
     }
 
     #[cfg(not(tarpaulin_include))]
-    fn start_subagent_streaming(&mut self, index: usize) {
+    pub(crate) fn start_subagent_streaming(&mut self, index: usize) {
         self.preempt_maintenance();
         let tool_defs = self.catalog(Scope::Subagent).request_tools();
         let state = &mut self.subagent_states[index];
         state.set_phase(crate::subagent::Phase::Waiting);
         state.think_chars = 0;
+        state.guard = crate::loop_guard::LoopGuard::new(
+            self.config.thinking.max_chars,
+            self.config.thinking.loop_guard,
+        );
+        state.request += 1;
+        let number = state.request;
         let state = &self.subagent_states[index];
 
         let request = ChatRequest {
@@ -2589,21 +2825,27 @@ impl App {
 
         let tx = self.turn_tx();
         let client = ApiClient::new(self.api_client.server().clone());
-        self.turn_tasks.spawn(async move {
+        let task = self.turn_tasks.spawn(async move {
             let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
             let forward = async {
                 while let Some(event) = stream_rx.recv().await {
-                    tx.send(AppEvent::SubagentStream { index, event });
+                    tx.send(AppEvent::SubagentStream {
+                        index,
+                        request: number,
+                        event,
+                    });
                 }
             };
             let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
             if let Err(e) = sent {
                 tx.send(AppEvent::SubagentFailed {
                     index,
+                    request: number,
                     error: format!("{e:#}"),
                 });
             }
         });
+        self.subagent_states[index].task = Some(task);
     }
 
     /// Ask the user now, or after the prompts already waiting.
@@ -2899,6 +3141,115 @@ mod app_tests {
         let config = AppConfig::default();
         let mcp_config = McpConfig::default();
         App::new(config, mcp_config, tx, None).unwrap()
+    }
+
+    // --- subagents on a server that runs one request at a time ---
+
+    fn subagent_def(app: &App) -> Option<ToolDefinition> {
+        app.all_tool_definitions()
+            .into_iter()
+            .find(|d| d.function.name == "subagent")
+            .or_else(|| {
+                // deferred: listed by name; the full definition is in the catalog
+                app.tool_definitions_for(Scope::Main)
+                    .into_iter()
+                    .find(|d| d.function.name == "subagent")
+            })
+    }
+
+    /// The text a tool call gets back, run as the main chat runs it.
+    fn call_result(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<AppEvent>,
+        name: &str,
+        args: &str,
+    ) -> String {
+        let tc = ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        };
+        app.pending_tool_calls.push(tc.clone());
+        app.execute_tool_call(tc);
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::Turn { event, .. } = ev
+                && let AppEvent::ToolResult {
+                    result, success, ..
+                } = *event
+            {
+                assert!(!success);
+                return result;
+            }
+        }
+        panic!("no tool result")
+    }
+
+    #[test]
+    fn one_slot_servers_get_no_subagents_but_claude_and_codex_if_connected() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        // Unknown, or several slots: as before.
+        assert!(app.subagents_on() && app.subagents_note().is_none());
+        app.server_slots = Some(4);
+        assert!(app.subagents_on());
+        assert!(
+            subagent_def(&app)
+                .unwrap()
+                .function
+                .description
+                .starts_with("Spawn")
+        );
+
+        // One slot, nobody to delegate to: no subagent tool at all.
+        app.server_slots = Some(1);
+        assert!(!app.subagents_on());
+        assert!(subagent_def(&app).is_none());
+        assert!(app.subagents_note().unwrap().contains("not connected"));
+        let said = call_result(
+            &mut app,
+            &mut rx,
+            "subagent",
+            r#"{"agents":[{"prompt":"x"}]}"#,
+        );
+        assert!(
+            said.contains("one request at a time") && said.ends_with("one step at a time."),
+            "{said}"
+        );
+        assert!(app.subagent_states.is_empty() && app.subagents_pending == 0);
+
+        // agents-mcp connected: the tool stays, pointing there, to run in the background.
+        for t in ["claude_task", "codex_task", "agents_status"] {
+            app.mcp_tool_map
+                .insert(format!("mcp_agents_{t}"), ("agents".into(), t.into()));
+        }
+        let d = subagent_def(&app).unwrap().function.description;
+        assert!(
+            d.contains("Claude Code (`mcp_agents_claude_task`) or Codex (`mcp_agents_codex_task`)"),
+            "{d}"
+        );
+        assert!(
+            d.contains("call `mcp_agents_agents_status` first") && d.contains("bg_run"),
+            "{d}"
+        );
+        assert!(app.subagents_note().unwrap().contains("Claude Code"));
+        let said = call_result(
+            &mut app,
+            &mut rx,
+            "bg_run",
+            r#"{"label":"a","tool":"subagent","arguments":{"agents":[{"prompt":"x"}]}}"#,
+        );
+        assert_eq!(said, d);
+        assert!(app.bg_tasks.summary().is_empty(), "nothing started");
+
+        // The setting wins over what the server says.
+        app.config.tools.subagents = "on".into();
+        assert!(app.subagents_on());
+        app.server_slots = Some(4);
+        app.config.tools.subagents = "off".into();
+        assert!(!app.subagents_on() && app.subagents_note().unwrap().contains("= \"off\""));
     }
 
     // --- submit_message ---

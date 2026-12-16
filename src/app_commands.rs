@@ -37,6 +37,11 @@ const COMMANDS: &[Command] = &[
     c("/context", "[summary|log]", "what fills the context window"),
     c("/compact", "[focus]", "summarise older messages now"),
     c(
+        "/history",
+        "",
+        "what is kept: screen, saved chat, transcript log",
+    ),
+    c(
         "/btw",
         "<question>",
         "side question; answered below, not kept",
@@ -54,9 +59,18 @@ const COMMANDS: &[Command] = &[
         "[run NAME|pause|resume]",
         "scheduled messages (SCHEDULE.md)",
     ),
+    c(
+        "/events",
+        "",
+        "event sources ([[events]]): state and counts",
+    ),
     c("/remember", "<text>", "save a memory"),
     c("/remember-this", "", "save the last reply as a memory"),
-    c("/memory", "[list]", "list memories"),
+    c(
+        "/memory",
+        "[list|organize|export]",
+        "list notes; file them under topics; write them as files",
+    ),
     c("/forget", "<id>", "delete a memory"),
     c("/skills", "", "list skills"),
     c("/tools", "", "list tools"),
@@ -74,10 +88,11 @@ const COMMANDS: &[Command] = &[
     ),
     c("/init", "", "write an AGENTS.md for this folder"),
     c("/exit", "", "quit"),
+    c("/quit", "", "quit (same as /exit)"),
 ];
 
 /// Not run from a half-typed name, only filled in: the next Enter runs it.
-const CONFIRM: &[&str] = &["/clear", "/exit"];
+const CONFIRM: &[&str] = &["/clear", "/exit", "/quit"];
 
 /// One line of the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +446,12 @@ mod tests {
         type_in(&mut app, "/forg");
         app.press_enter();
         assert_eq!(app.input_buffer, "/forget ");
+        let mut app = self::app();
+        type_in(&mut app, "/qu");
+        app.press_enter();
+        assert!(!app.should_quit && app.input_buffer == "/quit");
+        app.press_enter();
+        assert!(app.should_quit);
     }
 
     #[test]

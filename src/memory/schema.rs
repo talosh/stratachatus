@@ -7,8 +7,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::memory::types::{MemoryError, now};
 
 /// Current schema version this build knows how to produce.
-/// 1: vectors in sqlite-vector-rs virtual tables; 2: in ordinary tables.
-pub const CURRENT_VERSION: i64 = 2;
+/// 1: vectors in sqlite-vector-rs virtual tables; 2: in ordinary tables;
+/// 3: notes are filed in a tree of branches (a table of contents).
+pub const CURRENT_VERSION: i64 = 3;
 
 /// Initialise a fresh DB or migrate an older one.
 ///
@@ -46,7 +47,10 @@ pub fn init(conn: &mut Connection) -> Result<i64, MemoryError> {
             params![now().to_string()],
         )?;
     }
-    apply_v2(&tx)?;
+    if found < 2 {
+        apply_v2(&tx)?;
+    }
+    apply_v3(&tx)?;
     tx.execute(
         "INSERT OR REPLACE INTO meta(k, v) VALUES('schema_version', ?)",
         params![CURRENT_VERSION.to_string()],
@@ -94,6 +98,62 @@ fn apply_v2(tx: &rusqlite::Transaction) -> Result<(), MemoryError> {
              model  TEXT NOT NULL,
              vector BLOB NOT NULL
          );",
+    )?;
+    Ok(())
+}
+
+/// The table of contents. Each note is filed under one branch; branches nest.
+/// Existing notes go under a branch per kind, with their ids unchanged. A
+/// trigger files a note inserted without a branch (extraction, `/remember`)
+/// there too, so no insert path has to know about the tree.
+fn apply_v3(tx: &rusqlite::Transaction) -> Result<(), MemoryError> {
+    tx.execute_batch(
+        "
+        CREATE TABLE branches (
+            id         INTEGER PRIMARY KEY,
+            parent_id  INTEGER REFERENCES branches(id),
+            slug       TEXT NOT NULL,
+            title      TEXT NOT NULL,
+            summary    TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX branches_slug_ix ON branches(COALESCE(parent_id, 0), slug);
+
+        ALTER TABLE memories ADD COLUMN branch_id INTEGER REFERENCES branches(id);
+        ALTER TABLE memories ADD COLUMN title TEXT;
+        CREATE INDEX memories_branch_ix ON memories(branch_id);
+
+        -- The text index follows the text only. Triggers run newest first, so
+        -- an update of another column made by memories_branch would otherwise
+        -- reach the index before the insert did.
+        DROP TRIGGER memories_au;
+        CREATE TRIGGER memories_au AFTER UPDATE OF content ON memories BEGIN
+            INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES ('delete', old.id, old.content);
+            INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
+        END;
+
+        CREATE TRIGGER memories_branch AFTER INSERT ON memories
+        WHEN new.branch_id IS NULL BEGIN
+            UPDATE memories SET branch_id =
+                (SELECT id FROM branches WHERE parent_id IS NULL AND slug = new.kind)
+            WHERE id = new.id;
+        END;
+    ",
+    )?;
+    let ts = now();
+    for (slug, title, summary) in crate::memory::tree::ROOTS {
+        tx.execute(
+            "INSERT INTO branches(parent_id, slug, title, summary, created_at)
+             VALUES (NULL, ?, ?, ?, ?)",
+            params![slug, title, summary, ts],
+        )?;
+    }
+    tx.execute(
+        "UPDATE memories SET branch_id =
+            (SELECT id FROM branches WHERE parent_id IS NULL AND slug = memories.kind)
+         WHERE branch_id IS NULL",
+        [],
     )?;
     Ok(())
 }

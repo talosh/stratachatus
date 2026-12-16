@@ -58,6 +58,18 @@ impl ApiClient {
         Ok(req.send().await?.error_for_status()?.json().await?)
     }
 
+    /// How many requests the server runs at once, from /props `total_slots`
+    /// (llama.cpp, strata). None: not reported, or no answer within 3 s.
+    pub async fn total_slots(&self) -> Option<u32> {
+        let root = crate::api::context::server_root(self.server.url.trim_end_matches('/'));
+        let url = format!("{root}/props");
+        let v = tokio::time::timeout(std::time::Duration::from_secs(3), self.get_json(&url))
+            .await
+            .ok()?
+            .ok()?;
+        crate::api::context::slots_from_props(&v)
+    }
+
     /// Context window for `model`, with the endpoint it came from:
     /// `/models` first, then llama.cpp's `/props`. None if neither says.
     #[cfg(not(tarpaulin_include))]
@@ -129,8 +141,19 @@ impl ApiClient {
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
+        if !summary && seamless_on() {
+            req = req.header(SEAMLESS_HEADER, "1");
+        }
         let sent = std::time::Instant::now();
         let response = req.send().await.context("failed to connect to server")?;
+        if !summary
+            && let Some(h) = response
+                .headers()
+                .get(SEAMLESS_HEADER)
+                .and_then(|v| v.to_str().ok())
+        {
+            *LAST_SEAMLESS.lock().unwrap() = Some(h.to_string());
+        }
 
         if !response.status().is_success() {
             let status = response.status();
@@ -291,6 +314,48 @@ impl SseReader {
 
 /// The body sent to `url`: the request, `return_progress` for streaming,
 /// and `extra` fields, the last two only where unknown fields are accepted.
+/// Strata's seamless compaction: a strata server that reports `"seamless"` in /health compacts the conversation in the
+/// background when the request carries this header, and sends the compacted form to the model; other servers ignore
+/// it. `CHATUS_SEAMLESS=0` leaves it out. Summary requests never carry it.
+pub const SEAMLESS_HEADER: &str = "X-Strata-Seamless";
+
+static SERVER_SEAMLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_SEAMLESS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The header goes out only to a server whose /health says it compacts (`"seamless": "opt-in"` or `"all"`),
+/// and not with `CHATUS_SEAMLESS=0`.
+pub fn seamless_on() -> bool {
+    SERVER_SEAMLESS.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var("CHATUS_SEAMLESS").map_or(true, |v| v != "0")
+}
+
+/// What the server said about the active server's compaction (from /health), set by the context-limit lookup.
+pub fn set_server_seamless(on: bool) {
+    SERVER_SEAMLESS.store(on, std::sync::atomic::Ordering::Relaxed);
+    if !on {
+        *LAST_SEAMLESS.lock().unwrap() = None;
+    }
+}
+
+/// The last reply's `X-Strata-Seamless` header ("on", or "compacted; replaced=N; prompt=M", plus "job=..."), for /usage.
+pub fn last_seamless() -> Option<String> {
+    LAST_SEAMLESS.lock().unwrap().clone()
+}
+
+/// Does the server at `url` (an OpenAI base URL) compact opted-in conversations in the background?
+#[cfg(not(tarpaulin_include))]
+pub async fn probe_seamless(client: &ApiClient) -> bool {
+    let root =
+        crate::api::context::server_root(client.server().url.trim_end_matches('/')).to_string();
+    match client.get_json(&format!("{root}/health")).await {
+        Ok(v) => matches!(
+            v.get("seamless").and_then(|s| s.as_str()),
+            Some("opt-in") | Some("all")
+        ),
+        Err(_) => false,
+    }
+}
+
 fn full_body(
     url: &str,
     request: &ChatRequest,

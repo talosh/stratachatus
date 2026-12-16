@@ -58,8 +58,7 @@ pub fn spawn(job: &Job, project: &Path) -> Result<PathBuf> {
         .append(true)
         .open(&log)
         .with_context(|| log.display().to_string())?;
-    let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = std::process::Command::new(own_exe()?);
     cmd.args(job.args())
         .current_dir(project)
         .stdin(std::process::Stdio::null())
@@ -78,6 +77,23 @@ pub fn spawn(job: &Job, project: &Path) -> Result<PathBuf> {
     }
     cmd.spawn()?;
     Ok(log)
+}
+
+/// This program, to run again. After an install replaced the binary while
+/// this chatus ran, Linux names the old one "<path> (deleted)": the new
+/// binary at <path> is used then, else `chatus` from PATH.
+fn own_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    if exe.exists() {
+        return Ok(exe);
+    }
+    Ok(replaced(&exe).unwrap_or_else(|| PathBuf::from("chatus")))
+}
+
+/// "<path> (deleted)" → <path>, when a file is there now.
+fn replaced(exe: &Path) -> Option<PathBuf> {
+    let path = PathBuf::from(exe.to_str()?.strip_suffix(" (deleted)")?);
+    path.exists().then_some(path)
 }
 
 fn stamp() -> String {
@@ -134,6 +150,17 @@ pub async fn run(job: Job, config: &AppConfig, project: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binary_replaced_while_running_is_found_at_its_path() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("chatus");
+        let gone = PathBuf::from(format!("{} (deleted)", bin.display()));
+        assert_eq!(replaced(&gone), None, "nothing installed there yet");
+        std::fs::write(&bin, "").unwrap();
+        assert_eq!(replaced(&gone), Some(bin.clone()));
+        assert_eq!(replaced(&bin), None);
+    }
 
     #[test]
     fn job_round_trips_through_arguments() {

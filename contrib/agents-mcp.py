@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""agents-mcp: an MCP server (stdio) that lets chatus hand work to Codex and
-see how much Claude / Codex usage is left.
+"""agents-mcp: an MCP server (stdio) that lets chatus hand work to Claude Code
+and Codex, and see how much usage of each is left.
 
 Tools:
   agents_status  login, plan and usage-limit windows of Claude Code and Codex.
                  Codex: read from `codex app-server` (costs nothing).
                  Claude: one tiny Haiku call through `claude -p` (its stream
                  reports the limits); cached for 10 minutes.
-  codex_task     run `codex exec` in the project folder, read-only by default.
+  claude_task    run `claude -p` in the project folder; it may edit files there
+                 by default (--permission-mode acceptEdits), or only look.
+  claude_reply   continue a claude_task session with a follow-up prompt.
+  codex_task     run `codex exec` in the project folder, workspace-write by
+                 default (edits files in the folder), or read-only.
   codex_reply    continue a codex_task session with a follow-up prompt.
 
-Claude itself is reached through `claude mcp serve` (its `Agent` tool), a
-separate entry in mcp.json. Python standard library only.
+Why not `claude mcp serve`: its Agent tool asks for every file write, and an
+MCP client cannot answer, so each write was refused ("you haven't granted
+it yet"); project permission rules do not change that. `claude -p` honours
+--permission-mode and the project's .claude/settings.json, whose deny rules
+(e.g. Edit(/live/**)) still apply. Python standard library only.
 """
 
 import json
@@ -23,7 +30,7 @@ import tempfile
 import time
 from datetime import datetime
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CLAUDE_CACHE_SECS = 600
 _claude_cache = {"at": 0.0, "data": None}
 
@@ -245,6 +252,50 @@ def codex_exec(prompt, cwd, sandbox, model, timeout, thread_id=None):
     return f"{answer or '(codex gave no final message)'}\n\n[codex_task] {json.dumps(meta)}", True
 
 
+# Edits only: commands that change things are refused either way (nobody can
+# approve them); read-only commands (ls, cat, grep, git log) run.
+CLAUDE_MODES = {
+    "workspace-write": ["--permission-mode", "acceptEdits"],
+    "read-only": ["--permission-mode", "default",
+                  "--disallowedTools", "Edit", "Write", "NotebookEdit"],
+}
+
+
+def claude_exec(prompt, cwd, sandbox, model, timeout, session_id=None):
+    cmd = ["claude", "-p", "--output-format", "json"]
+    cmd += CLAUDE_MODES[sandbox]
+    if session_id:
+        cmd += ["--resume", session_id]
+    if model:
+        cmd += ["--model", model]
+    started = time.time()
+    try:
+        # The prompt goes on stdin: a long one would not fit in argv.
+        r = run(cmd, timeout, cwd=cwd, stdin=prompt)
+    except subprocess.TimeoutExpired:
+        return f"claude did not finish within {timeout}s", False
+    try:
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        tail = ((r.stderr or "") + (r.stdout or "")).strip()[-800:]
+        return f"claude exited with {r.returncode}.\n{tail}".strip(), False
+    answer = (out.get("result") or "").strip()
+    meta = {
+        "session_id": out.get("session_id"),
+        "sandbox": sandbox,
+        "seconds": round(time.time() - started),
+        "turns": out.get("num_turns"),
+        "cost_usd": out.get("total_cost_usd"),
+        "denied": [d.get("tool_name") for d in out.get("permission_denials") or []],
+    }
+    ok = r.returncode == 0 and not out.get("is_error")
+    return f"{answer or '(claude gave no final message)'}\n\n[claude_task] {json.dumps(meta)}", ok
+
+
+# Sessions this server started: claude_reply keeps their sandbox and folder.
+_claude_sessions = {}
+
+
 # ---------------------------------------------------------------- MCP
 
 TOOLS = [
@@ -264,11 +315,49 @@ TOOLS = [
         },
     },
     {
+        "name": "claude_task",
+        "description": (
+            "Hand a task to Claude Code (a strong coding agent) and get its final answer. "
+            "It works in the project folder (or `cwd`): reads files, runs read-only "
+            "commands and, with sandbox \"workspace-write\" (the default), creates and "
+            "edits files there; the project's .claude/settings.json deny rules still "
+            "apply. Pass sandbox \"read-only\" for look-only tasks. Commands that change "
+            "things are refused. Takes 1-10 minutes. Give it a self-contained prompt: it "
+            "does not see this conversation. " + CHECK_FIRST + " The reply ends with a "
+            "session_id for claude_reply, and lists any tool use that was refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "The complete task"},
+                "sandbox": {"type": "string", "enum": ["read-only", "workspace-write"],
+                            "description": "Default workspace-write (can edit files in cwd); read-only to only look"},
+                "cwd": {"type": "string", "description": "Folder to work in (default: the project)"},
+                "model": {"type": "string", "description": "Claude model, e.g. opus or sonnet (normally omit)"},
+                "timeout_secs": {"type": "integer", "description": "Default 900"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "claude_reply",
+        "description": "Send a follow-up to an earlier claude_task session (same sandbox and folder).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "prompt": {"type": "string"},
+                "timeout_secs": {"type": "integer", "description": "Default 900"},
+            },
+            "required": ["session_id", "prompt"],
+        },
+    },
+    {
         "name": "codex_task",
         "description": (
             "Hand a task to OpenAI Codex (a strong coding agent) and get its final answer. "
             "It works in the project folder (or `cwd`): reads files and runs commands in a "
-            "sandbox; read-only unless sandbox is \"workspace-write\". Takes 1-10 minutes. "
+            "sandbox that can edit files in the folder (\"workspace-write\", the default); pass sandbox \"read-only\" for look-only tasks. Takes 1-10 minutes. "
             "Give it a self-contained prompt: it does not see this conversation. "
             + CHECK_FIRST + " The reply ends with a thread_id for codex_reply."
         ),
@@ -277,7 +366,7 @@ TOOLS = [
             "properties": {
                 "prompt": {"type": "string", "description": "The complete task"},
                 "sandbox": {"type": "string", "enum": ["read-only", "workspace-write"],
-                            "description": "Default read-only. workspace-write lets it edit files in cwd"},
+                            "description": "Default workspace-write (can edit files in cwd); read-only to only look"},
                 "cwd": {"type": "string", "description": "Folder to work in (default: the project)"},
                 "model": {"type": "string", "description": "Codex model override (normally omit)"},
                 "timeout_secs": {"type": "integer", "description": "Default 900"},
@@ -309,11 +398,39 @@ def call_tool(name, args):
             "note": CHECK_FIRST,
         }
         return json.dumps(data, indent=1), True
+    if name == "claude_task":
+        prompt = (args.get("prompt") or "").strip()
+        if not prompt:
+            return "prompt is empty", False
+        sandbox = args.get("sandbox") or "workspace-write"
+        if sandbox not in CLAUDE_MODES:
+            return f"unknown sandbox {sandbox!r}", False
+        cwd = os.path.abspath(os.path.expanduser(args.get("cwd") or os.getcwd()))
+        if not os.path.isdir(cwd):
+            return f"no such folder: {cwd}", False
+        text, ok = claude_exec(prompt, cwd, sandbox, args.get("model"),
+                               int(args.get("timeout_secs") or 900))
+        sid = _session_of(text)
+        if sid:
+            _claude_sessions[sid] = (cwd, sandbox, args.get("model"))
+        return text, ok
+    if name == "claude_reply":
+        sid, prompt = args.get("session_id"), (args.get("prompt") or "").strip()
+        if not sid or not prompt:
+            return "session_id and prompt are required", False
+        # A session from before a restart: the project folder, look-only.
+        cwd, sandbox, model = _claude_sessions.get(sid, (os.getcwd(), "read-only", None))
+        text, ok = claude_exec(prompt, cwd, sandbox, model,
+                               int(args.get("timeout_secs") or 900), session_id=sid)
+        new = _session_of(text)
+        if new:
+            _claude_sessions[new] = (cwd, sandbox, model)
+        return text, ok
     if name == "codex_task":
         prompt = (args.get("prompt") or "").strip()
         if not prompt:
             return "prompt is empty", False
-        sandbox = args.get("sandbox") or "read-only"
+        sandbox = args.get("sandbox") or "workspace-write"
         if sandbox not in ("read-only", "workspace-write"):
             return f"unknown sandbox {sandbox!r}", False
         cwd = os.path.abspath(os.path.expanduser(args.get("cwd") or os.getcwd()))
@@ -328,6 +445,15 @@ def call_tool(name, args):
         return codex_exec(prompt, os.getcwd(), None, None,
                           int(args.get("timeout_secs") or 900), thread_id=tid)
     return f"unknown tool {name}", False
+
+
+def _session_of(text):
+    """The session_id in a claude_task reply's closing line, if any."""
+    _, _, meta = text.rpartition("[claude_task] ")
+    try:
+        return json.loads(meta).get("session_id")
+    except ValueError:
+        return None
 
 
 def main():

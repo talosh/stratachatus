@@ -32,16 +32,30 @@ pub type UnattendedPolicy = Arc<dyn Fn(&str, &str) -> Decision + Send + Sync>;
 
 impl App {
     /// Every tool definition for `scope`, in a stable order.
-    fn tool_definitions_for(&self, scope: Scope) -> Vec<ToolDefinition> {
+    pub(crate) fn tool_definitions_for(&self, scope: Scope) -> Vec<ToolDefinition> {
         let mut defs = self.tool_registry.definitions();
         defs.extend(crate::web::definitions());
         let mut mcp = self.mcp_tool_defs.clone();
         mcp.sort_by(|a, b| a.function.name.cmp(&b.function.name));
         defs.extend(mcp);
         defs.extend(self.todo_tool_definitions());
-        defs.push(crate::subagent::tool_definition());
-        if scope == Scope::Main && self.auto_entry().is_some() {
-            defs.push(crate::autonomy::tool_definition());
+        let mut subagent = crate::subagent::tool_definition();
+        if self.subagents_on() {
+            defs.push(subagent);
+        } else if self.delegates().is_some() {
+            // Kept in the list (deferred by default, so the prompt prefix does
+            // not change), but saying where to take the work instead.
+            subagent.function.description = self.subagents_off_message();
+            defs.push(subagent);
+        }
+        if self.memory.is_some() {
+            defs.push(crate::memory::tool::definition());
+        }
+        // Only when the loop's entry lets the model wait (`wait:`).
+        if scope == Scope::Main
+            && let Some(most) = self.auto_entry().and_then(|e| e.wait)
+        {
+            defs.push(crate::autonomy::tool_definition(most));
         }
         let excluded: &[&str] = match scope {
             Scope::Main => &[],
@@ -59,6 +73,97 @@ impl App {
         defs
     }
 
+    /// Whether the model gets the `subagent` tool. On a server that runs
+    /// one request at a time, agents take turns and each turn re-reads its
+    /// whole prompt (measured on strata: 433k tokens re-read for two agents,
+    /// against ~80k one after the other), and the main chat is read again
+    /// after them. `[tools] subagents` = "auto" (that rule), "on", "off".
+    pub fn subagents_on(&self) -> bool {
+        match self.config.tools.subagents.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => self.server_slots != Some(1),
+        }
+    }
+
+    /// The MCP tool whose exposed name ends with `suffix` (mcp_<server>_<tool>).
+    fn mcp_tool_named(&self, suffix: &str) -> Option<&String> {
+        self.mcp_tool_map
+            .keys()
+            .filter(|n| n.ends_with(suffix))
+            .min()
+    }
+
+    /// Claude Code and Codex task tools (agents-mcp), if connected:
+    /// "Claude Code (`mcp_agents_claude_task`)", ...
+    fn delegates(&self) -> Option<Vec<String>> {
+        let found: Vec<String> = [("_claude_task", "Claude Code"), ("_codex_task", "Codex")]
+            .iter()
+            .filter_map(|(suffix, who)| {
+                self.mcp_tool_named(suffix)
+                    .map(|n| format!("{who} (`{n}`)"))
+            })
+            .collect();
+        (!found.is_empty()).then_some(found)
+    }
+
+    /// What a `subagent` call gets, and what its description says, when they
+    /// are off: delegate to Claude Code or Codex (agents-mcp) if connected
+    /// and their usage allows, else do the work in this chat.
+    pub fn subagents_off_message(&self) -> String {
+        let find = |suffix: &str| self.mcp_tool_named(suffix).map(|n| format!("`{n}`"));
+        let why = if self.config.tools.subagents == "off" {
+            "Subagents are off ([tools] subagents = \"off\")."
+        } else {
+            "Subagents are off on this server: it runs one request at a time, so agents \
+             here take turns, each turn re-reads its whole prompt, and this chat waits for \
+             them and is read again afterwards."
+        };
+        let Some(agents) = self.delegates() else {
+            return format!("{why} Do the work in this chat, one step at a time.");
+        };
+        let status = find("_agents_status")
+            .map(|n| {
+                format!(
+                    "call {n} first and pick one with room (below about 80% of its usage windows)"
+                )
+            })
+            .unwrap_or_else(|| "pick one that has usage left".into());
+        format!(
+            "{why} Delegate the work to {} instead: {status}. Start it with bg_run (tool: \
+             that name, arguments: as for the tool), so this chat is not blocked: its result \
+             starts a turn of its own when it is done. They share one server, so one runs at \
+             a time and other calls to it wait meanwhile: check usage before, and start the \
+             next when the result is in. Each runs in \
+             the project folder and does not see this conversation or SYSTEM.md, so give it \
+             a self-contained prompt with the rules it must keep. If none has room, or the \
+             task is small, do it in this chat, one step at a time.",
+            agents.join(" or ")
+        )
+    }
+
+    /// Said at the start when subagents are off.
+    pub fn subagents_note(&self) -> Option<String> {
+        if self.subagents_on() {
+            return None;
+        }
+        let why = if self.config.tools.subagents == "off" {
+            "Subagents are off ([tools] subagents = \"off\")".to_string()
+        } else {
+            "Subagents are off: this server runs one request at a time (/props total_slots = \
+             1), where agents taking turns re-read their whole prompts ([tools] subagents = \
+             \"on\" turns them on anyway)"
+                .to_string()
+        };
+        Some(match self.delegates() {
+            Some(d) => format!(
+                "{why}. The model is pointed to {} instead, when there is usage left.",
+                d.join(" and ")
+            ),
+            None => format!("{why}. Claude Code and Codex are not connected (agents-mcp)."),
+        })
+    }
+
     pub fn catalog(&self, scope: Scope) -> Catalog {
         let cfg = &self.config.tools;
         Catalog::new(
@@ -71,6 +176,7 @@ impl App {
         ExecEnv {
             mcp_servers: Arc::new(self.mcp_servers.clone()),
             mcp_tool_map: Arc::new(self.mcp_tool_map.clone()),
+            memory: self.memory.clone(),
         }
     }
 
