@@ -232,6 +232,8 @@ pub struct App {
     /// The server's progress in reading the prompt of the request in flight;
     /// shown instead of "Thinking" until the first token.
     pub prompt_progress: Option<crate::api::types::PromptProgress>,
+    /// Seconds the server has held this request to compact the conversation.
+    pub server_wait: Option<u64>,
     /// Last key press or model/tool activity, for idle compaction.
     pub last_activity: std::time::Instant,
     pub streaming_token_count: u32,
@@ -558,6 +560,7 @@ impl App {
             inline_think: false,
             stream_task: None,
             prompt_progress: None,
+            server_wait: None,
             last_activity: std::time::Instant::now(),
             subagent_states: Vec::new(),
             subagents_pending: 0,
@@ -1589,6 +1592,7 @@ impl App {
             self.overflow_retried = true;
             self.waiting_for_response = false;
             self.prompt_progress = None;
+            self.server_wait = None;
             self.messages.push(ChatEntry::System(format!(
                 "The request did not fit the model's context ({} tokens): making room and \
                  sending it again.",
@@ -1826,6 +1830,7 @@ impl App {
         self.waiting_for_response = true;
         self.streaming_reply = true;
         self.prompt_progress = None;
+        self.server_wait = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
         self.loop_guard = crate::loop_guard::LoopGuard::new(
@@ -1905,8 +1910,14 @@ impl App {
                     }
                 }
             }
+            StreamEvent::ServerWait(secs) => {
+                if self.waiting_for_response {
+                    self.server_wait = Some(secs);
+                }
+            }
             StreamEvent::PromptProgress(pp) => {
                 if self.waiting_for_response {
+                    self.server_wait = None;
                     self.prompt_progress = Some(pp);
                 }
             }
@@ -2558,6 +2569,7 @@ impl App {
                     }
                 }
             }
+            StreamEvent::ServerWait(_) => {}
             StreamEvent::PromptProgress(pp) => {
                 let state = &mut self.subagent_states[index];
                 if matches!(state.phase, Phase::Waiting | Phase::Reading(_)) {
