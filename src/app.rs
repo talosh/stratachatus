@@ -673,7 +673,13 @@ impl App {
             return;
         };
         rt.spawn(async move {
-            let (limit, slots) = tokio::join!(client.context_limit(&model), client.total_slots());
+            crate::api::client::set_server_seamless(false);
+            let (limit, slots, seamless) = tokio::join!(
+                client.context_limit(&model),
+                client.total_slots(),
+                crate::api::client::probe_seamless(&client)
+            );
+            crate::api::client::set_server_seamless(seamless);
             let _ = tx.send(AppEvent::ContextLimit {
                 server,
                 model,
@@ -714,6 +720,12 @@ impl App {
             ));
         } else {
             out.push('\n');
+        }
+        if crate::api::client::seamless_on() {
+            out.push_str(&format!(
+                "  Server compaction: on (the server compacts in the background; last reply: {})\n",
+                crate::api::client::last_seamless().unwrap_or_else(|| "none yet".into())
+            ));
         }
         if let Some(ref u) = self.last_token_usage {
             out.push_str(&format!(

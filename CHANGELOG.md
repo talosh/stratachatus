@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.56] - 2026-12-16
+
+### Added
+
+- Seamless compaction on strata servers that have it: when the server's `/health` reports
+  `"seamless"` (`opt-in` or `all`), chat requests carry `X-Strata-Seamless: 1`. The server then
+  writes a working memory of the older messages and reads the compacted conversation into the
+  model in the background, while the conversation goes on, and switches at the next request
+  without a pause. chatus keeps and sends the whole conversation as before; the usage the server
+  reports is the compacted size, so the threshold compaction here stays the safety net. Idle
+  compaction is left to the server. `/usage` shows the server's last report (`compacted;
+  replaced=N; prompt=M`). `CHATUS_SEAMLESS=0` turns it off; other servers are not affected.
+
 ## [0.5.55] - 2026-12-15
 
 ### Added
