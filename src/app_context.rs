@@ -352,9 +352,14 @@ impl App {
     }
 
     pub fn compact_threshold(&self) -> Option<u64> {
-        self.config
-            .context
-            .threshold_tokens(self.context_limit.map(|(n, _)| n))
+        let window = self.context_limit.map(|(n, _)| n);
+        let t = self.config.context.threshold_tokens(window)?;
+        // Whatever is configured, summaries start before a reply stops
+        // fitting: from there on old messages are dropped instead.
+        Some(window.map_or(t, |w| {
+            let fits = w.saturating_sub(reply_room(w) + estimate_margin(w));
+            t.min(fits.saturating_sub(w / 20))
+        }))
     }
 
     fn should_auto_compact(&self) -> bool {
@@ -473,8 +478,6 @@ impl App {
         focus: Option<String>,
         resume: bool,
     ) -> bool {
-        // The summary is made from what is kept: older thoughts go first.
-        self.drop_old_thoughts();
         if reason != CompactReason::Idle {
             self.preempt_maintenance();
         }
@@ -617,7 +620,10 @@ impl App {
         let cap = self.config.context.summary_max_tokens;
         let limit = window.saturating_sub(u64::from(cap) + estimate_margin(window));
         let instruction = request.messages.last().map_or(0, compact::est_tokens);
-        if self.estimate_prompt_tokens() + instruction <= limit {
+        // A summary request carries no seamless header: the server reads all
+        // of it, however small the compacted prompt it last reported was.
+        let whole = compact::est_tokens_all(snapshot) + self.tool_defs_est_tokens();
+        if self.estimate_prompt_tokens().max(whole) + instruction <= limit {
             return false;
         }
         let (messages, _) = compact::fitted_summary_request(
@@ -1112,7 +1118,7 @@ impl App {
     }
 
     /// `[context] keep_thoughts`: all but the most recent thoughts go, whether
-    /// or not their turn has ended.
+    /// or not their turn has ended. Called when a compaction is applied.
     fn drop_old_thoughts(&mut self) -> usize {
         let keep = self.config.context.keep_thoughts;
         if keep == 0 {
@@ -1139,7 +1145,9 @@ impl App {
     /// the next message would drop), not only that of the turns before it.
     pub(crate) fn drop_thinking_upto(&mut self, free: bool, finished: bool) -> usize {
         if self.config.context.keep_thoughts > 0 {
-            return self.drop_old_thoughts();
+            // Leaving out a thought changes the middle of the prompt, and the
+            // server reads again from there: only when it does that anyway.
+            return if free { self.drop_old_thoughts() } else { 0 };
         }
         let mode = self.config.context.keep_thinking.as_str();
         if mode != "turn" && mode != "compact" {
@@ -2430,65 +2438,96 @@ mod tests {
     }
 
     #[test]
-    fn keep_thoughts_leaves_only_the_most_recent_inside_a_running_turn() {
+    fn thoughts_stay_during_a_run_and_the_oldest_go_at_a_compaction() {
+        assert_eq!(AppConfig::default().context.keep_thoughts, 2, "the default");
         for mode in ["all", "turn"] {
-            for keep in [0usize, 1, 2] {
+            for keep in [1usize, 2] {
                 let mut app = app_with(move |c| {
                     c.context.keep_thinking = mode.into();
                     c.context.keep_thoughts = keep;
                 });
                 push(&mut app, "user", 100);
-                let start = app.conversation.len();
                 for step in 1..=6usize {
                     push(&mut app, "assistant", 100);
                     app.conversation.last_mut().unwrap().reasoning_content =
                         Some(format!("thought {step}"));
                     push(&mut app, "tool", 100);
-                    app.drop_settled_thinking();
-                    let left: Vec<String> = app
-                        .conversation
-                        .iter()
-                        .filter_map(|m| m.reasoning_content.clone())
-                        .collect();
-                    let first = if keep == 0 { 1 } else { step.saturating_sub(keep - 1).max(1) };
-                    let want: Vec<String> = (first..=step).map(|n| format!("thought {n}")).collect();
-                    assert_eq!(left, want, "{mode}, keep {keep}, step {step}");
+                    let sent = app.conversation.to_vec();
+                    assert_eq!(app.drop_settled_thinking(), 0);
+                    assert_eq!(app.conversation.to_vec(), sent, "the prompt only grows");
                 }
-                assert_eq!(app.conversation.len(), start + 12, "only thinking is removed");
+                push(&mut app, "user", 100); // a new message is no reason either
+                assert_eq!(app.drop_settled_thinking(), 0);
+                assert_eq!(app.drop_thinking(true), 6 - keep);
+                let left: Vec<String> = app
+                    .conversation
+                    .iter()
+                    .filter_map(|m| m.reasoning_content.clone())
+                    .collect();
+                let want: Vec<String> =
+                    (7 - keep..=6).map(|n| format!("thought {n}")).collect();
+                assert_eq!(left, want, "{mode}, keep {keep}");
             }
         }
     }
 
-    #[test]
-    fn the_latest_thoughts_survive_a_new_message_and_the_rest_go_at_compaction() {
-        assert_eq!(AppConfig::default().context.keep_thoughts, 2, "the default");
+    /// A long run on a seamless server: the server reports the size of its compacted
+    /// prompt, the chat here holds everything.
+    fn app_compacted_by_the_server() -> App {
         let mut app = app_with(|c| {
-            c.context.keep_thinking = "turn".into();
-            c.context.keep_thoughts = 2;
+            c.context.compact_at_tokens = 92_000;
+            c.context.keep_recent_tokens = 8192;
         });
-        let add = |app: &mut App, n: usize| {
-            push(app, "assistant", 100);
-            app.conversation.last_mut().unwrap().reasoning_content = Some(format!("thought {n}"));
-        };
-        let left = |app: &App| -> Vec<String> {
-            app.conversation
-                .iter()
-                .filter_map(|m| m.reasoning_content.clone())
-                .collect()
-        };
-        push(&mut app, "user", 100);
-        for n in 1..=3 {
-            add(&mut app, n);
+        app.context_limit = Some((98_304, "/models"));
+        push(&mut app, "user", 400);
+        for _ in 0..35 {
+            push(&mut app, "assistant", 400);
+            push(&mut app, "tool", 16_000);
         }
-        push(&mut app, "user", 100); // the next cycle
-        app.drop_settled_thinking();
-        assert_eq!(left(&app), ["thought 2", "thought 3"]);
-        add(&mut app, 4);
-        app.drop_thinking(true); // what an applied compaction calls
-        assert_eq!(left(&app), ["thought 3", "thought 4"]);
-        add(&mut app, 5);
-        app.start_compaction(CompactReason::Manual, None, false);
-        assert_eq!(left(&app), ["thought 4", "thought 5"]);
+        assert!(compact::est_tokens_all(&app.conversation) > 130_000);
+        app.context_used = Some((87_500, false));
+        app.usage_conv_len = app.conversation.len();
+        app.served_revision = Some(app.context_revision);
+        app
+    }
+
+    #[test]
+    fn a_threshold_above_the_room_for_a_reply_is_lowered() {
+        let app = app_compacted_by_the_server();
+        let t = app.compact_threshold().unwrap();
+        let fits = 98_304 - reply_room(98_304) - estimate_margin(98_304);
+        assert!(t < fits, "summaries start at {t}, dropping starts at {fits}");
+        // one that leaves room is used as it is
+        let mut app = app_compacted_by_the_server();
+        app.config.context.compact_at_tokens = 60_000;
+        assert_eq!(app.compact_threshold(), Some(60_000));
+    }
+
+    #[tokio::test]
+    async fn near_the_window_a_long_run_is_summarised_not_cut() {
+        let mut app = app_compacted_by_the_server();
+        let before = app.conversation.to_vec();
+        app.request_next();
+        assert_eq!(app.conversation.to_vec(), before, "no tool output was dropped");
+        assert!(app.compaction.is_some(), "a summary was started");
+        app.cancel_compaction();
+    }
+
+    #[test]
+    fn a_summary_request_is_sized_by_what_it_sends() {
+        let app = app_compacted_by_the_server();
+        let mut app = app;
+        app.context_used = Some((60_000, false));
+        let snapshot = compact::complete_prefix(&app.conversation).to_vec();
+        let eligible = app.eligibility();
+        let cut = app.history_cut().unwrap();
+        let replaced: Vec<usize> = (0..cut).filter(|&i| eligible[i]).collect();
+        let mut request = app.summary_chat_request(&snapshot, None, None);
+        assert!(
+            app.fit_summary_request(&mut request, &snapshot, &replaced, cut, None),
+            "it goes out without the seamless header: the server reads all of it"
+        );
+        assert!(compact::est_tokens_all(&request.messages) < 98_304 - 8_192);
     }
 
     #[test]
