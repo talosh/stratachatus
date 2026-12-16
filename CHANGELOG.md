@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.57] - 2026-12-16
+
+### Added
+
+- `[context] keep_thoughts` (default 2): only the thinking of the most recent replies is sent
+  to the model, also between tool calls of a turn that is still running, and older thinking
+  goes before a compaction. While it is on it takes the place of `keep_thinking`; 0 turns it
+  off. The chat and the transcript keep all of it.
+
 ## [0.5.56] - 2026-12-16
 
 ### Added

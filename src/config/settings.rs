@@ -509,6 +509,12 @@ pub struct ContextConfig {
     ///   with every compaction, which changes the prompt anyway, and when
     ///   what the server would read again is at most `thinking_reread_tokens`.
     pub keep_thinking: String,
+    /// Only the thinking of this many most recent replies is sent, also
+    /// inside a turn that is still running (long tool loops). 0: no limit.
+    /// Takes the place of `keep_thinking`: they stay across new messages too.
+    /// 0: off, `keep_thinking` decides. Each step makes the server read again
+    /// from the reply that lost its thinking.
+    pub keep_thoughts: usize,
     /// With "compact": the most the server may read again to drop old thinking
     /// (about 1,100 tokens a second).
     pub thinking_reread_tokens: u64,
@@ -604,6 +610,7 @@ impl Default for ContextConfig {
             summary_max_tokens: 8192,
             summary_thinking: true,
             keep_thinking: "all".into(),
+            keep_thoughts: 2,
             thinking_reread_tokens: 6000,
             warm_after_turn: true,
         }

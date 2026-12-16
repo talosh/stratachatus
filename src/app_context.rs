@@ -473,6 +473,8 @@ impl App {
         focus: Option<String>,
         resume: bool,
     ) -> bool {
+        // The summary is made from what is kept: older thoughts go first.
+        self.drop_old_thoughts();
         if reason != CompactReason::Idle {
             self.preempt_maintenance();
         }
@@ -1109,6 +1111,24 @@ impl App {
         self.drop_thinking(false)
     }
 
+    /// `[context] keep_thoughts`: all but the most recent thoughts go, whether
+    /// or not their turn has ended.
+    fn drop_old_thoughts(&mut self) -> usize {
+        let keep = self.config.context.keep_thoughts;
+        if keep == 0 {
+            return 0;
+        }
+        let oldest_kept = self
+            .conversation
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, m)| m.role == "assistant" && m.reasoning_content.is_some())
+            .nth(keep - 1)
+            .map(|(i, _)| i);
+        oldest_kept.map_or(0, |end| self.drop_thinking_before(end))
+    }
+
     /// `free`: the prompt changes anyway (a compaction was just applied), so
     /// nothing is read again that would not be read now.
     pub(crate) fn drop_thinking(&mut self, free: bool) -> usize {
@@ -1118,6 +1138,9 @@ impl App {
     /// `finished`: the turn has ended, so its own thinking goes too (what
     /// the next message would drop), not only that of the turns before it.
     pub(crate) fn drop_thinking_upto(&mut self, free: bool, finished: bool) -> usize {
+        if self.config.context.keep_thoughts > 0 {
+            return self.drop_old_thoughts();
+        }
         let mode = self.config.context.keep_thinking.as_str();
         if mode != "turn" && mode != "compact" {
             return 0;
@@ -1143,9 +1166,13 @@ impl App {
                 return 0; // it goes with the next compaction
             }
         }
+        self.drop_thinking_before(last_user)
+    }
+
+    fn drop_thinking_before(&mut self, end: usize) -> usize {
         let scale = self.estimate_scale();
         let (mut dropped, mut counted) = (0, 0);
-        for i in 0..last_user {
+        for i in 0..end {
             let m = &self.conversation[i];
             if m.role != "assistant" {
                 continue;
@@ -1276,7 +1303,7 @@ impl App {
     pub fn maybe_settle_thinking(&mut self) {
         let mode = self.config.context.keep_thinking.as_str();
         if !self.config.context.warm_after_turn
-            || (mode != "turn" && mode != "compact")
+            || (mode != "turn" && mode != "compact" && self.config.context.keep_thoughts == 0)
             || !self.idle()
             || self.compaction.is_some()
             || self.warming
@@ -1889,6 +1916,7 @@ mod tests {
     fn app_with(cfg: impl FnOnce(&mut AppConfig)) -> App {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut config = AppConfig::default();
+        config.context.keep_thoughts = 0; // the tests of `keep_thoughts` turn it on
         cfg(&mut config);
         App::new(config, McpConfig::default(), tx, None).unwrap()
     }
@@ -2394,6 +2422,68 @@ mod tests {
         assert!(!estimated && (1_800..=3_400).contains(&left), "{left}");
         assert_eq!(app.drop_settled_thinking(), 0, "nothing left to drop");
         assert_eq!(app.context_revision, revision + 1);
+    }
+
+    #[test]
+    fn keep_thoughts_leaves_only_the_most_recent_inside_a_running_turn() {
+        for mode in ["all", "turn"] {
+            for keep in [0usize, 1, 2] {
+                let mut app = app_with(move |c| {
+                    c.context.keep_thinking = mode.into();
+                    c.context.keep_thoughts = keep;
+                });
+                push(&mut app, "user", 100);
+                let start = app.conversation.len();
+                for step in 1..=6usize {
+                    push(&mut app, "assistant", 100);
+                    app.conversation.last_mut().unwrap().reasoning_content =
+                        Some(format!("thought {step}"));
+                    push(&mut app, "tool", 100);
+                    app.drop_settled_thinking();
+                    let left: Vec<String> = app
+                        .conversation
+                        .iter()
+                        .filter_map(|m| m.reasoning_content.clone())
+                        .collect();
+                    let first = if keep == 0 { 1 } else { step.saturating_sub(keep - 1).max(1) };
+                    let want: Vec<String> = (first..=step).map(|n| format!("thought {n}")).collect();
+                    assert_eq!(left, want, "{mode}, keep {keep}, step {step}");
+                }
+                assert_eq!(app.conversation.len(), start + 12, "only thinking is removed");
+            }
+        }
+    }
+
+    #[test]
+    fn the_latest_thoughts_survive_a_new_message_and_the_rest_go_at_compaction() {
+        assert_eq!(AppConfig::default().context.keep_thoughts, 2, "the default");
+        let mut app = app_with(|c| {
+            c.context.keep_thinking = "turn".into();
+            c.context.keep_thoughts = 2;
+        });
+        let add = |app: &mut App, n: usize| {
+            push(app, "assistant", 100);
+            app.conversation.last_mut().unwrap().reasoning_content = Some(format!("thought {n}"));
+        };
+        let left = |app: &App| -> Vec<String> {
+            app.conversation
+                .iter()
+                .filter_map(|m| m.reasoning_content.clone())
+                .collect()
+        };
+        push(&mut app, "user", 100);
+        for n in 1..=3 {
+            add(&mut app, n);
+        }
+        push(&mut app, "user", 100); // the next cycle
+        app.drop_settled_thinking();
+        assert_eq!(left(&app), ["thought 2", "thought 3"]);
+        add(&mut app, 4);
+        app.drop_thinking(true); // what an applied compaction calls
+        assert_eq!(left(&app), ["thought 3", "thought 4"]);
+        add(&mut app, 5);
+        app.start_compaction(CompactReason::Manual, None, false);
+        assert_eq!(left(&app), ["thought 4", "thought 5"]);
     }
 
     #[test]
