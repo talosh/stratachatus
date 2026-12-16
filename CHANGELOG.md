@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.59] - 2026-12-16
+
+### Fixed
+
+- A `compact_at_tokens` above the room a reply needs (e.g. 92000 in a 98k window) meant no summary
+  was ever made: old tool outputs were dropped instead, and a long run ended with "does not fit".
+  The threshold is now kept below that point.
+- With seamless compaction, a summary request was sized by the server's compacted prompt, though
+  it is sent with the whole history. It is now sized by what it sends.
+- `keep_thoughts` trimmed before every request, which made the server read the conversation again
+  at every step of a tool loop. Older thoughts now go when a compaction is applied.
+
 ## [0.5.58] - 2026-12-16
 
 ### Changed
