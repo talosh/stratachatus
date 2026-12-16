@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.58] - 2026-12-16
+
+### Changed
+
+- With seamless compaction, requests carry `X-Strata-Keep-Thoughts` with `[context] keep_thoughts`,
+  so the strata server leaves out the same thinking as chatus and the number is set in one place.
+
 ## [0.5.57] - 2026-12-16
 
 ### Added
