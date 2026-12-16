@@ -141,6 +141,9 @@ impl ApiClient {
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
+        if !summary && seamless_on() {
+            req = req.header(SEAMLESS_HEADER, "1");
+        }
         let sent = std::time::Instant::now();
         let response = req.send().await.context("failed to connect to server")?;
 
@@ -303,6 +306,14 @@ impl SseReader {
 
 /// The body sent to `url`: the request, `return_progress` for streaming,
 /// and `extra` fields, the last two only where unknown fields are accepted.
+/// ikuri: strata compacts this conversation in the background (its serve/seamless.py) when the request carries this
+/// header; other servers ignore it. `CHATUS_SEAMLESS=0` leaves it out. Summary requests never carry it.
+pub const SEAMLESS_HEADER: &str = "X-Strata-Seamless";
+
+pub fn seamless_on() -> bool {
+    std::env::var("CHATUS_SEAMLESS").map_or(true, |v| v != "0")
+}
+
 fn full_body(
     url: &str,
     request: &ChatRequest,
