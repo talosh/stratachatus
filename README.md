@@ -550,7 +550,7 @@ keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
 summary_max_tokens = 8192    # full summary: half for thinking, ≤1500 words of answer
 summary_thinking = true      # summaries keep the turn's thinking level
-keep_thoughts = 2            # a compaction keeps the thinking of the 2 latest replies; nothing is trimmed between compactions; 0: keep_thinking decides
+keep_thoughts = 2            # the server sends the model the 2 latest thoughts (strata with STRATA_SEAMLESS_PREWARM=1: on every request, else from a compaction on); 0: keep_thinking decides
 keep_thinking = "all"        # "turn": only the current turn's thinking; "compact": see below
 thinking_reread_tokens = 6000  # with "compact": the most the server may read again to drop it
 warm_after_turn = true       # "turn"/"compact": drop a finished turn's thinking at once and have the server read the result while idle
