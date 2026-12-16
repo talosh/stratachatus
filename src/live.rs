@@ -215,9 +215,7 @@ pub async fn feed(server: ServerConfig, request: ChatRequest, start: bool) -> Fe
     if let Some(key) = &server.api_key {
         req = req.bearer_auth(key);
     }
-    if crate::api::client::seamless_on() {
-        req = req.header(crate::api::client::SEAMLESS_HEADER, "1"); // the same compacted view as the chat request
-    }
+    req = crate::api::client::with_seamless(req); // the same compacted view as the chat request
     let t = Instant::now();
     let Ok(r) = req.send().await else {
         return Fed::Busy;
