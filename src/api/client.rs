@@ -146,6 +146,11 @@ impl ApiClient {
         }
         let sent = std::time::Instant::now();
         let response = req.send().await.context("failed to connect to server")?;
+        if !summary
+            && let Some(h) = response.headers().get(SEAMLESS_HEADER).and_then(|v| v.to_str().ok())
+        {
+            *LAST_SEAMLESS.lock().unwrap() = Some(h.to_string());
+        }
 
         if !response.status().is_success() {
             let status = response.status();
@@ -310,8 +315,37 @@ impl SseReader {
 /// header; other servers ignore it. `CHATUS_SEAMLESS=0` leaves it out. Summary requests never carry it.
 pub const SEAMLESS_HEADER: &str = "X-Strata-Seamless";
 
+static SERVER_SEAMLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_SEAMLESS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The header goes out only to a server whose /health says it compacts (`"seamless": "opt-in"` or `"all"`),
+/// and not with `CHATUS_SEAMLESS=0`.
 pub fn seamless_on() -> bool {
-    std::env::var("CHATUS_SEAMLESS").map_or(true, |v| v != "0")
+    SERVER_SEAMLESS.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var("CHATUS_SEAMLESS").map_or(true, |v| v != "0")
+}
+
+/// What the server said about the active server's compaction (from /health), set by the context-limit lookup.
+pub fn set_server_seamless(on: bool) {
+    SERVER_SEAMLESS.store(on, std::sync::atomic::Ordering::Relaxed);
+    if !on {
+        *LAST_SEAMLESS.lock().unwrap() = None;
+    }
+}
+
+/// The last reply's `X-Strata-Seamless` header ("on", or "compacted; replaced=N; prompt=M", plus "job=..."), for /usage.
+pub fn last_seamless() -> Option<String> {
+    LAST_SEAMLESS.lock().unwrap().clone()
+}
+
+/// Does the server at `url` (an OpenAI base URL) compact opted-in conversations in the background?
+#[cfg(not(tarpaulin_include))]
+pub async fn probe_seamless(client: &ApiClient) -> bool {
+    let root = crate::api::context::server_root(client.server().url.trim_end_matches('/')).to_string();
+    match client.get_json(&format!("{root}/health")).await {
+        Ok(v) => matches!(v.get("seamless").and_then(|s| s.as_str()), Some("opt-in") | Some("all")),
+        Err(_) => false,
+    }
 }
 
 fn full_body(

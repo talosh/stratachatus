@@ -1379,6 +1379,11 @@ impl App {
 
     /// Evaluate at event boundaries after queued foreground work was dispatched.
     pub fn maybe_idle_compact(&mut self) {
+        // the server compacts this conversation itself (strata's seamless compaction): idle work is its job; the
+        // threshold compaction before a request stays as the safety net
+        if crate::api::client::seamless_on() {
+            return;
+        }
         if !self.config.context.auto_compact
             || self.compaction.is_some()
             || self.live.talking()
