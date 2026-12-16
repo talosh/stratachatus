@@ -25,6 +25,7 @@ fn tint(theme: &Theme, tint: crate::app::Tint) -> ratatui::style::Color {
         Tint::User => theme.user_text,
         Tint::Thinking => theme.thinking_header,
         Tint::Border => theme.border,
+        Tint::Queued => theme.queued,
     }
 }
 

@@ -137,6 +137,9 @@ pub struct App {
     pub thinking_buffer: String,
     pub in_thinking: bool,
     pub waiting_for_response: bool,
+    /// The model is writing a reply (set when it is asked, cleared when the
+    /// reply is complete or stopped): no tool runs.
+    pub streaming_reply: bool,
     /// The model is working: from a request until a reply without tool calls.
     /// See `busy`.
     pub turn_busy: bool,
@@ -184,6 +187,8 @@ pub struct App {
     pub(crate) legacy_staged: Vec<crate::app_context::Segment>,
     pub(crate) legacy_archive: Vec<crate::app_context::Segment>,
     pub(crate) idle_checked: Option<(u64, u64, u64, usize, Option<u64>, bool)>,
+    /// What `maybe_settle_thinking` last looked at: (request, context revision, conversation generation).
+    pub(crate) settle_checked: Option<(u64, u64, u64)>,
     pub(crate) warm_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) warm_seq: u64,
     /// Context revision of the conversation warm-up in flight.
@@ -266,6 +271,8 @@ pub enum Tint {
     User,
     Thinking,
     Border,
+    /// The blue of messages that wait to be sent, and of events.
+    Queued,
 }
 
 #[derive(Debug, Clone, Hash, serde::Serialize, serde::Deserialize)]
@@ -502,6 +509,7 @@ impl App {
             thinking_buffer: String::new(),
             in_thinking: false,
             waiting_for_response: false,
+            streaming_reply: false,
             turn_busy: false,
             turn: 0,
             turn_tasks: tokio::task::JoinSet::new(),
@@ -530,6 +538,7 @@ impl App {
             legacy_staged: Vec::new(),
             legacy_archive: Vec::new(),
             idle_checked: None,
+            settle_checked: None,
             warm_task: None,
             warm_seq: 0,
             warm_revision: 0,
@@ -580,12 +589,18 @@ impl App {
         if items.is_empty() {
             return None;
         }
+        let paths = svc.paths_of(&items).await;
+        let hint = svc.branch_hint().await;
         let mut s = String::from(
             "<memory>\nNotes recalled from earlier sessions (they may not be relevant to this \
-             message; if two disagree, trust the later date; the memory tool saves new ones \
-             and searches for more):\n",
+             message; if two disagree, trust the later date; the memory tool browses, \
+             searches and saves notes",
         );
-        for it in items {
+        if !hint.is_empty() {
+            s.push_str(&format!("; branches: {hint}"));
+        }
+        s.push_str("):\n");
+        for (it, path) in items.into_iter().zip(paths) {
             let scope = match it.scope {
                 crate::memory::Scope::Global => "global",
                 crate::memory::Scope::Project => "project",
@@ -594,7 +609,13 @@ impl App {
             // Dated, so that of two that disagree the newer one can win.
             let date = chrono::DateTime::from_timestamp(it.date, 0).unwrap_or_default();
             let date = date.with_timezone(&chrono::Local).format("%Y-%m-%d");
-            s.push_str(&format!("- [{scope}/{kind} {date}] {}\n", it.content));
+            match path {
+                Some(p) => s.push_str(&format!(
+                    "- [{p} {scope}#{} {date}] {}\n",
+                    it.id, it.content
+                )),
+                None => s.push_str(&format!("- [{scope}/{kind} {date}] {}\n", it.content)),
+            }
         }
         s.push_str("</memory>\n");
         Some(s)
@@ -1308,7 +1329,7 @@ impl App {
                     match svc.save(content, kind, scope).await {
                         Ok(id) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(save_ack(id, scope, kind)));
+                                tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
@@ -1334,7 +1355,7 @@ impl App {
                     match svc.save(content, kind, scope).await {
                         Ok(id) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(save_ack(id, scope, kind)));
+                                tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
@@ -1346,11 +1367,12 @@ impl App {
                 tokio::spawn(async move {
                     match svc.forget(id, scope).await {
                         Ok(true) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("forgot #{id}")));
+                            let _ =
+                                tx.send(crate::event::AppEvent::Notice(format!("forgot #{id}")));
                         }
                         Ok(false) => {
                             let _ =
-                                tx.send(crate::event::AppEvent::Error(format!("no memory #{id}")));
+                                tx.send(crate::event::AppEvent::Notice(format!("no memory #{id}")));
                         }
                         Err(e) => {
                             let _ = tx.send(crate::event::AppEvent::Error(format!("forget: {e}")));
@@ -1371,10 +1393,10 @@ impl App {
                                     Scope::Global => "global",
                                     Scope::Project => "project",
                                 };
-                                let header = format!("── {label} ({}) ──", ms.len());
-                                let _ = tx.send(crate::event::AppEvent::Error(header));
+                                let header = format!("{label} memory ({} newest)", ms.len());
+                                let _ = tx.send(crate::event::AppEvent::Notice(header));
                                 for m in ms {
-                                    let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                    let _ = tx.send(crate::event::AppEvent::Notice(format!(
                                         "#{} [{}] {}",
                                         m.id,
                                         m.kind.as_str(),
@@ -1388,6 +1410,61 @@ impl App {
                             }
                         }
                     }
+                });
+            }
+            Command::Export => {
+                tokio::spawn(async move {
+                    match svc.export_now().await {
+                        Ok(v) => {
+                            for (dir, files, written) in v {
+                                let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                                    "{}: {files} files, {written} written",
+                                    dir.display()
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(crate::event::AppEvent::Error(format!("export: {e}")));
+                        }
+                    }
+                });
+            }
+            Command::Organize => {
+                let api = self.api_client.clone();
+                let model = self.active_model.clone();
+                let _ = tx.send(crate::event::AppEvent::Notice(
+                    "Filing notes under topic branches (the model is asked in batches; \
+                     this can take a few minutes)."
+                        .into(),
+                ));
+                tokio::spawn(async move {
+                    let (mut notes, mut branches) = (0, 0);
+                    let mut idle_passes = 0;
+                    for _ in 0..30 {
+                        match svc.organize(&api, model.clone()).await {
+                            Ok(f) => {
+                                notes += f.notes;
+                                branches += f.branches;
+                                if f.offered == 0 || f.unsorted == 0 {
+                                    break;
+                                }
+                                // nothing filed twice running: the rest is left to later
+                                idle_passes = if f.notes == 0 { idle_passes + 1 } else { 0 };
+                                if idle_passes >= 2 {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(crate::event::AppEvent::Error(format!("organize: {e}")));
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                        "Filed {notes} notes, made {branches} branches (/memory export writes the files; \
+                         the memory tool's toc shows the tree)."
+                    )));
                 });
             }
             Command::Reindex | Command::Accept => {
@@ -1452,6 +1529,8 @@ impl App {
         self.reasoning_buffer.clear();
         self.reasoning_open = false;
         self.waiting_for_response = false;
+        self.streaming_reply = false;
+        self.events.quick = None;
         self.turn_busy = false;
         self.pending_tool_calls.clear();
         self.pending_permission = None;
@@ -1761,6 +1840,7 @@ impl App {
         let id = self.request_seq;
         self.last_token_usage = None;
         self.waiting_for_response = true;
+        self.streaming_reply = true;
         self.prompt_progress = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
@@ -1865,8 +1945,10 @@ impl App {
         }
     }
 
-    fn finalize_response(&mut self) {
+    pub(crate) fn finalize_response(&mut self) {
         self.waiting_for_response = false;
+        self.streaming_reply = false;
+        self.events.quick = None; // the first reply to an event is over
         self.served_revision = Some(self.context_revision);
         // Reset thinking state in case stream ended mid-think
         self.in_thinking = false;

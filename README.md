@@ -136,17 +136,48 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 | `/forget <id>` | Delete a memory by ID |
 | `/memory [limit]` | List recent memories |
 
-### The memory tool
+### The memory tool and the table of contents
 
-The model has a `memory` tool. `action: "save"` keeps one note (`content`,
-at most 2,000 characters). `kind` is project (the default), reference,
-feedback or user. Feedback and user notes go to the global DB unless `scope`
-says otherwise; the other kinds go to the project DB. A note that says the
-same as an earlier one of its kind is merged with it, as extraction does.
-`action: "search"` returns notes and earlier conversation passages for a
-`query`, dated, best first (`limit`, default 8). The tool needs no approval.
-Before it existed, the model had no way to save a note: it went looking for
-`memory.db` and inserted rows by hand, without embeddings.
+Notes hang in a tree, like a table of contents. There are two memories, `/project`
+(this folder) and `/global`, and in each a top level of four branches: `user`,
+`feedback`, `project`, `reference`. A branch holds notes and further branches
+(`/project/feedback/trading`), at most four levels deep, about a dozen entries each.
+A note is named by its memory and number, `project#24`, and has a title, its text
+and a path. A note's kind is that of the top branch it hangs under.
+
+The model has one `memory` tool, which needs no approval:
+
+| action | does |
+|---|---|
+| `toc` | the table of contents: `path` (none: the top of both memories), `depth` levels of branches (default 2), each with its summary and count; for the named branch also its notes |
+| `open` | a note in full (`path: "project#24"`) |
+| `search` | notes and earlier conversation passages for a `query`, dated, with each note's branch; `under` limits it to a branch. It never depends on the tree: a note filed in the wrong place is still found |
+| `save` | one note (`content`, at most 2,000 characters, `title`) under `parent`; without it, under the top branch of its `kind` (the memory follows `scope`, or the kind: user and feedback are global). A note that says the same as an earlier one is merged with it |
+| `branch` | a new branch (`parent`, `name`, `summary`) |
+| `move` | re-files a note (`path`) under another branch (`parent`) of the same memory |
+| `edit` | rewrites a note in place (`path`, new `content`, optional `title`): same number, same branch, new search vector |
+| `forget` | deletes notes (`path`: one or several, `project#309 project#323`) or an empty branch; the top four branches stay. Final: the model is told to open a note and be sure first |
+
+The `<memory>` block in a message gives each recalled note with its path, and names the
+top branches that hold notes. Older databases are upgraded when first opened: every note
+goes under the branch of its kind, with its number unchanged. A chatus older than this
+version cannot open an upgraded database (it says so and runs without memory).
+
+**Filing.** Notes that still hang directly under a top branch (all of them after the
+upgrade, and new extracted ones) are filed under topic branches by the model: `/memory organize`
+runs it now, in batches of 40 notes per memory until nothing more can be filed, and after each
+memory checkpoint (every `memory.extract_every_minutes`, only while the chat is idle) one batch
+is filed in the background. It changes where a note is filed and its title, never its text, and a
+batch is applied only when the model's reply is whole.
+
+**Files for people.** `memory.mirror = true` (the default) keeps a copy of the notes as files in
+`memory-tree/` next to each memory DB (`<project>/.chatus/memory-tree/`,
+`~/.config/chatus/memory-tree/`): a directory per branch with an `INDEX.md`, a file per note. A
+background thread of the lowest priority looks at the databases every 20 seconds and, once they
+have changed and settled, writes only the files that differ and removes those no longer wanted.
+No model calls. Editing the files changes nothing. `/memory export` writes them now.
+
+Design, research and what comes next (replaced notes kept as history): [docs/memory-tree-design.md](docs/memory-tree-design.md).
 
 ### How It Works
 
@@ -178,7 +209,7 @@ api_key = "sk-your-token-here"
 server = "local"
 model = "llama3:8b"
 show_thinking = true  # show/hide thinking blocks (default: true)
-timestamp_messages = false  # put the current UTC time before each user message
+timestamp_messages = false  # put the day and UTC time before each message the model gets (yours, scheduled, events)
 yolo = false  # run every tool without asking, like --yolo (--ask overrides)
 
 [theme]
@@ -519,7 +550,9 @@ keep_recent_tokens = 8192    # minimum retained recent estimate
 warm_after_idle_compact = true
 summary_max_tokens = 8192    # full summary: half for thinking, ≤1500 words of answer
 summary_thinking = true      # summaries keep the turn's thinking level
-keep_thinking = "all"        # "turn": send back only the current turn's thinking
+keep_thinking = "all"        # "turn": only the current turn's thinking; "compact": see below
+thinking_reread_tokens = 6000  # with "compact": the most the server may read again to drop it
+warm_after_turn = true       # "turn"/"compact": drop a finished turn's thinking at once and have the server read the result while idle
 ```
 
 **Old thinking.** With `keep_thinking = "all"`, every reply's thinking is
@@ -528,8 +561,28 @@ trading chat that was most of the context (36–75%), so it reached the
 threshold about every 13 minutes. With `"turn"`, a reply's thinking is sent
 only until the next user message (yours, a cycle or a scheduled message), as
 Qwen templates do with `preserve_thinking=false`. The chat and the
-transcript keep it. The server then reads the previous turn again without its
-thinking, which takes seconds.
+transcript keep it. The server then has to read the previous
+turn again without its thinking, at every new message. That is cheap when
+turns are short, and costly when one turn is a long run of tool calls, as in
+continuous operation: measured on the trading chat with the older server, a
+read of the whole context (25 to 70 seconds) at most new messages.
+
+Two things make `"turn"` cheap now. A server with checkpoint ring (strata-wm
+Q6F-I2) rewinds to the start of the turn instead of reading everything: the
+median read fell from 46K to 13K tokens. And with `warm_after_turn = true`
+chatus drops a finished turn's thinking as soon as the reply ends and nothing
+else is going on, and has the server read the result at once, in the idle
+time: the model sees exactly what it would have seen at the next message, the
+waiting just moves. A new message or event stops the reading and the server
+keeps what it read. On a server without the ring the early read is a full
+read; leave `warm_after_turn` off there, or use `"compact"`.
+
+`"compact"` is the middle way: old thinking is dropped only when that costs
+(almost) nothing. A compaction changes the prompt from its summary on anyway,
+so the thinking of what stays leaves with it; and after a short stretch (at
+most `thinking_reread_tokens` for the server to read again) it goes at once.
+After a long turn it stays until the next compaction. The chat and the
+transcript keep all thinking in every mode.
 
 **What a full summary looks like.** It has eight sections with fixed
 headings: `## 1. Instructions`, `## 2. Facts and decisions`, then files and
@@ -624,12 +677,17 @@ It asks for this with llama.cpp's `return_progress` (strata supports it too);
 servers without it ignore the field and the plain indicator stays. It is not
 sent to api.openai.com, which rejects unknown fields.
 
-### Plain check marks
+### Plain marks and emoji
 
-The chat draws colour emoji check marks as plain ones: ✅ and ☑ as ✓, ❌ and
-❎ as ✗. It also drops the emoji presentation selector, so ⚠️ is drawn as ⚠.
-Terminals disagree on how wide those sequences are. Only the screen changes:
-what the model wrote is sent and saved as it was.
+The chat draws colour emoji as plain text. Check and cross marks become ✓ and
+✗ (✅ ☑ ✔ as ✓, ❌ ❎ ✖ as ✗). Every other emoji becomes a word in brackets:
+colour circles and squares by colour (`[red]`, `[green]`), common signs by what
+they say (`[alert]` for 🚨, `[warning]` for ⚠️, `[star]`, `[up]`, `[down]`,
+`[fast]`, `[time]`, `[money]` and so on), anything else `[icon]`; the same one
+repeated is `[red x2]`, and selectors, skin tones and joined sequences count as
+one. Terminals disagree on how wide such sequences are, and the pictures add
+nothing to a log. Only the screen changes: what the model wrote is sent and
+saved as it was, and what you type is shown as typed.
 
 ### Thinking
 
@@ -751,6 +809,8 @@ mcp  = "dzambala"      # the address and token of this server in mcp.json
 # min_severity = "WARNING"   # INFO (default), WARNING, ACTION_REQUIRED, CRITICAL
 # max_age_minutes = 30       # older events, e.g. from while chatus was not running, are skipped
 # note = "..."               # replaces the line that ends each message
+# interrupt = "WARNING"      # from this severity an event stops the reply being written ("off": it waits)
+# react_thinking = 1500      # thinking tokens for the first reply to an event (0: as the level says)
 ```
 
 The source serves `GET /events` (one JSON object per line; see
@@ -769,6 +829,13 @@ instruction from you:
 - the model is working: the event goes into its very next request, after the
   tool results that are in. It never causes a request of its own, so on a
   one-slot server the context is not read again for it;
+- the model is only writing (thinking, answering, writing a tool call) and the
+  event is at `interrupt` severity (WARNING by default): the reply is stopped and
+  the event read at once, so a long reply does not make it wait. A tool that
+  runs, such as an order being placed, is never stopped, and a stopped reply
+  happens at most once in 30 seconds;
+- the first reply to an event thinks at most `react_thinking` tokens (1500 by
+  default): react fast, and think more only when acting;
 - Ctrl+C on continuous operation or `/schedule pause` holds events too: they
   wait, and are dropped if they are older than `max_age_minutes` when you
   go on;
@@ -973,8 +1040,11 @@ unless the file asks for it.
 
 For the current time on every turn, `[defaults] timestamp_messages = true`
 puts `[Wed 2026-12-09 10:51 UTC]` on a line before each user message (off by
-default). It goes into the message, not the system prompt, so the prompt
-cache stays valid.
+default): the ones you type, Alt+Enter messages, scheduled and cycle messages
+and loop-guard notes. An event from a monitor carries the same stamp in its
+header (`[Event · market · WARNING · Tue 2026-12-15 08:53 UTC]`, the time it
+happened); the chat shows only the clock time. It goes into the message, not
+the system prompt, so the prompt cache stays valid.
 
 `/system` shows which file is in use, `/system show` prints it, and
 `/system reload` re-reads it into the running session. The server's prompt

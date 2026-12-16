@@ -667,27 +667,180 @@ fn hash_of(x: &impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
-/// Colour emoji marks as plain ones: ✅ and ☑ as ✓, ❌ and ❎ as ✗. The
-/// emoji presentation selector (U+FE0F) goes too, so ⚠️ is drawn as ⚠:
-/// terminals disagree on how wide such sequences are. Only the screen
-/// changes: the text sent to the model and saved stays as written.
+/// A check or cross mark drawn plain: the colour ones (✅ ☑ ✔) as ✓, (❌ ❎ ✖) as ✗.
+fn mark_of(c: char) -> Option<char> {
+    match c {
+        '\u{2705}' | '\u{2611}' | '\u{2714}' | '\u{2713}' => Some('\u{2713}'),
+        '\u{274C}' | '\u{274E}' | '\u{2716}' | '\u{2717}' => Some('\u{2717}'),
+        _ => None,
+    }
+}
+
+/// Characters that are drawn as colour pictures wherever they appear: the
+/// emoji blocks (U+1F000 and up: 🔴 🟢 🚀 🦀 flags, faces, hands) and the
+/// older ones in the symbol blocks (⚡ ⭐ ⌚ ⛔ ✨ ❗ and the like).
+fn is_emoji(c: char) -> bool {
+    let u = c as u32;
+    matches!(u,
+        0x1F000..=0x1FAFF
+        | 0x231A | 0x231B | 0x23E9..=0x23F3 | 0x23F8..=0x23FA
+        | 0x25FD | 0x25FE | 0x2614 | 0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1
+        | 0x26AA | 0x26AB | 0x26BD | 0x26BE | 0x26C4 | 0x26C5 | 0x26CE | 0x26D4 | 0x26EA
+        | 0x26F2 | 0x26F3 | 0x26F5 | 0x26FA | 0x26FD
+        | 0x270A | 0x270B | 0x2728 | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF
+        | 0x2B1B | 0x2B1C | 0x2B50 | 0x2B55)
+}
+
+/// Symbols that are plain text unless an emoji selector (U+FE0F) follows
+/// them: ⚠️ ❤️ ➡️ ☀️ and so on.
+fn can_be_emoji(c: char) -> bool {
+    matches!(c as u32,
+        0xA9 | 0xAE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x21AA | 0x2300..=0x23FF
+        | 0x24C2 | 0x25A0..=0x25FF | 0x2600..=0x27BF | 0x2934 | 0x2935 | 0x2B00..=0x2BFF
+        | 0x3030 | 0x303D | 0x3297 | 0x3299)
+}
+
+/// Marks that only join or select: the emoji and text selectors, the keycap
+/// ring, the tag letters of flag sequences.
+fn is_selector(c: char) -> bool {
+    matches!(c as u32, 0xFE0E | 0xFE0F | 0x20E3 | 0xE0020..=0xE007F)
+}
+
+fn needs_change(c: char) -> bool {
+    is_emoji(c) || is_selector(c) || mark_of(c).is_some_and(|m| m != c)
+}
+
+/// The word for an emoji, drawn as `[word]`: the colour for coloured
+/// circles and squares, what it is used to say for the common signs, and
+/// `icon` for the rest.
+fn tag_of(c: char) -> &'static str {
+    match c as u32 {
+        0x1F534 | 0x1F7E5 => "red",
+        0x1F7E0 | 0x1F7E7 => "orange",
+        0x1F7E1 | 0x1F7E8 => "yellow",
+        0x1F7E2 | 0x1F7E9 => "green",
+        0x1F535 | 0x1F7E6 | 0x1F499 => "blue",
+        0x1F7E3 | 0x1F7EA => "purple",
+        0x1F7E4 | 0x1F7EB => "brown",
+        0x26AB | 0x2B1B => "black",
+        0x26AA | 0x2B1C => "white",
+        0x1F6A8 => "alert",
+        0x26A0 | 0x1F6A7 => "warning",
+        0x1F6D1 | 0x26D4 | 0x1F6AB => "stop",
+        0x2757 | 0x2755 | 0x203C | 0x2049 => "!",
+        0x2753 | 0x2754 => "?",
+        0x2B50 | 0x1F31F => "star",
+        0x2728 => "new",
+        0x1F525 => "hot",
+        0x26A1 => "fast",
+        0x1F680 => "launch",
+        0x1F4C8 | 0x2B06 | 0x1F53C | 0x2197 => "up",
+        0x1F4C9 | 0x2B07 | 0x1F53D | 0x2198 => "down",
+        0x27A1 | 0x2192 => "->",
+        0x2B05 | 0x2190 => "<-",
+        0x1F4B0 | 0x1F4B5 | 0x1F4B8 => "money",
+        0x1F3AF => "target",
+        0x1F512 => "locked",
+        0x1F513 => "unlocked",
+        0x1F511 => "key",
+        0x1F41B => "bug",
+        0x1F527 | 0x1F6E0 => "fix",
+        0x1F4CC | 0x1F4CD => "pin",
+        0x1F4DD | 0x1F4CB => "note",
+        0x1F4CA => "chart",
+        0x231A | 0x231B | 0x23F0 | 0x23F1 | 0x23F2 | 0x23F3 | 0x1F550..=0x1F567 => "time",
+        0x1F4A1 => "idea",
+        0x1F50D | 0x1F50E => "search",
+        0x2795 => "+",
+        0x2796 => "-",
+        0x2139 => "info",
+        0x2764 | 0x1F9E1 | 0x1F49B | 0x1F49A | 0x1F49C => "heart",
+        0x1F44D => "ok",
+        0x1F44E => "no",
+        0x1F600..=0x1F64F | 0x1F910..=0x1F92F => "face",
+        0x1F1E6..=0x1F1FF => "flag",
+        _ => "icon",
+    }
+}
+
+fn is_skin_tone(c: char) -> bool {
+    matches!(c as u32, 0x1F3FB..=0x1F3FF)
+}
+
+/// What the screen shows for `s`: colour check and cross marks as plain ones
+/// (✅ ☑ as ✓, ❌ ❎ as ✗) and every emoji and pictograph as a word in
+/// brackets (🔴 as `[red]`, 🚨 as `[alert]`, ⚠️ as `[warning]`; one the table
+/// does not know as `[icon]`; the same one repeated as `[red x2]`; selectors,
+/// skin tones and joined sequences count as one). Terminals disagree on how
+/// wide such sequences are, and the chat has no use for the pictures. Only
+/// the screen changes: the text sent to the model and saved stays as written.
 pub fn plain_text(s: &str) -> std::borrow::Cow<'_, str> {
-    let swapped = |c: char| {
-        matches!(
-            c,
-            '\u{2705}' | '\u{2611}' | '\u{274C}' | '\u{274E}' | '\u{FE0F}'
-        )
-    };
-    if !s.chars().any(swapped) {
+    if !s.chars().any(needs_change) {
         return std::borrow::Cow::Borrowed(s);
     }
+    let chars: Vec<char> = s.chars().collect();
+    let starts_emoji = |i: usize| {
+        chars.get(i).is_some_and(|&c| {
+            is_emoji(c)
+                || (can_be_emoji(c)
+                    && mark_of(c).is_none()
+                    && chars.get(i + 1) == Some(&'\u{FE0F}'))
+        })
+    };
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\u{2705}' | '\u{2611}' => out.push('\u{2713}'),
-            '\u{274C}' | '\u{274E}' => out.push('\u{2717}'),
-            '\u{FE0F}' => {}
-            c => out.push(c),
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(m) = mark_of(c) {
+            out.push(m);
+            i += 1;
+        } else if is_selector(c) {
+            i += 1;
+        } else if starts_emoji(i) {
+            // a run of emoji with nothing between them: one tag for each
+            // kind, with a count for the same one repeated
+            let mut tags: Vec<(&'static str, usize)> = Vec::new();
+            while starts_emoji(i) {
+                let base = chars[i];
+                let mut tag = tag_of(base);
+                i += 1;
+                if (0x1F1E6..=0x1F1FF).contains(&(base as u32))
+                    && chars
+                        .get(i)
+                        .is_some_and(|&n| (0x1F1E6..=0x1F1FF).contains(&(n as u32)))
+                {
+                    i += 1; // a flag is two letters
+                    tag = "flag";
+                }
+                while let Some(&n) = chars.get(i) {
+                    if is_selector(n) || is_skin_tone(n) {
+                        i += 1;
+                    } else if n == '\u{200D}' && starts_emoji(i + 1) {
+                        i += 2; // joined: a person with a laptop, a family
+                        tag = "icon";
+                    } else {
+                        break;
+                    }
+                }
+                match tags.last_mut() {
+                    Some((t, n)) if *t == tag => *n += 1,
+                    _ => tags.push((tag, 1)),
+                }
+            }
+            let words: Vec<String> = tags
+                .iter()
+                .map(|&(t, n)| {
+                    if n > 1 {
+                        format!("[{t} x{n}]")
+                    } else {
+                        format!("[{t}]")
+                    }
+                })
+                .collect();
+            out.push_str(&words.join(" "));
+        } else {
+            out.push(c);
+            i += 1;
         }
     }
     std::borrow::Cow::Owned(out)
@@ -1050,11 +1203,11 @@ mod tests {
     #[test]
     fn colour_check_marks_are_drawn_plain() {
         assert_eq!(
-            plain_text("1. \u{2705} audit\n2. \u{274C} gate \u{26A0}\u{FE0F} \u{2611}\u{FE0F}"),
-            "1. \u{2713} audit\n2. \u{2717} gate \u{26A0} \u{2713}"
+            plain_text("1. \u{2705} audit\n2. \u{274C} gate \u{2611}\u{FE0F} \u{2714}\u{FE0F}"),
+            "1. \u{2713} audit\n2. \u{2717} gate \u{2713} \u{2713}"
         );
         assert!(matches!(
-            plain_text("no marks ✓"),
+            plain_text("no marks \u{2713} \u{2717}"),
             std::borrow::Cow::Borrowed(_)
         ));
         let mut lines = vec![Line::from(vec![
@@ -1064,6 +1217,48 @@ mod tests {
         plain_symbols(&mut lines);
         assert_eq!(lines[0].spans[0].content, "  \u{2713} ");
         assert_eq!(lines[0].width(), 8, "one column for the mark, not two");
+    }
+
+    #[test]
+    fn emoji_and_pictographs_are_drawn_as_words() {
+        for (from, to) in [
+            (
+                "### \u{1F534}\u{1F534} F10 \u{2014} THE VENUE",
+                "### [red x2] F10 \u{2014} THE VENUE",
+            ),
+            ("\u{1F534} first", "[red] first"),
+            ("a \u{1F7E2} b", "a [green] b"),
+            ("status:\u{1F534}", "status:[red]"),
+            ("\u{1F534}\u{1F7E2}\u{1F534}", "[red] [green] [red]"),
+            (
+                "fast \u{26A1} and \u{2B50} and \u{231A}",
+                "fast [fast] and [star] and [time]",
+            ),
+            ("\u{1F6A8} stop", "[alert] stop"),
+            ("warn \u{26A0}\u{FE0F} here", "warn [warning] here"),
+            ("heart \u{2764}\u{FE0F}!", "heart [heart]!"),
+            ("team \u{1F469}\u{200D}\u{1F4BB} ok", "team [icon] ok"),
+            ("hand \u{1F44D}\u{1F3FD} ok", "hand [ok] ok"),
+            ("flag \u{1F1FA}\u{1F1E6} ok", "flag [flag] ok"),
+            ("a \u{1F980} b", "a [icon] b"),
+            ("1\u{FE0F}\u{20E3} one", "1 one"),
+        ] {
+            assert_eq!(plain_text(from), to, "{from:?}");
+        }
+        // ordinary text and symbols stay: letters, arrows, boxes, dashes, bullets, the plain warning sign
+        let keep = "Привіт \u{2192} a \u{2500}\u{2502} \u{2022} \u{25CF} \u{26A0} caf\u{e9} \u{2764} \u{200D}x";
+        assert!(
+            matches!(plain_text(keep), std::borrow::Cow::Borrowed(_)),
+            "{keep}"
+        );
+        // in the chat's lines, and widths follow
+        let mut lines = vec![Line::from(vec![
+            Span::raw("\u{1F534} red "),
+            Span::raw("dot"),
+        ])];
+        plain_symbols(&mut lines);
+        assert_eq!(lines[0].spans[0].content, "[red] red ");
+        assert_eq!(lines[0].width(), 13);
     }
 
     #[test]

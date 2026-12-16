@@ -5,6 +5,155 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.56] - 2026-12-16
+
+### Added
+
+- Seamless compaction on strata servers that have it: when the server's `/health` reports
+  `"seamless"` (`opt-in` or `all`), chat requests carry `X-Strata-Seamless: 1`. The server then
+  writes a working memory of the older messages and reads the compacted conversation into the
+  model in the background, while the conversation goes on, and switches at the next request
+  without a pause. chatus keeps and sends the whole conversation as before; the usage the server
+  reports is the compacted size, so the threshold compaction here stays the safety net. Idle
+  compaction is left to the server. `/usage` shows the server's last report (`compacted;
+  replaced=N; prompt=M`). `CHATUS_SEAMLESS=0` turns it off; other servers are not affected.
+
+## [0.5.55] - 2026-12-15
+
+### Added
+
+- The memory tool can now correct and clean up: `edit` rewrites a note in place (same number and
+  branch, search vector made again) and `forget` deletes notes (several at once) or an empty
+  branch. Before, the model could only add and move notes, and said it could not remove stale
+  ones. The tool text tells it to open a note before forgetting it, keep the better of two
+  duplicates, and not keep changing state (open orders, prices) as notes. `/forget` for you is
+  unchanged.
+
+## [0.5.54] - 2026-12-15
+
+### Changed
+
+- The chat draws every colour emoji as a word in brackets instead of a picture: coloured
+  circles and squares by colour (`[red]`), common signs by meaning (`[alert]`, `[warning]`,
+  `[star]`, `[up]`, `[down]`, `[fast]`, `[time]`...), anything else `[icon]`, a repeat as
+  `[red x2]`; selectors, skin tones and joined sequences count as one. Check and cross
+  marks (✅ ☑ ✔, ❌ ❎ ✖) are drawn as ✓ and ✗ as before. Display only: what is sent and
+  saved is unchanged.
+
+## [0.5.53] - 2026-12-15
+
+### Changed
+
+- With `[defaults] timestamp_messages = true`, an event from a monitor now carries the day
+  and zone in its header for the model (`[Event · market · WARNING · Tue 2026-12-15 08:53 UTC]`,
+  the time it happened, not the time it was read). Typed, Alt+Enter, scheduled and cycle
+  messages and loop-guard notes were stamped already. The chat shows events with the clock
+  time only, as before.
+
+## [0.5.52] - 2026-12-15
+
+### Added
+
+- `[context] warm_after_turn` (on by default; with `keep_thinking` "turn" or "compact"): when
+  a reply ends and nothing else is going on, the finished turn's thinking is dropped at once,
+  as the next message would drop it, and the server is asked to read the conversation in the
+  idle time. The next message then waits for its own text only (end-to-end on strata with the
+  checkpoint ring: 1.82 s without, 0.37 s with, at 9K tokens; the read moves to the idle gap).
+  What the model sees is unchanged. A new message or event stops the read.
+
+## [0.5.51] - 2026-12-15
+
+### Added
+
+- The librarian: the model files notes that hang loose under a top branch under topic
+  branches (new branches where three or more share a topic) and titles them. `/memory
+  organize` runs it until done; after each memory checkpoint one batch of 40 per memory
+  runs in the background. A batch is applied only when the reply is whole; notes stay under
+  their own kind; the text of a note is never changed.
+- The notes as files for people: `memory-tree/` next to each memory DB, a directory per
+  branch with `INDEX.md`, a file per note, written by a background thread at the lowest
+  priority when the databases have changed and settled (`memory.mirror`, on by default;
+  `/memory export` writes them now). Read-only copy; no model calls.
+
+### Changed
+
+- `/memory list` header without decoration.
+
+## [0.5.50] - 2026-12-15
+
+### Changed
+
+- Memory is a table of contents. Notes hang under branches (`/project/feedback/trading`),
+  branches under branches, up to four deep, in each of the two memories. The `memory` tool
+  has new actions: `toc` (browse), `open` (read a note), `branch` (make one), `move`
+  (re-file), and `save` takes a `parent` and a `title`; `search` takes `under` and shows
+  where each note is filed. The tool description teaches the model to browse or search,
+  and to file under the branch it would look in later. The `<memory>` block shows each
+  note's path and the top branches.
+- Database upgrade (schema 3): every existing note goes under the branch of its kind with
+  its number unchanged; checked on copies of the real databases. A chatus older than this
+  cannot open an upgraded database.
+- The text index is updated only when a note's text changes (it was rewritten for every
+  use count update).
+
+## [0.5.49] - 2026-12-15
+
+### Fixed
+
+- `/memory list`, `/remember`, `/remember-this` and `/forget` printed their ordinary
+  results with "Error:" in front of every line (they used the error channel for
+  notices). Only real failures say Error now.
+
+## [0.5.48] - 2026-12-15
+
+### Added
+
+- `[[events]] interrupt = "WARNING"` (default; "off" for none): an event at that
+  severity or above stops the reply the model is writing and is read at once,
+  instead of waiting for the end of a reply that may run a minute. Only while the
+  model is writing: a running tool, a tool waiting to run or for permission, or a
+  compaction is never stopped. At most one stopped reply in 30 seconds, so a flurry
+  of events costs one. A held loop or a paused schedule is not interrupted.
+- `[[events]] react_thinking = 1500` (0: none): the first reply to an event thinks
+  at most this many tokens, as ikuri's `quick_thinking` does for what it hears.
+  Later requests of the turn think as the level says.
+
+## [0.5.47] - 2026-12-15
+
+### Added
+
+- `[context] keep_thinking = "compact"`: old thinking is dropped when that costs
+  (almost) nothing: with every compaction, full or staged (the prompt changes from
+  the summary on anyway), and when what the server would read again is at most
+  `thinking_reread_tokens` (default 6000, about 5 s). After a long turn it stays
+  until the next compaction. A middle way between `"all"` (old thinking piles up,
+  and can feed loops) and `"turn"` (a read of the whole context at every new
+  message after a long turn).
+
+## [0.5.46] - 2026-12-15
+
+### Changed
+
+- Documented what `keep_thinking = "turn"` costs: every new user message (a
+  cycle, an event, a scheduled message) changes how the previous turn is
+  rendered, so the server reads that turn again. In the trading chat that was a
+  read of the whole context, 25 to 70 s, 24 times an hour against 8.7 with
+  `"all"`; the time spent on long reads rose from about 290 s to 850 s an hour.
+  The default stays `"all"`.
+
+## [0.5.45] - 2026-12-15
+
+### Changed
+
+- Events in the chat are drawn in the blue of waiting messages (`theme.queued`),
+  the one ikuri uses for what it hears.
+
+## [0.5.44] - 2026-12-15
+
+### Changed
+
+- Events in the chat are shown as plain text, without a symbol in front.
+
 ## [0.5.43] - 2026-12-15
 
 ### Added

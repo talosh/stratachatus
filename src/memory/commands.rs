@@ -21,6 +21,10 @@ pub enum Command {
         scope: Option<Scope>,
     },
     Reindex,
+    /// Ask the model to file notes under topic branches.
+    Organize,
+    /// Write the notes as files now.
+    Export,
     Accept,
     Disable,
 }
@@ -113,6 +117,8 @@ fn parse_memory_sub(rest: &str) -> Result<Command, String> {
             Ok(Command::List { scope })
         }
         "reindex" => Ok(Command::Reindex),
+        "organize" => Ok(Command::Organize),
+        "export" => Ok(Command::Export),
         "accept" => Ok(Command::Accept),
         "disable" => Ok(Command::Disable),
         _ => Err(format!("unknown: /memory {sub}")),

@@ -63,6 +63,15 @@ pub struct EventSourceConfig {
     /// Replaces the line that ends each event message.
     #[serde(default)]
     pub note: String,
+    /// Events at or above this severity stop the reply the model is writing
+    /// (never a tool that runs) and are read at once; "off": they wait for its
+    /// next request. The thinking it lost is at most what it wrote so far.
+    #[serde(default = "default_event_interrupt")]
+    pub interrupt: String,
+    /// Thinking tokens for the first reply to an event: react fast, think
+    /// more only if acting (0: as the thinking level says).
+    #[serde(default = "default_event_thinking")]
+    pub react_thinking: u32,
     #[serde(default = "default_true")]
     pub on: bool,
 }
@@ -73,6 +82,14 @@ fn default_event_severity() -> String {
 
 fn default_event_age() -> u64 {
     30
+}
+
+fn default_event_interrupt() -> String {
+    "WARNING".into()
+}
+
+fn default_event_thinking() -> u32 {
+    1500
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -226,6 +243,12 @@ pub struct MemoryConfig {
     /// Hours between backups.
     #[serde(default = "default_backup_every_hours")]
     pub backup_every_hours: u64,
+    /// Keep a copy of the notes as files for people to read, in
+    /// `memory-tree/` next to each memory DB, written by a background thread
+    /// of the lowest priority as the notes change. Editing the files changes
+    /// nothing.
+    #[serde(default = "default_true")]
+    pub mirror: bool,
 }
 
 fn default_extract_every_minutes() -> u64 {
@@ -290,6 +313,7 @@ impl Default for MemoryConfig {
             memory_keep_days: 0,
             backup_keep: default_backup_keep(),
             backup_every_hours: default_backup_every_hours(),
+            mirror: true,
         }
     }
 }
@@ -477,11 +501,28 @@ pub struct ContextConfig {
     /// 3113/3127 with it on). Idle segments then think at most
     /// 512 tokens (`reasoning_budget_tokens`).
     pub summary_thinking: bool,
-    /// Thinking sent back to the model: "all" (every reply's) or "turn"
-    /// (only since the latest user message, as Qwen templates do with
-    /// preserve_thinking=false). Old thinking was most of a long chat's
-    /// context (trading: 36–75%), so "turn" compacts far less often.
+    /// Thinking sent back to the model:
+    /// - "all": every reply's;
+    /// - "turn": only since the latest user message, as Qwen templates do
+    ///   with preserve_thinking=false. Each new message then makes the
+    ///   server read the previous turn again: cheap for short turns, a read
+    ///   of the whole context after a long one (trading: 25-70 s);
+    /// - "compact": the old thinking goes when that costs (almost) nothing:
+    ///   with every compaction, which changes the prompt anyway, and when
+    ///   what the server would read again is at most `thinking_reread_tokens`.
     pub keep_thinking: String,
+    /// With "compact": the most the server may read again to drop old thinking
+    /// (about 1,100 tokens a second).
+    pub thinking_reread_tokens: u64,
+    /// With "turn" or "compact": when a reply ends and nothing else is
+    /// going on, drop the finished turn's thinking at once and have the
+    /// server read the conversation as the next message will send it, in
+    /// the idle time, instead of while that message waits. The model sees
+    /// exactly what it would have seen; only the waiting moves. A new
+    /// message or event stops the reading, and the server keeps what it
+    /// read.
+    #[serde(default = "default_true")]
+    pub warm_after_turn: bool,
 }
 
 /// `[history]`: how much of a chat stays on screen and in its save, and
@@ -565,6 +606,8 @@ impl Default for ContextConfig {
             summary_max_tokens: 8192,
             summary_thinking: true,
             keep_thinking: "all".into(),
+            thinking_reread_tokens: 6000,
+            warm_after_turn: true,
         }
     }
 }

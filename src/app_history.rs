@@ -220,13 +220,26 @@ impl App {
         self.memory_checkpoint = Some(tokio::spawn(async move {
             let result = match tokio::time::timeout(
                 CHECKPOINT_TIMEOUT,
-                svc.checkpoint(&api, sid, model, CHECKPOINT_MIN_CHARS),
+                svc.checkpoint(&api, sid, model.clone(), CHECKPOINT_MIN_CHARS),
             )
             .await
             {
                 Ok(r) => r.map_err(|e| e.to_string()),
                 Err(_) => Err(format!("timed out after {}s", CHECKPOINT_TIMEOUT.as_secs())),
             };
+            // The librarian: file what is still loose, one batch a time. Its
+            // own timeout; a turn that starts aborts this whole task, and a
+            // batch is applied only once whole, so nothing is left half done.
+            if result.is_ok()
+                && let Ok(Ok(f)) =
+                    tokio::time::timeout(CHECKPOINT_TIMEOUT, svc.organize(&api, model)).await
+                && f.notes > 0
+            {
+                let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                    "Memory: {} notes filed under topic branches ({} still loose).",
+                    f.notes, f.unsorted
+                )));
+            }
             let _ = tx.send(crate::event::AppEvent::MemoryCheckpointDone { result });
         }));
     }
