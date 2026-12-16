@@ -383,6 +383,7 @@ mod seamless_header_tests {
 
 static SERVER_SEAMLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SERVER_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SERVER_OVERSIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_SEAMLESS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The header goes out only to a server whose /health says it compacts (`"seamless": "opt-in"` or `"all"`),
@@ -398,11 +399,17 @@ pub fn server_waits() -> bool {
     seamless_on() && SERVER_WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Can the server compact a conversation that is already larger than the context window?
+pub fn server_takes_oversize() -> bool {
+    server_waits() && SERVER_OVERSIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What the server said about the active server's compaction (from /health), set by the context-limit lookup.
 pub fn set_server_seamless(on: bool) {
     SERVER_SEAMLESS.store(on, std::sync::atomic::Ordering::Relaxed);
     if !on {
         SERVER_WAITS.store(false, std::sync::atomic::Ordering::Relaxed);
+        SERVER_OVERSIZE.store(false, std::sync::atomic::Ordering::Relaxed);
         *LAST_SEAMLESS.lock().unwrap() = None;
     }
 }
@@ -425,6 +432,8 @@ pub async fn probe_seamless(client: &ApiClient) -> bool {
             );
             let waits = on && v.get("seamless_wait").and_then(|w| w.as_bool()) == Some(true);
             SERVER_WAITS.store(waits, std::sync::atomic::Ordering::Relaxed);
+            let oversize = v.get("seamless_oversize").and_then(|w| w.as_bool()) == Some(true);
+            SERVER_OVERSIZE.store(waits && oversize, std::sync::atomic::Ordering::Relaxed);
             on
         }
         Err(_) => false,
