@@ -448,6 +448,7 @@ impl App {
             .and_then(crate::thinking::Level::parse)
             .unwrap_or(crate::thinking::Level::Default);
         let thinking_budget = config.defaults.reasoning_budget_tokens;
+        crate::api::client::set_keep_thoughts(config.context.keep_thoughts);
         let checkpoint_every = config.memory.extract_every_minutes;
         Ok(Self {
             messages: Vec::new(),

@@ -141,8 +141,8 @@ impl ApiClient {
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
-        if !summary && seamless_on() {
-            req = req.header(SEAMLESS_HEADER, "1");
+        if !summary {
+            req = with_seamless(req);
         }
         let sent = std::time::Instant::now();
         let response = req.send().await.context("failed to connect to server")?;
@@ -318,6 +318,50 @@ impl SseReader {
 /// background when the request carries this header, and sends the compacted form to the model; other servers ignore
 /// it. `CHATUS_SEAMLESS=0` leaves it out. Summary requests never carry it.
 pub const SEAMLESS_HEADER: &str = "X-Strata-Seamless";
+
+/// `[context] keep_thoughts`, told to the server with each opted-in request: it leaves out older thinking the same way.
+pub const KEEP_THOUGHTS_HEADER: &str = "X-Strata-Keep-Thoughts";
+static KEEP_THOUGHTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+
+pub fn set_keep_thoughts(n: usize) {
+    KEEP_THOUGHTS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn seamless_headers(
+    req: reqwest::RequestBuilder,
+    on: bool,
+    keep: usize,
+) -> reqwest::RequestBuilder {
+    if !on {
+        return req;
+    }
+    req.header(SEAMLESS_HEADER, "1")
+        .header(KEEP_THOUGHTS_HEADER, keep.to_string())
+}
+
+/// The opt-in and its settings, for every request that must see the same prompt.
+pub fn with_seamless(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let keep = KEEP_THOUGHTS.load(std::sync::atomic::Ordering::Relaxed);
+    seamless_headers(req, seamless_on(), keep)
+}
+
+#[cfg(test)]
+mod seamless_header_tests {
+    #[test]
+    fn opted_in_requests_say_how_many_thoughts_to_keep() {
+        let build = |on, keep| {
+            super::seamless_headers(reqwest::Client::new().post("http://localhost/x"), on, keep)
+                .build()
+                .unwrap()
+        };
+        for keep in [0, 1, 5] {
+            let r = build(true, keep);
+            assert_eq!(r.headers()[super::SEAMLESS_HEADER], "1");
+            assert_eq!(r.headers()[super::KEEP_THOUGHTS_HEADER], keep.to_string());
+        }
+        assert!(build(false, 2).headers().is_empty());
+    }
+}
 
 static SERVER_SEAMLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_SEAMLESS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
