@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.61] - 2026-12-16
+
+### Changed
+
+- On a strata server that waits for its own compaction (`"seamless_wait"` in /health), chatus
+  leaves compacting to the server: it summarises by itself only when the prompt no longer fits
+  the context window, whatever `compact_at_tokens` says. While the server holds a request, the
+  chat shows "Waiting for compaction" and the seconds so far. Other servers are unaffected.
+
 ## [0.5.60] - 2026-12-16
 
 ### Fixed

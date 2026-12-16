@@ -64,6 +64,7 @@ impl App {
         self.assembling_tool_calls.clear();
         self.waiting_for_response = false;
         self.prompt_progress = None;
+        self.server_wait = None;
 
         let most = self.config.thinking.max_cuts;
         self.loop_cuts += 1;

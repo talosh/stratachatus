@@ -166,6 +166,7 @@ async fn run_single_agent(
                     StreamEvent::Reasoning(_)
                     | StreamEvent::Usage(_)
                     | StreamEvent::PromptProgress(_)
+                    | StreamEvent::ServerWait(_)
                     | StreamEvent::Done => {}
                     StreamEvent::Token(text) => {
                         streaming_buffer.push_str(&text);
