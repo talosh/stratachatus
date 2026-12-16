@@ -84,6 +84,15 @@ pub enum SummaryProgress {
     Writing(usize),
 }
 
+/// Trimming thoughts takes the place of a summary only when it brings the
+/// prompt down to this share of the threshold. Stopping just under it would
+/// trim again every step or two, and each trim makes the server read again.
+const TRIM_LOW_WATER_PCT: u64 = 85;
+
+/// Lengths the tool outputs of the recent messages are cut to, in turn, when
+/// nothing else makes the next request fit.
+const RECENT_OUTPUT_CAPS: [u64; 2] = [2_000, 500];
+
 /// Idle work starts during a tool call only once it has run this long.
 const TOOL_WAIT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -362,12 +371,15 @@ impl App {
         }))
     }
 
-    fn should_auto_compact(&self) -> bool {
+    fn over_compact_threshold(&self) -> bool {
         self.config.context.auto_compact
             && self
                 .compact_threshold()
                 .is_some_and(|t| self.estimate_prompt_tokens() >= t)
-            && self.history_cut().is_some()
+    }
+
+    fn should_auto_compact(&self) -> bool {
+        self.over_compact_threshold() && self.history_cut().is_some()
     }
 
     fn history_cut(&self) -> Option<usize> {
@@ -420,14 +432,22 @@ impl App {
         self.inject_steer();
         // Before the threshold check: what it leaves out does not count.
         self.drop_settled_thinking();
-        if self.compaction.is_none() && self.should_auto_compact() && self.activation_suffices() {
-            self.activate_staged();
-        }
         if let Some(job) = &mut self.compaction {
             job.resume = true;
             return;
         }
-        if self.should_auto_compact() {
+        let mut over = self.over_compact_threshold();
+        if over && self.should_auto_compact() && self.activation_suffices() {
+            self.activate_staged();
+            over = self.over_compact_threshold();
+        }
+        if over && self.trim_thoughts_for_room() {
+            self.send_next_request();
+            return;
+        }
+        // Still `over` after a trim that did not go far enough, even if the
+        // prompt is now a little under the threshold.
+        if over && self.history_cut().is_some() {
             self.start_compaction(CompactReason::Threshold, None, true);
         } else {
             self.send_next_request();
@@ -439,7 +459,7 @@ impl App {
     /// the server refuses on every cycle.
     fn send_next_request(&mut self) {
         self.drop_settled_thinking();
-        if !self.fits_window() && !(self.drop_old_detail() && self.fits_window()) {
+        if !self.fits_window() && !self.make_room() {
             self.context_full();
             return;
         }
@@ -563,7 +583,8 @@ impl App {
         let (progress_tx, progress) = watch::channel(SummaryProgress::Waiting);
         let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let outcome = run_summary(client, request, progress_tx).await;
+            // Segments have their own retries, in idle time.
+            let outcome = run_summary(client, request, progress_tx, !incremental).await;
             let _ = outcome_tx.send(outcome);
             let _ = tx.send(AppEvent::CompactDone { id });
         });
@@ -662,6 +683,179 @@ impl App {
         })
     }
 
+    /// First thing tried at the threshold: leave out all but the
+    /// `keep_thoughts` newest thoughts, the recent messages' included. It
+    /// needs no model call, and in long tool loops old thinking is usually
+    /// the largest part. Returns whether that alone made enough room to go
+    /// on without a summary.
+    fn trim_thoughts_for_room(&mut self) -> bool {
+        let keep = self.config.context.keep_thoughts;
+        let Some(threshold) = self.compact_threshold() else {
+            return false;
+        };
+        if keep == 0 {
+            return false;
+        }
+        let before = self.estimate_prompt_tokens();
+        let dropped = self.strip_thoughts(keep);
+        if dropped == 0 {
+            return false;
+        }
+        let after = self.estimate_prompt_tokens();
+        let enough = after <= threshold * TRIM_LOW_WATER_PCT / 100 && self.fits_window();
+        self.messages.push(ChatEntry::System(format!(
+            "Context at ≈{} tokens (threshold {}): left out the thinking of {dropped} older \
+             repl{}, the newest {keep} stay. Now ≈{}{}",
+            short(before),
+            short(threshold),
+            if dropped == 1 { "y" } else { "ies" },
+            short(after),
+            if enough { ", no summary needed." } else { "." },
+        )));
+        enough
+    }
+
+    /// Leave out the thinking of all but the `keep` newest replies that have
+    /// any (0: of every reply). Returns how many lost theirs.
+    fn strip_thoughts(&mut self, keep: usize) -> usize {
+        let with: Vec<usize> = self
+            .conversation
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == "assistant" && m.reasoning_content.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        let before = self.estimate_prompt_tokens();
+        let scale = self.estimate_scale();
+        let (mut dropped, mut freed) = (0, 0);
+        for &i in &with[..with.len().saturating_sub(keep)] {
+            let t = self.conversation[i]
+                .reasoning_content
+                .as_deref()
+                .map_or(0, compact::est_text_tokens);
+            if self.conversation.update(i, |m| m.reasoning_content = None) {
+                dropped += 1;
+                freed += compact::scaled(t, scale);
+            }
+        }
+        if dropped > 0 {
+            // A seamless server leaves old thinking out itself, so its count
+            // may never have included this.
+            let counted = if crate::api::client::seamless_on() {
+                0
+            } else {
+                freed
+            };
+            self.after_dropping(before, counted, scale);
+        }
+        dropped
+    }
+
+    /// Messages were shortened in place: retire what was planned on them and
+    /// size the prompt again. It is the old size less what the server had
+    /// `counted` of the dropped text, and no more than what is left in all.
+    /// (An estimate of everything alone would be far too high on a server
+    /// that compacts the conversation itself.)
+    fn after_dropping(&mut self, before: u64, counted: u64, scale: f64) {
+        let eligible = self.eligibility();
+        self.ledger.plan(&self.conversation, &eligible);
+        self.context_revision += 1;
+        self.request_seq += 1;
+        let whole = compact::scaled(
+            compact::est_tokens_all(&self.conversation) + self.tool_defs_est_tokens(),
+            scale,
+        );
+        self.context_used = Some((before.saturating_sub(counted).min(whole), false));
+        self.usage_conv_len = self.conversation.len();
+    }
+
+    /// The next request would not fit. Give up detail in steps, the least
+    /// valuable first, until it does. Returns whether it fits.
+    fn make_room(&mut self) -> bool {
+        let keep = self.config.context.keep_thoughts;
+        if keep > 0 {
+            let before = self.estimate_prompt_tokens();
+            let n = self.strip_thoughts(keep);
+            if n > 0 {
+                self.say_dropped(
+                    before,
+                    &format!("left out the thinking of {n} older replies, the newest {keep} stay"),
+                );
+            }
+            if self.fits_window() {
+                return true;
+            }
+        }
+        self.drop_old_detail();
+        if self.fits_window() {
+            return true;
+        }
+        let before = self.estimate_prompt_tokens();
+        if self.strip_thoughts(0) > 0 {
+            self.say_dropped(before, "left out the remaining thinking");
+            if self.fits_window() {
+                return true;
+            }
+        }
+        self.shorten_tool_outputs();
+        self.fits_window()
+    }
+
+    fn say_dropped(&mut self, before: u64, what: &str) {
+        let window = self.context_limit.map_or(0, |(n, _)| n);
+        self.messages.push(ChatEntry::System(format!(
+            "The conversation (≈{} tokens) left no room to answer in the model's context ({}): \
+             {what}, now ≈{} tokens.",
+            short(before),
+            short(window),
+            short(self.estimate_prompt_tokens()),
+        )));
+    }
+
+    /// Last step: cut the largest tool outputs that are still whole, recent
+    /// ones included, to their start and end. The full text is saved where
+    /// the model can read it.
+    fn shorten_tool_outputs(&mut self) {
+        let start = self.estimate_prompt_tokens();
+        let dir = self.tool_output_dir.clone();
+        let mut cut = std::collections::HashSet::new();
+        for cap in RECENT_OUTPUT_CAPS {
+            let mut outputs: Vec<(u64, usize)> = self
+                .conversation
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.role == "tool")
+                .map(|(i, m)| (compact::est_tokens(m), i))
+                .filter(|&(size, _)| size > cap + cap / 4 + 128)
+                .collect();
+            outputs.sort_unstable_by(|a, b| b.cmp(a));
+            for (size, i) in outputs {
+                if self.fits_window() {
+                    break;
+                }
+                let before = self.estimate_prompt_tokens();
+                let scale = self.estimate_scale();
+                let m = &self.conversation[i];
+                let label = m.tool_call_id.clone().unwrap_or_default();
+                let text = fit_output(
+                    m.content.clone().unwrap_or_default(),
+                    &label,
+                    cap,
+                    dir.as_deref(),
+                );
+                let freed = size.saturating_sub(compact::est_text_tokens(&text) + 4);
+                if freed > 0 && self.conversation.set_content(i, text) {
+                    cut.insert(i);
+                    self.after_dropping(before, compact::scaled(freed, scale), scale);
+                }
+            }
+        }
+        if !cut.is_empty() {
+            let n = cut.len();
+            self.say_dropped(start, &format!("shortened {n} tool output{}", plural(n)));
+        }
+    }
+
     /// Without the model: leave out the thinking of older replies, oldest
     /// first, then replace the largest older tool outputs with a short note,
     /// until the prompt is below the compaction threshold (at least: fits
@@ -681,6 +875,8 @@ impl App {
             .filter(|&i| eligible[i])
             .collect();
         let (mut thinking, mut outputs) = (0, 0);
+        let mut counted = 0;
+        let seamless = crate::api::client::seamless_on();
         for &i in &older {
             if left <= target {
                 break;
@@ -691,6 +887,9 @@ impl App {
             let freed = compact::est_text_tokens(r);
             if self.conversation.update(i, |m| m.reasoning_content = None) {
                 left = left.saturating_sub(compact::scaled(freed, scale));
+                if !seamless {
+                    counted += compact::scaled(freed, scale);
+                }
                 thinking += 1;
             }
         }
@@ -709,18 +908,14 @@ impl App {
             let freed = size.saturating_sub(compact::est_text_tokens(&note) + 4);
             if self.conversation.set_content(i, note) {
                 left = left.saturating_sub(compact::scaled(freed, scale));
+                counted += compact::scaled(freed, scale);
                 outputs += 1;
             }
         }
         if thinking + outputs == 0 {
             return false;
         }
-        // Edited messages have new IDs: retire the idle work planned on them.
-        let eligible = self.eligibility();
-        self.ledger.plan(&self.conversation, &eligible);
-        self.context_revision += 1;
-        self.request_seq += 1;
-        self.estimate_context();
+        self.after_dropping(before, counted, scale);
         let after = self.estimate_prompt_tokens();
         let what = match (thinking, outputs) {
             (0, o) => format!("{o} older tool output{}", plural(o)),
@@ -751,7 +946,7 @@ impl App {
         let window = self.context_limit.map_or(0, |(n, _)| n);
         let text = format!(
             "The conversation (≈{} tokens) does not fit the model's context ({} tokens) with \
-             room to answer, even without the thinking and tool outputs of older messages, \
+             room to answer, even without thinking and with tool outputs dropped or shortened, \
              so the request was not sent. /compact summarises what can be, /clear starts over.",
             short(self.estimate_prompt_tokens()),
             short(window),
@@ -1850,7 +2045,6 @@ fn prune_dir(dir: &std::path::Path, keep: usize) {
     }
 }
 
-/// Run the summary request and collect its text.
 /// Room a reply needs in the window (thinking and answer); servers that
 /// limit thinking to what is left (strata) still answer in less.
 fn reply_room(window: u64) -> u64 {
@@ -1870,7 +2064,40 @@ async fn run_summary(
     client: ApiClient,
     request: ChatRequest,
     progress: watch::Sender<SummaryProgress>,
+    retry_without_tools: bool,
 ) -> CompactOutcome {
+    let retry = (retry_without_tools && request.tools.is_some()).then(|| request.clone());
+    let (outcome, finish) = summary_attempt(&client, request, &progress, false).await;
+    let Some(request) = retry.filter(|_| finish.as_deref() == Some("tool_calls")) else {
+        return outcome;
+    };
+    // In the middle of a task the model tends to take its next step instead.
+    // Asked again with tool calls ruled out, it has only the summary to write.
+    progress.send_replace(SummaryProgress::Waiting);
+    let (mut outcome, _) = summary_attempt(&client, request, &progress, true).await;
+    // Without tools on offer a call can still come out, as plain text.
+    let is_call = |t: &str| compact::clean_summary(t).contains("<tool_call>");
+    if outcome.result.as_deref().is_ok_and(is_call)
+        || outcome.partial.as_deref().is_some_and(is_call)
+    {
+        outcome.result = Err("the model called a tool instead of summarising".into());
+        outcome.incomplete = true;
+        outcome.partial = None;
+    }
+    if let Err(e) = &mut outcome.result {
+        e.push_str(" (second attempt, with tools off)");
+    }
+    outcome
+}
+
+/// One summary request: its outcome, and the finish reason if it was not a
+/// normal stop.
+async fn summary_attempt(
+    client: &ApiClient,
+    request: ChatRequest,
+    progress: &watch::Sender<SummaryProgress>,
+    no_tools: bool,
+) -> (CompactOutcome, Option<String>) {
     let (stx, mut srx) = mpsc::unbounded_channel();
     let collect = async {
         let mut text = String::new();
@@ -1896,22 +2123,25 @@ async fn run_summary(
         (text, usage)
     };
     // Dropping the job drops the HTTP reader. Engine release is backend-specific.
-    let (sent, (text, usage)) = tokio::join!(client.summary_stream(request, stx), collect);
+    let (sent, (text, usage)) =
+        tokio::join!(client.summary_stream(request, no_tools, stx), collect);
     let stop = sent
         .as_ref()
         .err()
         .and_then(|e| e.downcast_ref::<crate::api::client::SummaryIncomplete>());
     let incomplete = stop.is_some();
+    let finish = stop.and_then(|s| s.finish.clone());
     let partial = stop
         .is_some_and(|s| s.finish.as_deref() == Some("length"))
         .then(|| text.clone());
     let result = sent.map(|()| text).map_err(|e| e.to_string());
-    CompactOutcome {
+    let outcome = CompactOutcome {
         result,
         usage,
         incomplete,
         partial,
-    }
+    };
+    (outcome, finish)
 }
 
 #[cfg(test)]
@@ -2459,8 +2689,7 @@ mod tests {
                     .iter()
                     .filter_map(|m| m.reasoning_content.clone())
                     .collect();
-                let want: Vec<String> =
-                    (7 - keep..=6).map(|n| format!("thought {n}")).collect();
+                let want: Vec<String> = (7 - keep..=6).map(|n| format!("thought {n}")).collect();
                 assert_eq!(left, want, "{mode}, keep {keep}");
             }
         }
@@ -2491,7 +2720,10 @@ mod tests {
         let app = app_compacted_by_the_server();
         let t = app.compact_threshold().unwrap();
         let fits = 98_304 - reply_room(98_304) - estimate_margin(98_304);
-        assert!(t < fits, "summaries start at {t}, dropping starts at {fits}");
+        assert!(
+            t < fits,
+            "summaries start at {t}, dropping starts at {fits}"
+        );
         // one that leaves room is used as it is
         let mut app = app_compacted_by_the_server();
         app.config.context.compact_at_tokens = 60_000;
@@ -2503,7 +2735,11 @@ mod tests {
         let mut app = app_compacted_by_the_server();
         let before = app.conversation.to_vec();
         app.request_next();
-        assert_eq!(app.conversation.to_vec(), before, "no tool output was dropped");
+        assert_eq!(
+            app.conversation.to_vec(),
+            before,
+            "no tool output was dropped"
+        );
         assert!(app.compaction.is_some(), "a summary was started");
         app.cancel_compaction();
     }
@@ -2783,6 +3019,361 @@ mod tests {
         app.handle_stream_failed(refused.into());
         assert!(last_note(&app).starts_with("Error:"), "{}", last_note(&app));
         assert!(!app.turn_busy);
+    }
+
+    /// A tool loop that stopped with "does not fit": a 98k window, ≈101k
+    /// held, older messages already stripped bare, and the weight in the recent
+    /// part, which the emergency path used to leave alone.
+    fn app_with_the_weight_in_recent_thoughts() -> App {
+        let mut app = app_with(|c| {
+            c.context.compact_at_tokens = 92_000;
+            c.context.keep_recent_tokens = 30_000;
+            c.context.keep_thoughts = 2;
+        });
+        app.context_limit = Some((98_304, "/models"));
+        // 331 older messages: one thought left, no tool output worth dropping.
+        push(&mut app, "user", 400);
+        for i in 0..165 {
+            push(&mut app, "assistant", 720);
+            if i == 0 {
+                app.conversation.last_mut().unwrap().reasoning_content = Some("o".repeat(3_500));
+            }
+            push(&mut app, "tool", 760);
+        }
+        // 20 recent ones, each reply with its thinking.
+        for i in 1..=10 {
+            push(&mut app, "assistant", 200);
+            app.conversation.last_mut().unwrap().reasoning_content =
+                Some(format!("thought {i} {}", "h".repeat(9_200)));
+            push(&mut app, "tool", 800);
+        }
+        app.turn_busy = true;
+        app
+    }
+
+    fn thoughts_of(app: &App) -> Vec<String> {
+        app.conversation
+            .iter()
+            .filter_map(|m| m.reasoning_content.as_deref())
+            .map(|t| t.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_does_not_stop_the_loop() {
+        let mut app = app_with_the_weight_in_recent_thoughts();
+        assert!(!app.fits_window(), "{}", app.estimate_prompt_tokens());
+        assert_eq!(app.compact_threshold(), Some(82_207), "82.2k, as reported");
+        app.request_next();
+        // The trim is not enough to do without a summary, and the summary
+        // is made of the trimmed history.
+        let job = app.compaction.as_ref().expect("a summary was started");
+        let in_snapshot = job
+            .snapshot
+            .iter()
+            .filter(|m| m.reasoning_content.is_some())
+            .count();
+        assert_eq!(in_snapshot, 2);
+        finish_summary(
+            &mut app,
+            Err("the model called a tool instead of summarising"),
+        );
+        assert!(app.waiting_for_response, "not sent: {}", last_note(&app));
+        assert!(app.fits_window());
+        assert_eq!(thoughts_of(&app), ["thought 9", "thought 10"]);
+        assert!(
+            !app.conversation.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("chatus:") || c.starts_with("[Output dropped"))),
+            "trimming was enough to fit: no tool output was touched"
+        );
+    }
+
+    /// A tool loop whose context is mostly thinking.
+    fn app_full_of_thoughts(steps: usize, thought_chars: usize, output_chars: usize) -> App {
+        let mut app = app_with(|c| {
+            c.context.compact_at_tokens = 92_000;
+            c.context.keep_recent_tokens = 8192;
+            c.context.keep_thoughts = 2;
+        });
+        app.context_limit = Some((98_304, "/models"));
+        push(&mut app, "user", 400);
+        for i in 1..=steps {
+            push(&mut app, "assistant", 200);
+            app.conversation.last_mut().unwrap().reasoning_content =
+                Some(format!("thought {i} {}", "h".repeat(thought_chars)));
+            push(&mut app, "tool", output_chars);
+        }
+        app.turn_busy = true;
+        app
+    }
+
+    #[tokio::test]
+    async fn at_the_threshold_old_thoughts_go_and_no_summary_is_needed() {
+        let mut app = app_full_of_thoughts(30, 10_000, 800);
+        assert!(app.over_compact_threshold());
+        app.request_next();
+        assert!(app.compaction.is_none(), "no model call");
+        assert!(app.waiting_for_response, "sent");
+        assert_eq!(thoughts_of(&app), ["thought 29", "thought 30"]);
+        assert!(app.estimate_prompt_tokens() < 30_000);
+        assert!(
+            last_note(&app).contains("no summary needed"),
+            "{}",
+            last_note(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn below_the_threshold_no_thought_is_touched() {
+        let mut app = app_full_of_thoughts(20, 10_000, 800);
+        assert!(!app.over_compact_threshold());
+        let before = app.conversation.to_vec();
+        app.request_next();
+        assert!(app.waiting_for_response);
+        assert_eq!(app.conversation.to_vec(), before);
+    }
+
+    #[tokio::test]
+    async fn a_trim_that_lands_just_under_the_threshold_still_summarises() {
+        let mut app = app_full_of_thoughts(30, 1_400, 8_300);
+        let t = app.compact_threshold().unwrap();
+        assert!(app.over_compact_threshold());
+        app.request_next();
+        let after = app.estimate_prompt_tokens();
+        assert!(
+            after < t && after > t * TRIM_LOW_WATER_PCT / 100,
+            "the case under test: {after} of {t}"
+        );
+        assert!(
+            app.compaction.is_some(),
+            "or it would trim again every step"
+        );
+        app.cancel_compaction();
+    }
+
+    #[tokio::test]
+    async fn keep_thoughts_off_leaves_the_threshold_to_the_summary() {
+        let mut app = app_full_of_thoughts(30, 10_000, 800);
+        app.config.context.keep_thoughts = 0;
+        let before = app.conversation.to_vec();
+        app.request_next();
+        assert!(app.compaction.is_some());
+        assert_eq!(app.conversation.to_vec(), before);
+        app.cancel_compaction();
+    }
+
+    #[tokio::test]
+    async fn nothing_is_trimmed_under_a_summary_in_flight() {
+        // An edit now would make the summary stale, and a stale summary
+        // does not send the request that waits for it.
+        let mut app = app_full_of_thoughts(30, 10_000, 800);
+        app.turn_busy = false;
+        assert!(app.start_compaction(CompactReason::Manual, None, false));
+        let before = app.conversation.to_vec();
+        app.request_next();
+        assert_eq!(app.conversation.to_vec(), before);
+        assert!(app.compaction.as_ref().unwrap().resume);
+        app.cancel_compaction();
+    }
+
+    #[test]
+    fn dropping_what_the_server_never_counted_frees_nothing() {
+        // A seamless server: it counts 87k of a chat that holds far more.
+        let mut app = app_compacted_by_the_server();
+        app.after_dropping(87_500, 0, 1.0);
+        assert_eq!(app.estimate_prompt_tokens(), 87_500);
+        app.after_dropping(87_500, 7_500, 1.0);
+        assert_eq!(app.estimate_prompt_tokens(), 80_000);
+    }
+
+    #[tokio::test]
+    async fn at_the_wall_the_last_thoughts_go_before_any_recent_output() {
+        let mut app = app_full_of_thoughts(2, 160_000, 160_000);
+        app.config.context.auto_compact = false;
+        push(&mut app, "assistant", 200);
+        push(&mut app, "tool", 160_000);
+        let outputs: Vec<_> = app
+            .conversation
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.clone())
+            .collect();
+        app.config.context.keep_recent_tokens = 400_000; // all of it is recent
+        app.context_limit = Some((180_000, "/models"));
+        assert!(!app.fits_window());
+        app.request_next();
+        assert!(app.waiting_for_response, "{}", last_note(&app));
+        assert!(thoughts_of(&app).is_empty());
+        let now: Vec<_> = app
+            .conversation
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(now, outputs, "thinking was enough");
+    }
+
+    #[tokio::test]
+    async fn at_the_wall_recent_outputs_are_shortened_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(|c| {
+            c.context.auto_compact = false;
+            c.context.keep_recent_tokens = 400_000;
+        });
+        app.tool_output_dir = Some(dir.path().to_path_buf());
+        app.context_limit = Some((98_304, "/models"));
+        push(&mut app, "user", 400);
+        let big: String = (1..=40_000).map(|i| format!("price row {i}\n")).collect();
+        push(&mut app, "assistant", 200);
+        push(&mut app, "tool", 0);
+        let i = app.conversation.len() - 1;
+        app.conversation.set_content(i, big.clone());
+        push(&mut app, "assistant", 200);
+        push(&mut app, "tool", 4_000);
+        app.turn_busy = true;
+        assert!(!app.fits_window());
+        app.request_next();
+        assert!(app.waiting_for_response, "{}", last_note(&app));
+        assert!(app.fits_window());
+        let cut = app.conversation[i].content.clone().unwrap();
+        assert!(cut.starts_with("price row 1\n") && cut.contains("Full output"));
+        let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(files.len(), 1, "only the one that had to go");
+        let saved = std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
+        assert_eq!(saved, big);
+        assert_eq!(
+            app.conversation
+                .last()
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .len(),
+            4_000
+        );
+        assert!(
+            last_note(&app).contains("shortened 1 tool output"),
+            "{}",
+            last_note(&app)
+        );
+    }
+
+    /// A server that answers one summary request per reply in `replies`
+    /// (finish reason, text), and hands back the request bodies.
+    async fn summary_server(
+        replies: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for (finish, text) in replies {
+                let wait = std::time::Duration::from_secs(10);
+                let (mut sock, _) = tokio::time::timeout(wait, listener.accept())
+                    .await
+                    .expect("an expected summary request never came")
+                    .unwrap();
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "request cut off");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..at]).to_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    if buf.len() >= at + 4 + len {
+                        break serde_json::from_slice(&buf[at + 4..at + 4 + len]).unwrap();
+                    }
+                };
+                bodies.push(body);
+                let event = serde_json::json!({"choices": [{
+                    "index": 0, "delta": {"content": text}, "finish_reason": finish
+                }]});
+                let out = format!("data: {event}\n\ndata: [DONE]\n\n");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    out.len()
+                );
+                sock.write_all((head + &out).as_bytes()).await.unwrap();
+                sock.shutdown().await.ok();
+            }
+            bodies
+        });
+        (url, task)
+    }
+
+    async fn summarise_against(
+        replies: Vec<(&'static str, &'static str)>,
+        retry: bool,
+    ) -> (CompactOutcome, Vec<serde_json::Value>) {
+        let (url, server) = summary_server(replies).await;
+        let app = app_with(|_| {});
+        let mut config = app.api_client.server().clone();
+        config.url = url;
+        let mut request = app.build_request(vec![compact::user("summarise".into())], Some(100));
+        request.tools = Some(vec![ToolDefinition {
+            tool_type: "function".into(),
+            function: crate::api::types::FunctionDefinition {
+                name: "shell".into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            },
+        }]);
+        let (progress, _rx) = watch::channel(SummaryProgress::Waiting);
+        let outcome = run_summary(ApiClient::new(config), request, progress, retry).await;
+        (outcome, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_summary_answered_with_a_tool_call_is_asked_again_without_tools() {
+        let (outcome, sent) =
+            summarise_against(vec![("tool_calls", ""), ("stop", "THE SUMMARY")], true).await;
+        assert_eq!(outcome.result.as_deref(), Ok("THE SUMMARY"));
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].get("tool_choice").is_none());
+        assert_eq!(sent[1]["tool_choice"], "none");
+        assert_eq!(sent[0]["messages"], sent[1]["messages"]);
+    }
+
+    #[tokio::test]
+    async fn a_summary_is_retried_once_only() {
+        let (outcome, sent) =
+            summarise_against(vec![("tool_calls", ""), ("tool_calls", "")], true).await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            outcome.result.unwrap_err(),
+            "the model called a tool instead of summarising (second attempt, with tools off)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_written_as_text_is_not_a_summary() {
+        let call = "<tool_call>\n{\"name\": \"shell\"}\n</tool_call>";
+        let (outcome, _) = summarise_against(vec![("tool_calls", ""), ("stop", call)], true).await;
+        assert!(outcome.result.is_err() && outcome.partial.is_none());
+    }
+
+    #[tokio::test]
+    async fn segments_and_other_failures_are_not_retried() {
+        let (outcome, sent) = summarise_against(vec![("tool_calls", "")], false).await;
+        assert!(outcome.result.is_err());
+        assert_eq!(sent.len(), 1);
+        let (outcome, sent) = summarise_against(vec![("length", "half")], true).await;
+        assert!(outcome.result.is_err());
+        assert_eq!(sent.len(), 1);
     }
 
     /// Idle work with one staged segment, and more pending, in a context far

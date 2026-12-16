@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.60] - 2026-12-16
+
+### Fixed
+
+- A long run could stop with "does not fit the model's context" while most of its context was
+  old thinking: `keep_thoughts` trimmed only after a summary had succeeded, and the emergency
+  path left the recent messages alone. At the compaction threshold the older thoughts now go
+  first, and no summary is made if that frees enough. A request that still does not fit gives
+  up the remaining thinking and then the length of large recent tool outputs before it is held.
+- A summary answered with a tool call failed the compaction. It is now asked for once more,
+  with `tool_choice: "none"`.
+
 ## [0.5.59] - 2026-12-16
 
 ### Fixed
