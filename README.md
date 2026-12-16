@@ -527,13 +527,23 @@ would refuse:
   output cap. If at least 1,000 characters were written, the text up to the
   last complete line is used, with a note that it was cut off. The next
   attempt would read the same conversation and stop at the same cap.
+- **Old thoughts go first.** When the context reaches the threshold, Chatus
+  leaves out the thinking of all but the `keep_thoughts` newest replies, the
+  recent messages' included. If that brings the context to 85% of the
+  threshold or less, work goes on without a summary. Otherwise the summary
+  is made of the trimmed history.
+- **A summary answered with a tool call is asked for again,** once, with
+  `tool_choice: "none"`. In the middle of a task the model tends to take its
+  next step instead of summarising.
 - **A request is never sent past the window.** If the summary fails and a
-  reply would still not fit, Chatus frees space without the model. First it
-  leaves out the thinking of older replies, oldest first. Then it replaces
-  the largest older tool outputs with a short note saying what they were. It
-  stops below the compaction threshold, and the recent messages stay
-  unchanged. If even that is not enough, the request is not sent, and
-  continuous operation is held.
+  reply would still not fit, Chatus frees space without the model, in this
+  order, until it does: the thinking of all but the newest replies; the
+  thinking of older replies and the largest older tool outputs, replaced by
+  a short note saying what they were; the thinking that is left; and last,
+  the largest remaining tool outputs, recent ones included, are cut to their
+  start and end, with the full text saved for the model to read. If even
+  that is not enough, the request is not sent, and continuous operation is
+  held.
 - **A refused request is retried once.** If the server still refuses a
   request as too long, Chatus takes the prompt size the server reports and
   makes room. Then it sends the request again, once per reply. Chatus

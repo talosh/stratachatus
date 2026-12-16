@@ -117,15 +117,12 @@ impl ApiClient {
     pub async fn summary_stream(
         &self,
         request: ChatRequest,
+        no_tools: bool,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<()> {
-        self.stream_request(
-            request,
-            serde_json::json!({"strata_checkpoint": false}),
-            tx,
-            true,
-        )
-        .await
+        let extra = serde_json::json!({"strata_checkpoint": false});
+        self.stream_request_as(request, extra, tx, true, no_tools)
+            .await
     }
 
     async fn stream_request(
@@ -135,8 +132,25 @@ impl ApiClient {
         tx: mpsc::UnboundedSender<StreamEvent>,
         summary: bool,
     ) -> Result<()> {
+        self.stream_request_as(request, extra, tx, summary, false)
+            .await
+    }
+
+    /// `no_tools`: the tools stay declared but may not be called. Standard
+    /// OpenAI, so it is sent to every server.
+    async fn stream_request_as(
+        &self,
+        request: ChatRequest,
+        extra: serde_json::Value,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+        summary: bool,
+        no_tools: bool,
+    ) -> Result<()> {
         let url = format!("{}/chat/completions", self.server.url);
-        let body = full_body(&self.server.url, &request, extra)?;
+        let mut body = full_body(&self.server.url, &request, extra)?;
+        if no_tools {
+            body["tool_choice"] = "none".into();
+        }
         let mut req = self.http.post(&url).json(&body);
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
