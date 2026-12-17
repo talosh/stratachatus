@@ -13,9 +13,13 @@ pub const MARK: &str = "[[chatus-image:";
 const END: &str = "]]";
 /// Pictures a message may carry (strata's reader takes ~1,000 tokens per 1080p frame).
 const MAX_PER_MESSAGE: usize = 4;
+/// What one picture is counted as in the context estimate.
+const TOKENS_PER_PICTURE: u64 = 1000;
+/// No picture file is read beyond this.
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
-fn media_dir() -> PathBuf {
+pub fn media_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("chatus")
@@ -45,7 +49,12 @@ pub fn save(data: &str, mime: &str) -> Result<String> {
     let dir = media_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{:016x}.dataurl", fnv(&url)));
-    if !path.exists() {
+    if path.exists() {
+        // Housekeeping goes by age: a picture that came again is in use.
+        if let Ok(f) = std::fs::File::options().append(true).open(&path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    } else {
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, &url)?;
         std::fs::rename(&tmp, &path)?;
@@ -53,21 +62,47 @@ pub fn save(data: &str, mime: &str) -> Result<String> {
     Ok(format!("{MARK}{}{END}", path.display()))
 }
 
-/// The text without marker lines, and the marked paths in order.
+/// The path in a marker line as [`save`] writes it: alone on its line, naming a file in the media dir.
+fn marked_path(line: &str) -> Option<&str> {
+    let path = line.trim().strip_prefix(MARK)?.strip_suffix(END)?;
+    let p = std::path::Path::new(path);
+    (path.ends_with(".dataurl") && p.parent() == Some(media_dir().as_path())).then_some(path)
+}
+
+/// The text without marker lines, and the marked paths in order. Anything else that looks like a marker is text.
 fn split(text: &str) -> (String, Vec<String>) {
     let mut paths = vec![];
     let mut rest = String::with_capacity(text.len());
-    let mut s = text;
-    while let Some(i) = s.find(MARK) {
-        let Some(j) = s[i + MARK.len()..].find(END) else {
-            break;
-        };
-        rest.push_str(&s[..i]);
-        paths.push(s[i + MARK.len()..i + MARK.len() + j].to_string());
-        s = &s[i + MARK.len() + j + END.len()..];
+    for line in text.split_inclusive('\n') {
+        match marked_path(line) {
+            Some(p) => paths.push(p.to_string()),
+            None => rest.push_str(line),
+        }
     }
-    rest.push_str(s);
-    (rest.trim_end().to_string(), paths)
+    if paths.is_empty() {
+        (rest, paths)
+    } else {
+        (rest.trim_end().to_string(), paths)
+    }
+}
+
+/// What the pictures of a message add to its size in tokens.
+pub fn est_tokens(role: &str, text: &str) -> u64 {
+    if !matches!(role, "tool" | "user") || !text.contains(MARK) {
+        return 0;
+    }
+    let n = text.lines().filter_map(marked_path).count();
+    n.min(MAX_PER_MESSAGE) as u64 * TOKENS_PER_PICTURE
+}
+
+fn read_picture(path: &str) -> Option<String> {
+    // Looked at before it is opened: not a link, a pipe or a device.
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let url = std::fs::read_to_string(path).ok()?;
+    url.starts_with("data:image/").then_some(url)
 }
 
 /// Rewrites the request body's marked messages (user and tool) into content arrays with `image_url` parts. A picture
@@ -88,16 +123,14 @@ pub fn expand(body: &mut Value) {
             continue;
         }
         let (mut text, paths) = split(text);
+        if paths.is_empty() {
+            continue;
+        }
         let mut parts = vec![];
         for p in paths.iter().take(MAX_PER_MESSAGE) {
-            let ok = p.ends_with(".dataurl")
-                && PathBuf::from(p).starts_with(media_dir())
-                && !p.contains("..");
-            match std::fs::read_to_string(p) {
-                Ok(url) if ok && url.starts_with("data:image/") => {
-                    parts.push(json!({"type": "image_url", "image_url": {"url": url}}))
-                }
-                _ => text.push_str("\n(a picture from this tool result is no longer available)"),
+            match read_picture(p) {
+                Some(url) => parts.push(json!({"type": "image_url", "image_url": {"url": url}})),
+                None => text.push_str("\n(a picture from this tool result is no longer available)"),
             }
         }
         if paths.len() > MAX_PER_MESSAGE {
@@ -143,8 +176,13 @@ mod tests {
 
     #[test]
     fn missing_or_foreign_file_is_a_note() {
-        let mut body =
-            json!({"messages": [{"role": "tool", "content": "r [[chatus-image:/etc/passwd]]"}]});
+        let foreign = "r\n[[chatus-image:/etc/passwd]]";
+        let mut body = json!({"messages": [{"role": "tool", "content": foreign}]});
+        expand(&mut body);
+        assert_eq!(body["messages"][0]["content"], foreign);
+        let gone = media_dir().join("no-such-picture.dataurl");
+        let mut body = json!({"messages": [
+            {"role": "tool", "content": format!("r\n{MARK}{}{END}", gone.display())}]});
         expand(&mut body);
         let parts = body["messages"][0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
@@ -154,6 +192,46 @@ mod tests {
                 .unwrap()
                 .contains("no longer available")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marked_path_outside_the_media_dir_is_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("x.dataurl");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string; opening a FIFO nobody writes to blocks.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let text = format!("{MARK}{}{END}", fifo.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            expand(&mut json!({"messages": [{"role": "tool", "content": text}]}));
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .expect("expand opened the file");
+    }
+
+    #[test]
+    fn text_that_mentions_the_marker_is_left_alone() {
+        let text = "pub const MARK: &str = \"[[chatus-image:\";\nfn kept() {}\nlet a = b[c[0]];";
+        let mut body = json!({"messages": [{"role": "tool", "content": text}]});
+        expand(&mut body);
+        assert_eq!(body["messages"][0]["content"], text);
+    }
+
+    #[test]
+    fn a_picture_counts_towards_the_context() {
+        let mark = save("iVBORw0KGgo=", "image/png").unwrap();
+        let message = |role: &str| crate::api::types::Message {
+            role: role.into(),
+            content: Some(mark.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        assert!(crate::compact::est_tokens(&message("tool")) >= 1000);
+        assert!(crate::compact::est_tokens(&message("assistant")) < 200);
     }
 
     #[test]

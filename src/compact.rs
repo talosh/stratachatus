@@ -24,7 +24,9 @@ pub fn est_text_tokens(s: &str) -> u64 {
 /// Rough token estimate of a message (text + tool calls + per-message
 /// overhead), used where the server has not reported real numbers yet.
 pub fn est_tokens(m: &Message) -> u64 {
-    let mut t = m.content.as_deref().map_or(0, est_text_tokens);
+    let mut t = m.content.as_deref().map_or(0, |c| {
+        est_text_tokens(c) + crate::api::media::est_tokens(&m.role, c)
+    });
     t += m.reasoning_content.as_deref().map_or(0, est_text_tokens);
     if let Some(ref calls) = m.tool_calls {
         for c in calls {

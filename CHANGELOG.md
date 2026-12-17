@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.63] - 2026-12-17
+
+### Fixed
+
+- Control characters in a message or a tool's output were printed to the terminal as they were.
+  A single SO (`\x0e`) or `ESC ( 0` switched the terminal to the line-drawing charset and turned
+  all text into symbols. They are now drawn as spaces.
+- A long chat on a seamless strata server kept being called larger than the model's context. The
+  server sends the token count after the end of the reply, and until it arrived chatus counted
+  the whole uncompacted history; a request sent in between was taken for an oversized one. A
+  reply now ends once its count is in, or after 2 seconds without one.
+- A connection lost while the server was compacting an oversized conversation was taken for
+  "the server cannot compact this", and chatus went on to drop history itself. A lost connection
+  no longer counts as that; an error from the server still does.
+- A picture marker in a tool result or message made chatus open whatever path it named before
+  checking the path. Only marker lines naming a file in the media cache are read now, and other
+  text that looks like a marker is no longer cut out.
+- Saved tool pictures were never deleted. They now follow `cache_keep_days`.
+- Tool pictures were left out of the context estimate. Each counts as 1,000 tokens.
+
 ## [0.5.62] - 2026-12-16
 
 ### Fixed
