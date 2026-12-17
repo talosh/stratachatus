@@ -180,13 +180,30 @@ impl ApiClient {
             sent: Some(sent),
             ..Default::default()
         };
-        while let Some(chunk) = stream.next().await {
+        let mut usage_by = None;
+        loop {
+            let next = match usage_by {
+                Some(deadline) if !reader.done_sent => {
+                    match tokio::time::timeout_at(deadline, stream.next()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            reader.done(&tx);
+                            continue;
+                        }
+                    }
+                }
+                _ => stream.next().await,
+            };
+            let Some(chunk) = next else { break };
             let chunk = match chunk {
                 Ok(c) => c,
                 Err(_) if reader.finished => break, // the reply itself is complete
                 Err(e) => return Err(e).context("stream read error"),
             };
             reader.feed(&chunk, &tx)?;
+            if reader.finished && usage_by.is_none() {
+                usage_by = Some(tokio::time::Instant::now() + USAGE_GRACE);
+            }
         }
         reader.end(&tx)?;
         if summary && !reader.normal_stop {
@@ -225,11 +242,18 @@ impl std::error::Error for SummaryIncomplete {}
 
 /// Turns the bytes of a reply into events. Works on bytes until a line is
 /// complete: a network chunk may end in the middle of a character.
+/// How long a finished reply waits for its usage chunk.
+const USAGE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Default)]
-struct SseReader {
+pub(crate) struct SseReader {
     buf: Vec<u8>,
-    /// A finish_reason arrived (Done was sent).
+    /// A finish_reason arrived.
     finished: bool,
+    /// Done has been sent. It waits for the usage chunk, which strata sends
+    /// after the finish_reason: a request that follows the reply before its
+    /// count arrives would size the whole uncompacted history.
+    done_sent: bool,
     normal_stop: bool,
     finish: Option<String>,
     /// The "[DONE]" line arrived.
@@ -242,13 +266,23 @@ struct SseReader {
 }
 
 impl SseReader {
-    fn feed(&mut self, chunk: &[u8], tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<()> {
+    pub(crate) fn feed(
+        &mut self,
+        chunk: &[u8],
+        tx: &mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<()> {
         self.buf.extend_from_slice(chunk);
         while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
             self.line(&String::from_utf8_lossy(&line), tx)?;
         }
         Ok(())
+    }
+
+    fn done(&mut self, tx: &mpsc::UnboundedSender<StreamEvent>) {
+        if !std::mem::replace(&mut self.done_sent, true) {
+            let _ = tx.send(StreamEvent::Done);
+        }
     }
 
     /// The connection closed.
@@ -261,8 +295,8 @@ impl SseReader {
             if !self.done_line {
                 anyhow::bail!("the connection closed before the reply was complete");
             }
-            let _ = tx.send(StreamEvent::Done);
         }
+        self.done(tx);
         Ok(())
     }
 
@@ -274,10 +308,16 @@ impl SseReader {
         if let Some(data) = line.trim().strip_prefix("data:").map(str::trim) {
             if data == "[DONE]" {
                 self.done_line = true;
+                if self.finished {
+                    self.done(tx);
+                }
             } else if data.contains("\"error\"")
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(data)
                 && let Some(e) = v.get("error").filter(|e| !e.is_null())
             {
+                if self.finished {
+                    self.done(tx); // the reply itself is complete
+                }
                 let msg = e.get("message").and_then(|m| m.as_str());
                 anyhow::bail!("server error: {}", msg.map_or(e.to_string(), String::from));
             }
@@ -307,7 +347,6 @@ impl SseReader {
                 }
             }
             if choice.finish_reason.is_some() && !self.finished {
-                let _ = tx.send(StreamEvent::Done);
                 self.normal_stop = choice.finish_reason.as_deref() == Some("stop");
                 self.finish = choice.finish_reason.clone();
                 self.finished = true;
@@ -325,6 +364,9 @@ impl SseReader {
                 .and_then(Speed::from_timings)
                 .or_else(|| Speed::measured(&usage, self.sent?, self.first?, self.last?));
             let _ = tx.send(StreamEvent::Usage(usage));
+            if self.finished {
+                self.done(tx);
+            }
         }
         Ok(())
     }
@@ -471,6 +513,8 @@ fn wants_progress(url: &str) -> bool {
 /// went stale. Not part of the rendered prompt, so the cache is unaffected.
 pub fn request_body(request: &crate::api::types::ChatRequest) -> Result<serde_json::Value> {
     let mut body = serde_json::to_value(request)?;
+    // pictures tools returned (marker lines) go out as image_url parts
+    crate::api::media::expand(&mut body);
     if request.stream {
         body["stream_options"] = serde_json::json!({"include_usage": true});
     }
@@ -505,6 +549,53 @@ mod tests {
             Ok(super::StreamEvent::ServerWait(15))
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_reply_ends_even_if_the_server_holds_the_stream_open_without_usage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0; 4096]).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+                .await
+                .unwrap();
+            // Keep-alives only: no usage, no [DONE], no close.
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if sock.write_all(b": keep-alive\n\n").await.is_err() {
+                    break;
+                }
+            }
+        });
+        let client = super::ApiClient::new(crate::config::settings::ServerConfig {
+            name: "test".into(),
+            url,
+            api_key: None,
+        });
+        let request = crate::api::types::ChatRequest {
+            model: "m".into(),
+            messages: vec![],
+            stream: true,
+            tools: None,
+            think: false,
+            max_tokens: None,
+            reasoning_effort: None,
+            chat_template_kwargs: None,
+            reasoning_budget_tokens: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            client
+                .stream_request_as(request, serde_json::Value::Null, tx, false, false)
+                .await
+        });
+        let event = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv()).await;
+        task.abort();
+        server.abort();
+        assert!(matches!(event, Ok(Some(super::StreamEvent::Done))));
     }
 
     #[test]

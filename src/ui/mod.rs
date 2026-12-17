@@ -62,6 +62,18 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     prompt::draw(f, app, theme, v_chunks[2]);
     menu::draw(f, app, theme, v_chunks[3]);
     input::draw(f, app, theme, v_chunks[4]);
+    blank_control_characters(f.buffer_mut());
+}
+
+/// `Paragraph` puts control characters into cells as they are, and the backend
+/// prints them: one SO from a tool's output leaves the whole terminal in the
+/// line-drawing charset, and an ESC can do worse.
+fn blank_control_characters(buffer: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buffer.content {
+        if cell.symbol().contains(char::is_control) {
+            cell.set_symbol(" ");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -71,6 +83,27 @@ mod tests {
     use super::*;
     use crate::app::{ChatEntry, TodoItem};
     use crate::config::theme::ColorDepth;
+
+    #[test]
+    fn control_characters_in_output_never_reach_the_terminal() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Default::default(), Default::default(), tx, None).unwrap();
+        // SO and ESC ( 0 both switch a terminal to the line-drawing charset.
+        app.messages.push(ChatEntry::ToolCall {
+            name: "shell".into(),
+            command: "echo \x0e a \x1b(0 b \u{9b}2J".into(),
+            status: "allowed".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| draw(f, &app, &Theme::dark())).unwrap();
+        for cell in terminal.backend().buffer().content() {
+            assert!(
+                !cell.symbol().contains(char::is_control),
+                "{:?}",
+                cell.symbol()
+            );
+        }
+    }
 
     #[test]
     fn terminal_canvas_and_status_text_inherit_the_profile_colors() {
