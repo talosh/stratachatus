@@ -222,7 +222,35 @@ impl App {
         };
         let busy = !self.idle();
         let ended = self.auto.observe(busy, Instant::now(), pause);
+        if ended {
+            self.auto_wake();
+        }
         self.auto_heartbeat(!ended);
+    }
+
+    /// Tick when the next cycle is due: the periodic tick alone would add up
+    /// to 10 seconds. Not quite at once, so the main loop first sees the chat
+    /// idle (memory extraction starts there). If something holds the cycle
+    /// back then, the periodic tick picks it up.
+    fn auto_wake(&self) {
+        let now = Instant::now();
+        let Some((at, _)) = self
+            .auto_entry()
+            .and_then(|e| self.auto.next(now, e.max_per_hour))
+        else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let delay = at
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(200));
+        let tx = self.event_tx.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(crate::event::AppEvent::IdleTick);
+        });
     }
 
     /// Start the next cycle when everything allows it (see `crate::autonomy`).
@@ -1038,7 +1066,7 @@ mod tests {
         );
         assert!(
             app.handle_schedule_command(None)
-                .contains("Loop — continuous · pause 30s · max 30/h · no next_cycle · disabled")
+                .contains("Loop — continuous · pause 0s · max 30/h · no next_cycle · disabled")
         );
     }
 
