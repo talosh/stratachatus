@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.64] - 2026-12-17
+
+### Changed
+
+- Continuous operation starts the next cycle as soon as the last one ends. `pause` defaults to
+  `0s` and may be set that low, and a due cycle no longer waits for the 10-second tick. Turns
+  that call no tool still back off.
+
 ## [0.5.63] - 2026-12-17
 
 ### Fixed
