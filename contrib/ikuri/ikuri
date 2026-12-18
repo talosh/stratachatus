@@ -1,10 +1,27 @@
 #!/bin/bash
 # ikuri: chatus with live voice, in /nvme/ikuri with its own prompts, skills and tools. Start it and talk.
 #   ikuri [chatus options, e.g. --continue]     the microphone is open until you leave (or /live off)
+#   ikuri remote [chatus options]               the same through a phone on the telepresence page: it is the ears, mouth and eyes
 #   ikuri classic                               the former one: `listen` in a loop, older recognisers
 U=http://127.0.0.1:8097/status
 [ "$1" = classic ] && { shift; exec /nvme/ikuri/bin/ikuri "$@"; }
 state() { curl -s -m 2 $U | grep -o '"listening":[a-z]*'; }
+W=room; [ "$1" = remote ] && { shift; W=remote; }
+T=${IKURI_LOGS:-/nvme/ikuri/logs/live}
+if systemctl is-active -q ikuri-speech; then
+  [ "$(cat $T/where 2>/dev/null || echo room)" = $W ] || { echo "ikuri is already running for the $(cat $T/where 2>/dev/null || echo room): leave that one first (or: sudo systemctl stop ikuri-speech)"; exit 1; }
+else
+  if [ $W = remote ]; then
+    tp=$(command -v telepresence || echo ~/.local/bin/telepresence)
+    "$tp" status >/dev/null 2>&1 || { echo "telepresence is not running: systemctl --user start telepresence"; exit 1; }
+    # the greeting is for the one who calls: wait until somebody does
+    if ! "$tp" status | grep -qE '"state": "(connected|degraded)"'; then
+      printf 'open the telepresence page on the phone and press Connect (Ctrl-C to give up) '
+      until "$tp" status 2>/dev/null | grep -qE '"state": "(connected|degraded)"'; do printf .; sleep 1; done; echo
+    fi
+  fi
+  (umask 077; mkdir -p $T; echo $W > $T/where)
+fi
 sudo systemctl start ikuri-speech || exit 1
 printf 'starting the voice and the ears '
 for i in $(seq 1 90); do [ -n "$(state)" ] && break; systemctl is-active -q ikuri-speech || break; printf .; sleep 1; done; echo
@@ -13,4 +30,4 @@ for i in $(seq 1 90); do [ -n "$(state)" ] && break; systemctl is-active -q ikur
 end() { trap - EXIT; for i in 1 2 3 4 5; do [ "$(state)" = '"listening":true' ] || break; sleep 1; done; [ "$(state)" = '"listening":true' ] || sudo systemctl stop ikuri-speech; }
 trap end EXIT; trap 'exit 129' HUP TERM
 cd "${IKURI_DIR:-/nvme/ikuri}" || exit 1
-/home/agent/.local/lib/ikuri/ikuri --yolo "$@"
+"${IKURI_CHATUS:-/home/agent/.local/lib/ikuri/ikuri}" --yolo "$@"

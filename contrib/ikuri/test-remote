@@ -1,0 +1,15 @@
+#!/bin/bash
+# The speech service in remote mode, end to end, with the real models: contrib/ikuri/test-remote [speech.wav]
+# A private audio server with stand-ins for the virtual devices of telepresence and for the room's microphone and
+# loudspeaker: nothing is heard in the room, nothing of the room is heard. Needs the GPUs, ports 8096, 8097 and 8101
+# free (so: ikuri not running), and /dev/video10 for the camera part (left out without it). About a minute.
+H=$(cd "$(dirname "$0")" && pwd); D=$(mktemp -d /tmp/ikuri-test.XXXXXX); trap 'rm -rf "$D"' EXIT
+for p in 8096 8097 8101; do ! curl -s -m 1 "http://127.0.0.1:$p/status" >/dev/null || { echo "port $p is in use: leave ikuri first"; exit 1; }; done
+mkdir -p $D/rt $D/cfg/wireplumber/main.lua.d $D/cfg/wireplumber/bluetooth.lua.d $D/state $D/log; chmod 700 $D/rt
+printf 'alsa_monitor.enabled = false\nv4l2_monitor.enabled = false\nlibcamera_monitor.enabled = false\n' > $D/cfg/wireplumber/main.lua.d/89-off.lua
+echo 'bluez_monitor.enabled = false' > $D/cfg/wireplumber/bluetooth.lua.d/89-off.lua
+export XDG_RUNTIME_DIR=$D/rt XDG_CONFIG_HOME=$D/cfg XDG_STATE_HOME=$D/state
+unset DBUS_SESSION_BUS_ADDRESS PULSE_SERVER PIPEWIRE_REMOTE
+dbus-run-session -- bash -c '
+  pipewire 2>/dev/null & a=$!; sleep 1; wireplumber >/dev/null 2>&1 & b=$!; pipewire-pulse 2>/dev/null & c=$!; sleep 2
+  python3 -I "$0/test_remote.py" "$@"; rc=$?; kill $a $b $c; wait; exit $rc' "$H" "$D" "${1:-/nvme/speechlab/data/talk/q1.wav}"

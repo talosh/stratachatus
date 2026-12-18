@@ -2,17 +2,44 @@
 # ikuri's speech service: the voice, the ears and the camera behind http://127.0.0.1:8097 (run by ikuri-speech.service).
 # The microphone opens when ikuri connects (GET /events) and closes when it leaves. Sound is never kept.
 # IKURI_PLAY=file.raw (s16le, 16 kHz): a recording in a simulated room instead of microphone and loudspeaker, for tests.
-S=/nvme/speechlab; K=/nvme/ikuri; T=$K/logs/live; F=$T/voice.fifo
-MIC=${IKURI_MIC:-plughw:CARD=C615,DEV=0}; OUT=${IKURI_OUT:-plughw:CARD=Intel,DEV=0}; L=${IKURI_LANG-en,uk}
+# `ikuri remote` writes "remote" into logs/live/where (or set IKURI_WHERE): ears, mouth and eyes are then a phone,
+# through the virtual microphone, loudspeaker and camera of the telepresence service.
+S=/nvme/speechlab; K=/nvme/ikuri; T=${IKURI_LOGS:-$K/logs/live}; F=$T/voice.fifo; L=${IKURI_LANG-en,uk}
 umask 077; mkdir -p $T; exec > $T/speech.log 2>&1   # what people say stays in this folder, not in the system journal
+W=${IKURI_WHERE:-$(cat $T/where 2>/dev/null)}; CAM=(); ECHO=
+if [ "$W" = remote ]; then
+  command -v pactl >/dev/null || { echo "remote: pactl is missing"; exit 1; }
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} LC_ALL=C.UTF-8   # the audio server is the user's
+  TM=telepresence_microphone; TS=telepresence_speaker
+  # (IKURI_MIC and IKURI_OUT name the room's devices, the service may have them set: not for here)
+  MIC=${IKURI_REMOTE_MIC:-pulse:$TM}; OUT=${IKURI_REMOTE_OUT:-pulse:$TS}; ECHO=far   # the phone cancels its own echo
+  CAM=(--dev "${IKURI_REMOTE_CAM:-/dev/video10}" --format YU12)
+  # both devices must be there: the audio server gives a missing one's part to the room's microphone or loudspeaker
+  here() { pactl list short sources | cut -f2 | grep -qx $TM && pactl list short sinks | cut -f2 | grep -qx $TS; }
+  here || { echo "remote: no virtual microphone and loudspeaker: is telepresence running? (systemctl --user start telepresence)"; exit 1; }
+else
+  MIC=${IKURI_MIC:-plughw:CARD=C615,DEV=0}; OUT=${IKURI_OUT:-plughw:CARD=Intel,DEV=0}
+fi
 up() { curl -s -m 2 "http://127.0.0.1:$1/status" >/dev/null; }
 up 8097 && { echo "another voice server is on :8097 (ikuri.service, or ikuri-live?)"; exit 1; }
 rm -f $F; mkfifo $F
 trap 'kill $(jobs -p) 2>/dev/null; wait; rm -f $F' EXIT; trap 'exit 0' TERM INT
 $K/voxrs/target/release/voxrs serve 1 8096 "file:$F,raw" > $T/voice.log 2>&1 &
-if ! up 8101; then /nvme/yolo/.venv/bin/python $K/bin/vision.py --port 8101 >> $K/logs/vision.log 2>&1 & fi
+# a camera worker that is left over from elsewhere may be looking at the other camera
+if up 8101 && [ "$W" = remote ] && ! curl -s -m 2 http://127.0.0.1:8101/status | grep -q "\"dev\": \"${CAM[1]}\""; then
+  echo "remote: a camera worker for another camera is on :8101 (ikuri-down stops it)"; exit 1
+fi
+if ! up 8101; then /nvme/yolo/.venv/bin/python $K/bin/vision.py --port 8101 "${CAM[@]}" >> $K/logs/vision.log 2>&1 & fi
 A=(serve=127.0.0.1:8097 voice=127.0.0.1:8096 "fifo=$F" "mic=$MIC" "book=$T/voices.json" "log=$T/$(date +%Y%m%d-%H%M%S).jsonl")
 [ -n "$L" ] && A+=("lang=$L")
+[ -n "$ECHO" ] && A+=("echo=$ECHO")
 if [ -n "$IKURI_PLAY" ]; then A+=("play=$IKURI_PLAY" out=sim "sim=${IKURI_ROOM:-$S/data/talk/room3.f32}"); else A+=("out=$OUT"); fi
-$S/bin/voxrs-live live $S/models/packed $S/models/DiCoW_v3_3_large/tokenizer.json mic 0 "${A[@]}" &
-wait $!
+$S/bin/voxrs-live live $S/models/packed $S/models/DiCoW_v3_3_large/tokenizer.json mic 0 "${A[@]}" & E=$!
+if [ "$W" = remote ]; then
+  # fail closed: when a virtual device goes away, the audio server moves the recording and the voice to the room's
+  ( exec 3< <(exec pactl subscribe); P=$!; trap 'kill $P 2>/dev/null' EXIT; trap 'exit 0' TERM
+    while here && read -r ev <&3; do while [[ $ev != *"'remove' on s"* ]] && read -r ev <&3; do :; done; done
+    echo "remote: the virtual microphone or loudspeaker is gone: stopping, so that nothing moves to the room"
+    pkill -x -P $E 'arecord|aplay'; kill $$ ) &
+fi
+wait $E
