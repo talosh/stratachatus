@@ -1605,7 +1605,14 @@ impl App {
 
     pub fn handle_stream_failed(&mut self, error: String) {
         if std::mem::take(&mut self.oversize_sent) {
-            self.oversize_refused = true;
+            // A lost connection says nothing about the server. Any other
+            // failure does: asking again would most likely fail the same way.
+            let lost = [
+                "failed to connect to server",
+                "stream read error",
+                "the connection closed before the reply was complete",
+            ];
+            self.oversize_refused = !lost.iter().any(|e| error.starts_with(e));
             if crate::compact::is_context_overflow(&error) && self.streaming_buffer.is_empty() {
                 self.waiting_for_response = false;
                 self.prompt_progress = None;

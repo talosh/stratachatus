@@ -43,6 +43,9 @@ pub const STALL: Duration = Duration::from_secs(600);
 pub const MAX_WAIT_MINUTES: u64 = 720;
 /// A heartbeat this old belongs to a chatus that is gone.
 pub const STALE: Duration = Duration::from_secs(60);
+/// The least the backoff after turns without a tool call doubles from: with
+/// no pause between cycles, a model with nothing to do would spin.
+const MIN_BACKOFF_BASE: Duration = Duration::from_secs(10);
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// Who started the current turn.
@@ -353,7 +356,8 @@ impl Autonomy {
         }
         let mut next = (pause, Why::Pause);
         if self.quiet > 1 {
-            next = (scale(pause, self.quiet - 1), Why::Backoff(self.quiet));
+            let base = pause.max(MIN_BACKOFF_BASE);
+            next = (scale(base, self.quiet - 1), Why::Backoff(self.quiet));
         }
         if self.errors > 0 {
             let d = scale(Duration::from_secs(60), self.errors - 1).max(pause);
@@ -558,6 +562,24 @@ mod tests {
     fn ended(a: &mut Autonomy, now: Instant) {
         assert!(!a.observe(true, now, PAUSE));
         assert!(a.observe(false, now, PAUSE));
+    }
+
+    #[test]
+    fn without_a_pause_work_goes_on_at_once_and_idle_turns_still_back_off() {
+        let now = Instant::now();
+        let mut a = Autonomy::default();
+        let mut turn = |tools: usize| {
+            a.count_tools(tools);
+            a.observe(true, now, Duration::ZERO);
+            a.observe(false, now, Duration::ZERO);
+            a.due.as_ref().unwrap().0 - now
+        };
+        assert_eq!(turn(3), Duration::ZERO);
+        assert_eq!(turn(1), Duration::ZERO);
+        assert_eq!(turn(0), Duration::ZERO);
+        assert_eq!(turn(0), Duration::from_secs(20));
+        assert_eq!(turn(0), Duration::from_secs(40));
+        assert_eq!(turn(1), Duration::ZERO);
     }
 
     fn wait_of(a: &Autonomy, now: Instant) -> Duration {

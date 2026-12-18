@@ -933,7 +933,6 @@ waiting for you.
 ```markdown
 ## Autonomous operation
 - when: continuous
-- pause: 30s
 - max: 30 per hour
 
 Review your current operational state, select the next highest-value
@@ -942,7 +941,7 @@ activity and continue pursuing your permanent objective.
 
 | Key | Values |
 |---|---|
-| `pause` | time between cycles: `30s` (default), `2m`, `1h`; at least `10s` |
+| `pause` | time between cycles: `0` or `0s` (default: at once), `30s`, `2m`, `1h` |
 | `max` | cycles per hour: `30` (default), `0` for no limit |
 | `wait` | the longest the model may put off a cycle with `next_cycle`: `1m` to `12h`. Leave it out and `next_cycle` is not offered: each cycle follows the last after `pause` |
 
@@ -953,7 +952,7 @@ starts when all of these are true:
 - the model is idle, the input line is empty and no key was pressed for a
   minute;
 - the pause has passed. It doubles after each turn that called no tool (up
-  to 30 minutes), grows after a failed request (1, 2, 4… minutes) and is 2
+  to 30 minutes, from at least 10 seconds), grows after a failed request (1, 2, 4… minutes) and is 2
   minutes after a message of yours;
 - fewer than `max` cycles started in the last hour;
 - no context compression is running (it gets up to 3 minutes to finish).

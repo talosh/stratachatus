@@ -186,6 +186,7 @@ impl App {
         let mut dirs = Vec::new();
         dirs.extend(self.tool_output_dir.clone());
         dirs.extend(dirs::cache_dir().map(|d| d.join("chatus/research")));
+        dirs.push(crate::api::media::media_dir());
         let keep_days = self.config.history.cache_keep_days;
         let logs = crate::transcript::chatus_logs();
         std::thread::spawn(move || crate::transcript::housekeeping(&dirs, &logs, keep_days));

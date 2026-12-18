@@ -2970,6 +2970,60 @@ mod tests {
         assert!(!app.hand_to_server(true));
     }
 
+    #[tokio::test]
+    async fn a_reply_whose_usage_comes_late_is_not_taken_for_an_oversized_conversation() {
+        // A long seamless chat: huge here, 12k as the server sends it on.
+        let mut app = oversized();
+        app.context_used = Some((12_000, false));
+        app.usage_conv_len = app.conversation.len();
+        app.waiting_for_response = true;
+        app.streaming_reply = true;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut reader = crate::api::client::SseReader::default();
+        // As strata sends it: the finish_reason first, the usage in a later chunk.
+        let chunks: [&[u8]; 2] = [
+            b"data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":12050,\"completion_tokens\":2,\"total_tokens\":12052}}\n\n",
+        ];
+        for chunk in chunks {
+            reader.feed(chunk, &tx).unwrap();
+            while let Ok(event) = rx.try_recv() {
+                app.handle_stream_event(event);
+            }
+            // Whatever has arrived so far, a request sent now must not look oversized.
+            assert!(
+                app.fits_window(),
+                "≈{} tokens",
+                app.estimate_prompt_tokens()
+            );
+        }
+        assert!(!app.waiting_for_response, "the reply must have ended");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_is_not_a_server_that_could_not_compact() {
+        let mut app = oversized();
+        assert!(app.hand_to_server(true));
+        app.handle_stream_failed("stream read error: connection reset by peer".into());
+        assert!(!app.oversize_refused);
+        assert!(app.hand_to_server(true));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_fails_an_oversized_request_is_not_asked_again() {
+        for error in [
+            "API error 500 Internal Server Error: compaction failed",
+            "API error 413 Payload Too Large: ",
+            "API error 504 Gateway Timeout: ",
+            "server error: out of memory",
+        ] {
+            let mut app = oversized();
+            assert!(app.hand_to_server(true));
+            app.handle_stream_failed(error.into());
+            assert!(!app.hand_to_server(true), "{error}");
+        }
+    }
+
     #[test]
     fn a_server_that_waits_for_its_compaction_leaves_our_summary_as_the_last_resort() {
         let mut app = app_with(|c| c.context.compact_at_tokens = 65_536);

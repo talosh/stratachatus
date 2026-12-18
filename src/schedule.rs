@@ -24,7 +24,7 @@
 //! missed  skip (default) | once: a run missed while chatus was not
 //!         running is sent once at startup.
 //! enabled true (default) | false
-//! pause   continuous only: time between cycles (default 30s, at least 10s)
+//! pause   continuous only: time between cycles (default 0s: at once)
 //! max     continuous only: cycles per hour (default 30; 0 = no limit)
 //! wait    continuous only: the longest the model may put off the next cycle
 //!         with next_cycle (1m to 12h). Without it next_cycle is not offered
@@ -65,9 +65,7 @@ pub enum When {
     Continuous,
 }
 
-pub const DEFAULT_PAUSE: Duration = Duration::from_secs(30);
-/// Scheduled messages are checked every 10 s.
-pub const MIN_PAUSE: Duration = Duration::from_secs(10);
+pub const DEFAULT_PAUSE: Duration = Duration::ZERO;
 /// next_cycle may put a cycle off by this much at most (`wait:`).
 pub const MIN_WAIT: Duration = Duration::from_secs(60);
 pub const MAX_WAIT: Duration = Duration::from_secs(12 * 3600);
@@ -555,16 +553,13 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             ));
             continue;
         }
-        let pause = match settings.get("pause").map(|p| parse_span(p)) {
+        // Zero needs no unit.
+        let pause = match settings.get("pause").map(|p| match p.trim() {
+            "0" => Ok(Duration::ZERO),
+            p => parse_span(p),
+        }) {
             None => DEFAULT_PAUSE,
-            Some(Ok(p)) if p >= MIN_PAUSE => p,
-            Some(Ok(_)) => {
-                errors.push(ctx(format!(
-                    "pause must be at least {}s",
-                    MIN_PAUSE.as_secs()
-                )));
-                continue;
-            }
+            Some(Ok(p)) => p,
             Some(Err(e)) => {
                 errors.push(ctx(e));
                 continue;
@@ -1096,7 +1091,7 @@ mod tests {
     fn continuous_entries() {
         let text = "## Loop\n- when: continuous\n- pause: 2m\n- max: 12 per hour\n- wait: 15m\n\nGo on.\n\n\
 ## Plain\n- when: continuously\n\nAgain.\n\n\
-## Fast\n- when: continuous\n- pause: 5s\n\nx\n\n\
+## Fast\n- when: continuous\n- pause: fast\n\nx\n\n\
 ## Pushy\n- when: continuous\n- mode: interrupt\n\nx\n\n\
 ## Hourly\n- when: every 1h\n- pause: 1m\n\nx\n\n\
 ## Long\n- when: continuous\n- wait: 1d\n\nx\n\n\
@@ -1118,7 +1113,11 @@ mod tests {
             err[4].contains("'Short'") && err[4].contains("1m to 12h"),
             "{err:?}"
         );
-        assert!(err[0].contains("'Fast'") && err[0].contains("at least 10s"));
+        assert!(err[0].contains("'Fast'"), "{err:?}");
+        for zero in ["0", "0s"] {
+            let text = format!("## Now\n- when: continuous\n- pause: {zero}\n\nx\n");
+            assert_eq!(parse(&text, Path::new("/p")).0[0].pause, Duration::ZERO);
+        }
         assert!(err[1].contains("'Pushy'") && err[1].contains("interrupt"));
         assert!(err[2].contains("'Hourly'") && err[2].contains("are for 'when: continuous' only"));
         assert_eq!(parse_per_hour("20/h"), Ok(20));
