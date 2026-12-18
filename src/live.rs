@@ -18,11 +18,14 @@ use crate::event::AppEvent;
 pub const NOTE: &str = "Live voice is on: there is no `listen` tool and no listening loop. What people in the room say \
 arrives by itself as user messages, in lines such as `[S1 en] Good evening.`: voice 1, speaking English. `S?2` is a \
 voice that is not recognised yet; a line `[S?2 is S5]` says later who it was. The words come from speech recognition, \
-so some may be misheard. You hear the room also while you speak. Answer with the `speak` tool, then end your turn. If \
-what you heard needs no answer, end your turn without speaking. When a message ends with `[They are still talking.]`, the \
-conversation goes on and more will follow: react at once, as people do in a lively conversation, with one short sentence \
-if you are asked or have something to add, or end your turn without speaking and listen on; not every remark needs an \
-answer.";
+so some may be misheard. You hear the room also while you speak. What you write is shown on the screen and is not \
+read aloud: that is how you answer normally, a question asked aloud included. `speak` is a tool like any other, for \
+when a voice is really useful, and only then: somebody asks to hear it (say, tell, read it out) or says they cannot \
+see the screen; something must not be missed; a story or a poem. Do not speak working notes, long or technical \
+answers, or the results of routine tasks. What you have spoken, do not write again. When people talk among themselves \
+and not to you, or what you heard needs no answer, end your turn without writing or speaking. When a message ends with \
+`[They are still talking.]`, the conversation goes on and more will follow: react at once if you are asked or have \
+something to add, in one short sentence, or end your turn and listen on; not every remark needs an answer.";
 
 /// Stands at the end of a message that was sent while people went on talking.
 pub const MORE: &str = "[They are still talking.]";
@@ -83,8 +86,6 @@ pub struct Live {
     pub cut: Option<Instant>,
     /// The next `send_user_text` is a spoken message.
     pub sending: bool,
-    /// The turn in progress answers something that was said.
-    pub by_voice: bool,
     /// The turn in progress reacts to people who are still talking: it thinks only briefly.
     pub quick: bool,
     pub greeted: bool,
@@ -233,32 +234,6 @@ pub async fn feed(server: ServerConfig, request: ChatRequest, start: bool) -> Fe
     }
 }
 
-/// Say it: for answers written instead of spoken.
-pub async fn speak(url: String, text: String) -> Result<(), String> {
-    let r = reqwest::Client::new()
-        .post(format!("{url}/speak"))
-        .json(&serde_json::json!({"text": text, "wait": false}))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    r.error_for_status().map(|_| ()).map_err(|e| e.to_string())
-}
-
-/// For the ear: no formatting marks, no code.
-pub fn plain(t: &str) -> String {
-    let mut out = String::new();
-    for (i, part) in t.split("```").enumerate() {
-        if i % 2 == 0 {
-            out += part;
-        }
-    }
-    out.replace(['*', '#', '`', '_', '|'], "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,14 +261,6 @@ mod tests {
         );
         assert_eq!(t(r#"{"ev":"tick","level":-42.0}"#), Ev::Level(-42.0));
         assert!(parse(r#"{"ev":"something new"}"#).is_none() && parse("nonsense").is_none());
-    }
-
-    #[test]
-    fn spoken_text_has_no_formatting() {
-        assert_eq!(
-            plain("**Well**, see:\n```\nlet x = 1;\n```\n\n# dear `friend`"),
-            "Well, see: dear friend"
-        );
     }
 
     #[test]

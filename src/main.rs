@@ -726,7 +726,6 @@ async fn main() -> Result<()> {
                     let done = matches!(stream_event, crate::api::client::StreamEvent::Done);
                     app.handle_stream_event(stream_event);
                     if done {
-                        app.live_done();
                         app.schedule_tick();
                     }
                 }

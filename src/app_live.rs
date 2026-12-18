@@ -167,9 +167,8 @@ impl App {
         if std::mem::replace(&mut self.live.greeted, true) || talked || !self.config.live.greet {
             return;
         }
-        self.live.by_voice = true;
         self.send_user_text(
-            "[Live voice has just started. Greet the room aloud in one or two sentences.]".into(),
+            "[Live voice has just started. Greet the room with the `speak` tool, in one or two sentences.]".into(),
             ChatEntry::System("Live voice started.".into()),
         );
     }
@@ -199,7 +198,6 @@ impl App {
             text.push('\n');
             text.push_str(live::MORE);
         }
-        self.live.by_voice = true;
         if self.compaction_blocks_input() {
             self.queued_input.push(text);
         } else if self.busy() {
@@ -292,38 +290,6 @@ impl App {
             self.live_feed();
         }
     }
-
-    /// After a reply: an answer to something spoken must be heard, also when the model wrote it instead.
-    pub fn live_done(&mut self) {
-        if !self.live.by_voice || self.busy() {
-            return;
-        }
-        self.live.by_voice = false;
-        let from = self
-            .conversation
-            .iter()
-            .rposition(|m| m.role == "user")
-            .map_or(0, |i| i + 1);
-        let turn = &self.conversation[from..];
-        let spoke = turn
-            .iter()
-            .filter_map(|m| m.tool_calls.as_ref())
-            .flatten()
-            .any(|c| c.function.name.ends_with("speak"));
-        let Some(text) = turn
-            .last()
-            .filter(|m| m.role == "assistant" && !spoke)
-            .and_then(|m| m.content.as_deref())
-            .map(live::plain)
-            .filter(|t| t.chars().any(char::is_alphanumeric))
-        else {
-            return;
-        };
-        let url = self.config.live.url.trim_end_matches('/').to_string();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::spawn(live::speak(url, text));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -372,7 +338,7 @@ mod tests {
             said(&a),
             ["[S1 en] I left the lantern in the van.\n[S2 uk] Добре."]
         );
-        assert!(a.busy() && a.live.text.is_empty() && a.live.by_voice);
+        assert!(a.busy() && a.live.text.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
