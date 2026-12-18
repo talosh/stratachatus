@@ -1,5 +1,5 @@
 """Run by test-remote inside its private audio server: DIR SPEECH.wav"""
-import array, json, math, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.request, wave
+import array, fcntl, json, math, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.request, wave
 
 D, WAV = sys.argv[1], sys.argv[2]
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -98,7 +98,9 @@ def launcher():
     """The `ikuri` command itself, with stand-ins for sudo, systemctl, curl, telepresence and chatus."""
     b, r = f"{D}/stubs", f"{D}/calls"   # apart: what is cleared between runs must never be a stand-in
     os.makedirs(b, exist_ok=True), os.makedirs(r, exist_ok=True)
-    stubs = {"sudo": 'echo "$*" >> $R/sudo', "systemctl": '[ -e $R/active ]', "curl": """echo '{"listening":false}'""",
+    stubs = {"sudo": 'echo "$*" >> $R/sudo; case "$*" in *" start "*) : > $R/active;; *" stop "*) rm -f $R/active;; esac',
+             "systemctl": '[ -e $R/active ]',
+             "curl": """[ -e $R/silent ] && exit 7; [ -e $R/listening ] && l=true || l=false; echo "{\\"listening\\":$l}\"""",
              "chatus": 'echo "$*" > $R/chatus',
              "telepresence": '[ -e $R/phone ] || exit 1; printf \'{ "state": "%s" }\\n\' "$(cat $R/phone)"'}
     for name, body in stubs.items():
@@ -110,24 +112,43 @@ def launcher():
     read = lambda n: open(f"{r}/{n}").read().strip() if os.path.exists(f"{r}/{n}") else ""
     put = lambda n, t: open(f"{r}/{n}", "w").write(t)
 
-    def run(*args, phone="connected", active=False, later=None):
-        for n in ("sudo", "chatus", "phone", "active"):
+    def run(*args, phone="connected", active=False, later=None, listening=False, other=False, leave=None):
+        for n in ("sudo", "chatus", "phone", "active", "listening", "silent"):
             if os.path.exists(f"{r}/{n}"):
                 os.remove(f"{r}/{n}")
         if phone:
             put("phone", phone)
         if active:
             put("active", "")
+        if listening:
+            put("listening", "")
+        if leave:
+            put("silent", "")   # the service never gets ready: the launcher is still waiting for it
         # the real sudo would start the real service
         for n in stubs:
             if shutil.which(n, path=env["PATH"]) != f"{b}/{n}":
                 raise SystemExit(f"stand-in for {n} is not in place")
-        p = subprocess.Popen([f"{HERE}/ikuri", *args], env=env, stdout=subprocess.PIPE, text=True)
+        held = None
+        if other:   # another ikuri is running
+            os.makedirs(f"{r}/log", exist_ok=True)
+            held = open(f"{r}/log/users", "a")
+            fcntl.flock(held, fcntl.LOCK_SH)
+        p = subprocess.Popen([f"{HERE}/ikuri", *args], env=env, stdout=subprocess.PIPE, text=True,
+                             start_new_session=True)
+        if leave:
+            time.sleep(2)
+            p.stdout.close() if leave == "pipe" else os.killpg(p.pid, leave)
+            p.wait(timeout=20)
+            if held:
+                held.close()
+            return p.returncode, ""
         if later:
             time.sleep(2)
             check("waits for the phone to connect", p.poll() is None and "start ikuri-speech" not in read("sudo"))
             put("phone", later)
         out = p.communicate(timeout=20)[0]
+        if held:
+            held.close()
         return p.returncode, out
 
     rc, _ = run("remote", "--continue")
@@ -135,9 +156,21 @@ def launcher():
           and "start ikuri-speech" in read("sudo") and read("chatus") == "--yolo --continue", read("chatus"))
     rc, _ = run("--continue")
     check("`ikuri` chooses the room", rc == 0 and read("log/where") == "room" and read("chatus") == "--yolo --continue")
-    rc, out = run("remote", active=True)
+    rc, out = run("remote", active=True, other=True)
     check("refuses the phone while ikuri is in the room", rc == 1 and "already running for the room" in out
-          and not read("chatus") and read("log/where") == "room")
+          and not read("chatus") and not read("sudo") and read("log/where") == "room")
+    rc, out = run("remote", active=True, listening=True)
+    check("refuses while somebody is listened to", rc == 1 and not read("sudo") and read("log/where") == "room")
+    rc, out = run(active=True, other=True)
+    check("joins an ikuri in the same place, and leaves the service to it",
+          rc == 0 and read("chatus") == "--yolo" and "stop" not in read("sudo"), read("sudo"))
+    rc, out = run("remote", active=True)
+    check("starts a left-behind service anew, for the phone", rc == 0 and "starting it anew" in out
+          and read("log/where") == "remote" and [l.split()[1] for l in read("sudo").splitlines()] == ["stop", "start", "stop"],
+          read("sudo"))
+    for name, how in [("Ctrl-C", signal.SIGINT), ("a closed terminal", signal.SIGHUP), ("a closed pipe", "pipe")]:
+        run(leave=how)
+        check(f"{name} while it loads stops the service", read("sudo").endswith("stop ikuri-speech"), read("sudo"))
     rc, out = run("remote", phone=None)
     check("refuses without telepresence", rc == 1 and "not running" in out and not read("sudo"))
     rc, out = run("remote", phone="idle", later="connected")
