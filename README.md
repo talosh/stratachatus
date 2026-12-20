@@ -279,6 +279,7 @@ answered as `tool_info`:
 deferred = ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
 defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": true
 subagents = "auto"    # "on", "off"; auto: off on a server that runs one request at a time
+delegate_background = true  # Claude Code / Codex tasks (agents-mcp) run in the background
 ```
 
 `/tools` lists everything, what is deferred, and the token cost.
@@ -326,7 +327,18 @@ as e.g. `/usr/local/bin/chatus-agents-mcp` and add it as a stdio server)
 offers `claude_task` / `claude_reply` (`claude -p`), `codex_task` /
 `codex_reply` (`codex exec`) and `agents_status` (usage left on each). Both
 agents work in the project folder and may edit files there unless the call
-passes `sandbox: "read-only"`. For Claude, the project's
+passes `sandbox: "read-only"`.
+
+The tasks take minutes, so in the main chat a call to `claude_task`,
+`codex_task`, `claude_reply` or `codex_reply` runs in the background, as
+`bg_run` would run it, even when the model calls the tool directly. The call
+returns at once with a label (`claude-1`, `codex-1`, ...), the chat goes on,
+and the result starts a turn of its own. `bg_status` shows the tasks and
+`bg_cancel` stops one; the `claude` or `codex` process stops with it.
+Claude, Codex and `agents_status` can run at the same time: chatus sends
+several calls to a stdio MCP server at once, and agents-mcp 1.2.0 answers
+each in a thread of its own. Subagents still wait for the result. `[tools]
+delegate_background = false` runs direct calls in the foreground again. For Claude, the project's
 `.claude/settings.json` deny rules still apply, e.g. `"deny":
 ["Edit(/live/**)", "Write(/live/**)"]` keeps it out of `live/`. Claude Code's
 own `claude mcp serve` is no substitute: its `Agent` tool asks before each
@@ -660,10 +672,10 @@ request, and on `/server` and `/model` changes. With 1:
 - If Claude Code or Codex is connected through `contrib/agents-mcp.py`
   (`*_claude_task`, `*_codex_task`), the `subagent` tool stays listed, but
   its description, and the answer to a call, point there. The model is told
-  to check usage with `agents_status` first and to start the task with
-  `bg_run`, so the chat goes on and the result starts a turn of its own.
-  Calls to one MCP server run one at a time, so it starts the next task when
-  a result is in. The agent does not see the conversation or `SYSTEM.md`, so
+  to check usage with `agents_status` first. The task runs in the
+  background (see "Handing work to Claude Code and Codex"), so the chat
+  goes on and the result starts a turn of its own. Claude and Codex can work
+  at the same time. The agent does not see the conversation or `SYSTEM.md`, so
   its prompt must carry the rules. With no usage left, or for a small task,
   the model does the work itself.
 - If neither is connected, there is no `subagent` tool.

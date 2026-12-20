@@ -101,8 +101,15 @@ async fn run_mcp(name: &str, arguments: &str, env: &ExecEnv) -> (String, bool) {
     };
     let args: serde_json::Value =
         serde_json::from_str(arguments).unwrap_or(serde_json::Value::Object(Default::default()));
-    let mut srv = srv.lock().await;
-    match srv.call_tool(tool, args).await {
+    // A transport that can, takes several calls at once: the lock is held
+    // only to get its handle, so a long call (a Claude or Codex task) does
+    // not hold up others to the same server.
+    let caller = srv.lock().await.tool_caller();
+    let out = match caller {
+        Some(c) => c.call_tool(tool, args).await,
+        None => srv.lock().await.call_tool(tool, args).await,
+    };
+    match out {
         Ok(out) => (out, true),
         Err(e) => (format!("{e:#}"), false),
     }

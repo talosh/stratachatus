@@ -2231,6 +2231,12 @@ impl App {
     #[cfg(not(tarpaulin_include))]
     fn execute_tool_call(&mut self, tc: ToolCall) {
         self.pending_tool_calls.remove(0);
+        // Claude Code / Codex tasks take minutes: run them as bg_run would.
+        let tc = if self.runs_in_background(&tc.function.name) {
+            self.as_background(tc)
+        } else {
+            tc
+        };
 
         let tool_name = tc.function.name.clone();
         self.running_tool = Some((tool_name.clone(), std::time::Instant::now()));
@@ -2305,8 +2311,9 @@ impl App {
                 tx.send(AppEvent::ToolResult {
                     tool_call_id: call_id,
                     result: format!(
-                        "Background task '{label}' started ({inner_tool}: {}). Check it with \
-                         bg_status.",
+                        "Background task '{label}' started ({inner_tool}: {}). Its result \
+                         starts a turn of its own when it is done: do not wait or poll for it. \
+                         bg_status shows progress.",
                         crate::tools::policy::display(&inner_tool, &inner_args_str)
                     ),
                     success: true,
@@ -3220,13 +3227,25 @@ mod app_tests {
             })
     }
 
-    /// The text a tool call gets back, run as the main chat runs it.
+    /// The text a failing tool call gets back, run as the main chat runs it.
     fn call_result(
         app: &mut App,
         rx: &mut mpsc::UnboundedReceiver<AppEvent>,
         name: &str,
         args: &str,
     ) -> String {
+        let (result, success) = call_outcome(app, rx, name, args);
+        assert!(!success);
+        result
+    }
+
+    /// What a tool call gets back, run as the main chat runs it.
+    fn call_outcome(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<AppEvent>,
+        name: &str,
+        args: &str,
+    ) -> (String, bool) {
         let tc = ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
@@ -3243,11 +3262,63 @@ mod app_tests {
                     result, success, ..
                 } = *event
             {
-                assert!(!success);
-                return result;
+                return (result, success);
             }
         }
         panic!("no tool result")
+    }
+
+    #[tokio::test]
+    async fn claude_and_codex_tasks_run_in_the_background_when_called_directly() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        for t in ["claude_task", "claude_reply", "codex_task", "agents_status"] {
+            let name = format!("mcp_agents_{t}");
+            app.mcp_tool_map
+                .insert(name.clone(), ("agents".into(), t.into()));
+            app.mcp_tool_defs.push(crate::api::types::ToolDefinition {
+                tool_type: "function".into(),
+                function: crate::api::types::FunctionDefinition {
+                    name,
+                    description: "Hand a task over.".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            });
+        }
+        assert!(app.runs_in_background("mcp_agents_claude_reply"));
+        assert!(!app.runs_in_background("mcp_agents_agents_status"));
+        assert!(!app.runs_in_background("shell"));
+
+        let started = |app: &mut App, rx: &mut _, tool: &str| {
+            let (said, ok) = call_outcome(app, rx, tool, r#"{"prompt":"fix it"}"#);
+            assert!(ok, "{said}");
+            said
+        };
+        let said = started(&mut app, &mut rx, "mcp_agents_claude_task");
+        assert!(
+            said.starts_with("Background task 'claude-1' started (mcp_agents_claude_task")
+                && said.contains("do not wait"),
+            "{said}"
+        );
+        assert!(started(&mut app, &mut rx, "mcp_agents_claude_task").contains("'claude-2'"));
+        assert!(started(&mut app, &mut rx, "mcp_agents_codex_task").contains("'codex-1'"));
+        assert!(app.bg_tasks.has("claude-1") && app.bg_tasks.has("codex-1"));
+
+        let desc = |app: &App, scope| {
+            app.tool_definitions_for(scope)
+                .into_iter()
+                .find(|d| d.function.name == "mcp_agents_codex_task")
+                .unwrap()
+                .function
+                .description
+        };
+        assert!(desc(&app, Scope::Main).contains("runs in the background"));
+        assert_eq!(desc(&app, Scope::Subagent), "Hand a task over.");
+
+        // Off: called directly, they run in the foreground as before.
+        app.config.tools.delegate_background = false;
+        assert!(!app.runs_in_background("mcp_agents_claude_task"));
+        assert_eq!(desc(&app, Scope::Main), "Hand a task over.");
     }
 
     #[test]
@@ -3294,10 +3365,15 @@ mod app_tests {
             "{d}"
         );
         assert!(
-            d.contains("call `mcp_agents_agents_status` first") && d.contains("bg_run"),
+            d.contains("call `mcp_agents_agents_status` first")
+                && d.contains("runs it in the background"),
             "{d}"
         );
         assert!(app.subagents_note().unwrap().contains("Claude Code"));
+        app.config.tools.delegate_background = false;
+        let d2 = subagent_def(&app).unwrap().function.description;
+        assert!(d2.contains("Start it with bg_run"), "{d2}");
+        app.config.tools.delegate_background = true;
         let said = call_result(
             &mut app,
             &mut rx,

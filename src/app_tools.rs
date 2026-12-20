@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::api::types::ToolDefinition;
+use crate::api::types::{ToolCall, ToolDefinition};
 use crate::app::App;
 use crate::tools::catalog::{self, Catalog};
 use crate::tools::exec::ExecEnv;
@@ -30,6 +30,15 @@ pub enum Scope {
 
 pub type UnattendedPolicy = Arc<dyn Fn(&str, &str) -> Decision + Send + Sync>;
 
+/// agents-mcp tools that hand work to Claude Code or Codex (1-10 minutes).
+const DELEGATE_TOOLS: &[&str] = &["claude_task", "claude_reply", "codex_task", "codex_reply"];
+
+/// Added to their descriptions when chatus runs them in the background.
+const BACKGROUND_NOTE: &str = " In this chat the call runs in the background: it returns at \
+    once with a task label, and the result starts a turn of its own when it is done, so do \
+    not wait or poll for it (bg_status shows progress, bg_cancel stops it). Claude and Codex \
+    can work at the same time.";
+
 impl App {
     /// Every tool definition for `scope`, in a stable order.
     pub(crate) fn tool_definitions_for(&self, scope: Scope) -> Vec<ToolDefinition> {
@@ -37,6 +46,13 @@ impl App {
         defs.extend(crate::web::definitions());
         let mut mcp = self.mcp_tool_defs.clone();
         mcp.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+        if scope == Scope::Main {
+            for d in &mut mcp {
+                if self.runs_in_background(&d.function.name) {
+                    d.function.description.push_str(BACKGROUND_NOTE);
+                }
+            }
+        }
         defs.extend(mcp);
         defs.extend(self.todo_tool_definitions());
         let mut subagent = crate::subagent::tool_definition();
@@ -94,6 +110,40 @@ impl App {
             .min()
     }
 
+    /// A Claude Code or Codex task (agents-mcp) that the main chat runs in
+    /// the background even when called directly ([tools] delegate_background).
+    pub fn runs_in_background(&self, name: &str) -> bool {
+        self.config.tools.delegate_background
+            && self
+                .mcp_tool_map
+                .get(name)
+                .is_some_and(|(_, tool)| DELEGATE_TOOLS.contains(&tool.as_str()))
+    }
+
+    /// The same call as a bg_run of it, labelled "claude-1", "codex-2", ...
+    pub fn as_background(&self, mut tc: ToolCall) -> ToolCall {
+        let tool = self
+            .mcp_tool_map
+            .get(&tc.function.name)
+            .map(|(_, t)| t.as_str())
+            .unwrap_or("agent");
+        let who = tool.split('_').next().unwrap_or("agent");
+        let label = (1..)
+            .map(|n| format!("{who}-{n}"))
+            .find(|l| !self.bg_tasks.has(l))
+            .unwrap_or_default();
+        let arguments: serde_json::Value =
+            serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
+        tc.function.arguments = serde_json::json!({
+            "label": label,
+            "tool": tc.function.name,
+            "arguments": arguments,
+        })
+        .to_string();
+        tc.function.name = "bg_run".into();
+        tc
+    }
+
     /// Claude Code and Codex task tools (agents-mcp), if connected:
     /// "Claude Code (`mcp_agents_claude_task`)", ...
     fn delegates(&self) -> Option<Vec<String>> {
@@ -129,15 +179,18 @@ impl App {
                 )
             })
             .unwrap_or_else(|| "pick one that has usage left".into());
+        let start = if self.config.tools.delegate_background {
+            "Calling it runs it in the background, so this chat is not blocked"
+        } else {
+            "Start it with bg_run (tool: that name, arguments: as for the tool), so this chat \
+             is not blocked"
+        };
         format!(
-            "{why} Delegate the work to {} instead: {status}. Start it with bg_run (tool: \
-             that name, arguments: as for the tool), so this chat is not blocked: its result \
-             starts a turn of its own when it is done. They share one server, so one runs at \
-             a time and other calls to it wait meanwhile: check usage before, and start the \
-             next when the result is in. Each runs in \
-             the project folder and does not see this conversation or SYSTEM.md, so give it \
-             a self-contained prompt with the rules it must keep. If none has room, or the \
-             task is small, do it in this chat, one step at a time.",
+            "{why} Delegate the work to {} instead: {status}. {start}: its result starts a \
+             turn of its own when it is done. Claude and Codex can work at the same time; \
+             each runs in the project folder and does not see this conversation or \
+             SYSTEM.md, so give it a self-contained prompt with the rules it must keep. If \
+             none has room, or the task is small, do it in this chat, one step at a time.",
             agents.join(" or ")
         )
     }

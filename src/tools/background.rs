@@ -235,6 +235,11 @@ impl BackgroundTaskManager {
             .count()
     }
 
+    /// A task with this label exists, in any state.
+    pub fn has(&self, label: &str) -> bool {
+        self.tasks.contains_key(label)
+    }
+
     pub fn has_running_tasks(&self) -> bool {
         self.tasks
             .values()

@@ -8,6 +8,7 @@ pub mod stdio;
 pub mod types;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -23,6 +24,57 @@ pub trait McpTransport: Send + Sync {
     /// Send a request and wait for its result (Err for a JSON-RPC error).
     async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value>;
     async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<()>;
+    /// A handle that sends requests without holding the server, so several
+    /// may be in flight at once. None: requests go one at a time.
+    fn concurrent(&self) -> Option<Arc<dyn McpCaller>> {
+        None
+    }
+}
+
+/// Sends requests on a transport that answers them in any order.
+#[allow(clippy::double_must_use)]
+#[async_trait]
+pub trait McpCaller: Send + Sync {
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value>;
+}
+
+/// Calls a server's tools without holding its lock (see
+/// [`McpServer::tool_caller`]).
+#[derive(Clone)]
+pub struct ToolCaller {
+    name: String,
+    timeout: Duration,
+    caller: Arc<dyn McpCaller>,
+}
+
+impl ToolCaller {
+    pub async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<String> {
+        let params = Some(serde_json::json!({"name": tool_name, "arguments": arguments}));
+        let v = within(
+            &self.name,
+            self.timeout,
+            "tools/call",
+            self.caller.request("tools/call", params),
+        )
+        .await?;
+        types::render_call_result(v)
+    }
+}
+
+/// `fut`, or an error naming the server when it takes longer than `timeout`.
+async fn within(
+    server: &str,
+    timeout: Duration,
+    method: &str,
+    fut: impl std::future::Future<Output = Result<Value>>,
+) -> Result<Value> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(r) => r,
+        Err(_) => bail!(
+            "MCP server '{server}' did not answer {method} within {} s",
+            timeout.as_secs()
+        ),
+    }
 }
 
 pub struct McpServer {
@@ -131,14 +183,24 @@ impl McpServer {
     }
 
     async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
-        match tokio::time::timeout(self.timeout, self.transport.request(method, params)).await {
-            Ok(r) => r,
-            Err(_) => bail!(
-                "MCP server '{}' did not answer {method} within {} s",
-                self.name,
-                self.timeout.as_secs()
-            ),
-        }
+        within(
+            &self.name,
+            self.timeout,
+            method,
+            self.transport.request(method, params),
+        )
+        .await
+    }
+
+    /// A handle for calling tools while others are in flight, if the
+    /// transport allows it (stdio does). The server's lock is needed only
+    /// to get it.
+    pub fn tool_caller(&self) -> Option<ToolCaller> {
+        Some(ToolCaller {
+            name: self.name.clone(),
+            timeout: self.timeout,
+            caller: self.transport.concurrent()?,
+        })
     }
 
     pub async fn call_tool(&mut self, tool_name: &str, arguments: Value) -> Result<String> {

@@ -14,6 +14,11 @@ Tools:
                  default (edits files in the folder), or read-only.
   codex_reply    continue a codex_task session with a follow-up prompt.
 
+Calls run side by side, each in a thread of its own, so a Claude task, a
+Codex task and agents_status do not wait for one another (chatus 0.5.65+ sends
+them at once and runs the tasks in the background). A notifications/cancelled
+for a call stops the claude or codex it started.
+
 Why not `claude mcp serve`: its Agent tool asks for every file write, and an
 MCP client cannot answer, so each write was refused ("you haven't granted
 it yet"); project permission rules do not change that. `claude -p` honours
@@ -24,13 +29,15 @@ it yet"); project permission rules do not change that. `claude -p` honours
 import json
 import os
 import select
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CLAUDE_CACHE_SECS = 600
 _claude_cache = {"at": 0.0, "data": None}
 
@@ -61,9 +68,61 @@ def when(ts):
     return f"{datetime.fromtimestamp(ts).strftime('%b %d %H:%M')} ({rel})"
 
 
+# Calls in flight: JSON-RPC id -> the process it is waiting for, so that
+# notifications/cancelled can stop it.
+_procs = {}
+_cancelled = set()
+_procs_lock = threading.Lock()
+_call = threading.local()  # .id: the request this thread is answering
+_out_lock = threading.Lock()
+
+
+def stop(p):
+    """Stop a process started by run() and whatever it started."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(p.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            p.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def run(cmd, timeout, cwd=None, stdin=None):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                          cwd=cwd, input=stdin)
+    # Its own process group, so stop() reaches the tools it runs too; stdin
+    # is never ours (that is the JSON-RPC pipe).
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         cwd=cwd, start_new_session=True)
+    rid = getattr(_call, "id", None)
+    with _procs_lock:
+        if rid is not None:
+            _procs[rid] = p
+        cancelled = rid in _cancelled
+    if cancelled:
+        stop(p)
+    try:
+        out, err = p.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stop(p)
+        p.communicate()
+        raise
+    finally:
+        with _procs_lock:
+            _procs.pop(rid, None)
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def cancel(rid):
+    with _procs_lock:
+        _cancelled.add(rid)
+        p = _procs.get(rid)
+    if p is not None:
+        log(f"call {rid} cancelled: stopping {p.args[0]} (pid {p.pid})")
+        threading.Thread(target=stop, args=(p,), daemon=True).start()
 
 
 # ---------------------------------------------------------------- Claude
@@ -456,6 +515,24 @@ def _session_of(text):
         return None
 
 
+def send(msg):
+    with _out_lock:
+        print(json.dumps(msg), flush=True)
+
+
+def answer_call(mid, params):
+    _call.id = mid
+    try:
+        text, ok = call_tool(params.get("name"), params.get("arguments") or {})
+    except Exception as e:  # noqa: BLE001
+        text, ok = f"{type(e).__name__}: {e}", False
+    finally:
+        with _procs_lock:
+            _cancelled.discard(mid)
+    send({"jsonrpc": "2.0", "id": mid,
+          "result": {"content": [{"type": "text", "text": text}], "isError": not ok}})
+
+
 def main():
     for line in sys.stdin:
         try:
@@ -464,28 +541,34 @@ def main():
             continue
         mid, method = msg.get("id"), msg.get("method")
         if mid is None:
-            continue  # notification
+            if method == "notifications/cancelled":
+                rid = (msg.get("params") or {}).get("requestId")
+                if rid is not None:
+                    cancel(rid)
+            continue  # other notifications
+        if method == "tools/call":
+            # Each call in a thread of its own: tasks take minutes.
+            threading.Thread(target=answer_call, args=(mid, msg.get("params") or {}),
+                             daemon=True).start()
+            continue
         if method == "initialize":
             ver = (msg.get("params") or {}).get("protocolVersion") or "2025-06-18"
             result = {"protocolVersion": ver, "capabilities": {"tools": {}},
                       "serverInfo": {"name": "agents-mcp", "version": VERSION}}
         elif method == "tools/list":
             result = {"tools": TOOLS}
-        elif method == "tools/call":
-            p = msg.get("params") or {}
-            try:
-                text, ok = call_tool(p.get("name"), p.get("arguments") or {})
-            except Exception as e:  # noqa: BLE001
-                text, ok = f"{type(e).__name__}: {e}", False
-            result = {"content": [{"type": "text", "text": text}], "isError": not ok}
         elif method == "ping":
             result = {}
         else:
-            reply = {"jsonrpc": "2.0", "id": mid,
-                     "error": {"code": -32601, "message": f"unknown method {method}"}}
-            print(json.dumps(reply), flush=True)
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32601, "message": f"unknown method {method}"}})
             continue
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
+    # The client is gone: stop what is still running.
+    with _procs_lock:
+        live = list(_procs.values())
+    for p in live:
+        stop(p)
 
 
 if __name__ == "__main__":

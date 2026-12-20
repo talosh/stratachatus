@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.65] - 2026-12-20
+
+### Changed
+
+- Claude Code and Codex tasks (agents-mcp `claude_task`, `codex_task`, `claude_reply`,
+  `codex_reply`) run in the background in the main chat, even when the model calls them
+  directly rather than through `bg_run`. The call returns at once with a label such as
+  `claude-1`, and the result starts a turn of its own. Their tool descriptions say so. `[tools]
+  delegate_background = false` turns this off.
+- Several calls to one stdio MCP server can be in flight at once. A reader task matches each
+  reply to its request, and the server is no longer locked for the length of a call. A long
+  Claude task no longer holds up a Codex task or `agents_status`.
+- A stdio MCP request that is given up on (timeout, `bg_cancel`) sends
+  `notifications/cancelled` to the server.
+- agents-mcp 1.2.0 answers each tool call in a thread of its own, and a cancellation stops the
+  `claude` or `codex` it started, along with the processes that one started. Its child
+  processes no longer inherit the JSON-RPC stdin. Install the new `contrib/agents-mcp.py` to
+  run Claude and Codex at the same time.
+
 ## [0.5.64] - 2026-12-17
 
 ### Changed

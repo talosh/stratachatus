@@ -331,6 +331,11 @@ pub struct ToolsConfig {
     /// The `subagent` tool: "auto" (off when the server runs one request
     /// at a time, as its /props `total_slots` says), "on" or "off".
     pub subagents: String,
+    /// Run Claude Code and Codex tasks (agents-mcp `claude_task`,
+    /// `codex_task` and their `_reply`s) in the background when the model
+    /// calls them directly, as if through bg_run: the chat goes on and the
+    /// result starts a turn of its own.
+    pub delegate_background: bool,
 }
 
 impl Default for ToolsConfig {
@@ -341,6 +346,7 @@ impl Default for ToolsConfig {
                 .to_vec(),
             defer_mcp: true,
             subagents: "auto".into(),
+            delegate_background: true,
         }
     }
 }
