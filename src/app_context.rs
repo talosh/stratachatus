@@ -493,11 +493,17 @@ impl App {
         {
             return false;
         }
-        self.messages.push(ChatEntry::System(format!(
-            "The conversation (≈{} tokens) is larger than the model's context: the server \
-             compacts it first. This can take a few minutes.",
-            short(self.estimate_prompt_tokens()),
-        )));
+        // Only when the server's own count says so. Without one, all there
+        // is is an estimate of the whole local history, which on a seamless
+        // server is far larger than what it reads (23M "tokens" for a 50k
+        // prompt): the request goes out the same way, without the warning.
+        if self.server_counted() {
+            self.messages.push(ChatEntry::System(format!(
+                "The conversation (≈{} tokens) is larger than the model's context: the server \
+                 compacts it first. This can take a few minutes.",
+                short(self.estimate_prompt_tokens()),
+            )));
+        }
         self.start_streaming();
         self.oversize_sent = true;
         true
@@ -1179,7 +1185,19 @@ impl App {
     fn estimate_context(&mut self) {
         self.context_used = None;
         self.usage_conv_len = 0;
-        self.context_used = Some((self.estimate_prompt_tokens(), true));
+        // On a seamless server the local history is far longer than what
+        // the server reads (it compacts its own copy): an estimate of it
+        // is no size at all. "—" until the server counts.
+        if !crate::api::client::seamless_on() {
+            self.context_used = Some((self.estimate_prompt_tokens(), true));
+        }
+    }
+
+    /// The context size comes from the server's count (plus estimates of
+    /// what was added since), not from an estimate of the whole history.
+    pub(crate) fn server_counted(&self) -> bool {
+        matches!(self.context_used, Some((_, false)))
+            && self.usage_conv_len <= self.conversation.len()
     }
 
     fn apply_compaction(&mut self, job: &Compaction, outcome: CompactOutcome) -> bool {
@@ -2960,6 +2978,33 @@ mod tests {
         });
         app.context_used = None;
         app
+    }
+
+    #[tokio::test]
+    async fn the_too_large_warning_needs_the_servers_count() {
+        // No count: only an estimate of the whole local history, which on a
+        // seamless server is no size at all. Handed over without a warning.
+        let mut app = oversized();
+        assert!(app.hand_to_server(true));
+        assert!(
+            !last_note(&app).contains("larger than the model"),
+            "{}",
+            last_note(&app)
+        );
+        app.stop_turn();
+        // A stale estimate counts as none.
+        let mut app = oversized();
+        app.context_used = Some((6_904_574, true));
+        assert!(app.hand_to_server(true));
+        assert!(!last_note(&app).contains("larger than the model"));
+        app.stop_turn();
+        // The server counted more than fits: then it is said.
+        let mut app = oversized();
+        app.context_used = Some((40_000, false));
+        app.usage_conv_len = app.conversation.len();
+        assert!(app.hand_to_server(true));
+        assert!(last_note(&app).contains("larger than the model"));
+        app.stop_turn();
     }
 
     #[tokio::test]

@@ -2053,20 +2053,23 @@ impl App {
             // top. Estimating the whole conversation instead called a 50k
             // prompt on a seamless server 23M tokens (its 28,000 local
             // messages), and the next request "larger than the context".
-            let prompt_estimate = self.estimate_prompt_tokens().min(u64::from(u32::MAX)) as u32;
-            let completion = self.streaming_token_count;
-            self.last_token_usage = Some(Usage {
-                prompt_tokens: prompt_estimate,
-                completion_tokens: completion,
-                total_tokens: prompt_estimate.saturating_add(completion),
-                prompt_tokens_details: None,
-                speed: None,
-            });
-            let counted = matches!(self.context_used, Some((_, false)))
-                && self.usage_conv_len <= self.conversation.len();
-            if !counted {
-                self.context_used =
-                    Some((u64::from(prompt_estimate.saturating_add(completion)), true));
+            // On a seamless server, without a count there is nothing to
+            // estimate from (see `estimate_context`): leave it unknown.
+            let counted = self.server_counted();
+            if counted || !crate::api::client::seamless_on() {
+                let prompt_estimate = self.estimate_prompt_tokens().min(u64::from(u32::MAX)) as u32;
+                let completion = self.streaming_token_count;
+                self.last_token_usage = Some(Usage {
+                    prompt_tokens: prompt_estimate,
+                    completion_tokens: completion,
+                    total_tokens: prompt_estimate.saturating_add(completion),
+                    prompt_tokens_details: None,
+                    speed: None,
+                });
+                if !counted {
+                    self.context_used =
+                        Some((u64::from(prompt_estimate.saturating_add(completion)), true));
+                }
             }
         } else if let Some(ref u) = self.last_token_usage {
             self.context_used = Some((u64::from(u.prompt_tokens + u.completion_tokens), false));

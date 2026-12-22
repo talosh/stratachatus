@@ -728,7 +728,10 @@ impl App {
         self.thinking_budget = chat.thinking_budget;
         self.todo_items = chat.todo_items;
         self.resume_session = chat.memory_session;
-        self.context_used = chat.context_used;
+        // A saved estimate is not restored: the next reply counts, and an
+        // estimate saved on a seamless server (of the whole local history)
+        // showed a 50k chat as ≈6.9M tokens and warned it was too large.
+        self.context_used = chat.context_used.filter(|(_, estimated)| !estimated);
         self.usage_conv_len = chat.usage_conv_len;
         self.last_summary = chat.last_summary;
         self.legacy_archive = chat.archive;
@@ -879,6 +882,20 @@ mod tests {
             let mut s = ChatStore::new(d.path(), Path::new(p));
             assert!(s.load_last().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_saved_estimate_is_not_restored_but_a_count_is() {
+        let mut a = app();
+        a.conversation.push(msg("user", "hi"));
+        a.context_used = Some((6_904_574, true));
+        let mut b = app();
+        b.restore_chat(a.saved_chat("/p".into()));
+        assert_eq!(b.context_used, None, "shown as — until the server counts");
+        a.context_used = Some((50_123, false));
+        let mut c = app();
+        c.restore_chat(a.saved_chat("/p".into()));
+        assert_eq!(c.context_used, Some((50_123, false)));
     }
 
     #[test]

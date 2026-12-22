@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.67] - 2026-12-22
+
+### Fixed
+
+- On a seamless server, chatus still said "The conversation (≈23.73M tokens) is larger than the
+  model's context" and showed `Context: ≈6.90M / 147k (4682.5%)`. The server compacts its own
+  copy and reads ~50k tokens, but chatus estimated the whole local history (28,000 messages)
+  whenever it had no count from the server. That happened after a restart that restored a saved
+  estimate, after a reply was cut short, or after thinking was left out. On a seamless server
+  chatus no longer stores such estimates: the header shows `—` until the server counts. A saved
+  estimate is no longer restored; a count still is. The warning appears only when the server's
+  own count says the conversation is too large. Without one, the request goes to the server the
+  same way, with no warning.
+
 ## [0.5.66] - 2026-12-22
 
 ### Added
