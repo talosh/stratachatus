@@ -1,12 +1,17 @@
 //! `chatus --continue`: every chat is saved as it goes, and reopened with
 //! exactly the messages the model had, tool calls and results included.
 //!
-//! One file per chat in `<state dir>/chatus/chats/<folder>/`, replaced
-//! whole on each change. A lock file next to it is held while the chat is open,
-//! so that two windows never write to the same one. The file is written and
-//! synced by a thread of its own, one write at a time, so the screen never
-//! waits for the disk; what a long chat lets go of is in the transcript log
-//! (see `crate::transcript`), so the file stays small.
+//! One folder per chat in `<state dir>/chatus/chats/<project>/`:
+//! `<id>.chat/` with `state.json` (everything small, replaced atomically:
+//! the commit point), `conv/` (the conversation as a segmented log, cold
+//! segments zstd-compressed; see `crate::chat_log`), and the screen and the
+//! compression ledger as zstd files named by the state. A save writes only
+//! what changed, on a thread of its own, one write at a time, so the screen
+//! never waits for the disk. A lock file `<id>.lock` is held while the chat
+//! is open, so that two windows never write to the same one. Chats saved as
+//! one `<id>.json` file by older versions are read and converted on their
+//! first save. Closed chats are deleted past `[history] chats_keep`,
+//! `chats_keep_days` and `chats_max_mb`.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -17,10 +22,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::Message;
 use crate::app::{App, ChatEntry, TodoItem};
+use crate::chat_log::{self, Change, ConvLog, Segment};
 use crate::thinking::Level;
 
-/// Chats kept per folder.
+/// Chats kept per folder by default ([history] chats_keep).
 const KEEP: usize = 20;
+/// The format of `state.json`.
+const FORMAT: u32 = 2;
+/// zstd level for the screen and the ledger (rewritten on change: fast).
+const SIDE_LEVEL: i32 = 3;
 
 const CLOSED: &str = "The chat was closed before a result arrived. This may or may not have run: \
                       check before doing it again.";
@@ -29,7 +39,11 @@ const CLOSED: &str = "The chat was closed before a result arrived. This may or m
 pub struct SavedChat {
     project: PathBuf,
     saved_at: i64,
+    /// In `state.json` empty: the conversation is in `conv/`.
+    #[serde(default)]
     conversation: Vec<Message>,
+    /// In `state.json` empty: the screen has a file of its own.
+    #[serde(default)]
     messages: Vec<ChatEntry>,
     server: String,
     model: String,
@@ -73,15 +87,92 @@ type Mark = (
     Option<u32>,
 );
 
+/// `state.json`: the chat without its large parts, and where they are.
+#[derive(Serialize, Deserialize)]
+struct StateFile {
+    format: u32,
+    chat: SavedChat,
+    /// The last message ID handed out.
+    next_id: u64,
+    segments: Vec<Segment>,
+    /// File-name generation of the log's segments.
+    log_generation: u64,
+    /// File-name generation of the screen and ledger files.
+    generation: u64,
+    screen: Option<String>,
+    ledger: Option<String>,
+    /// The ledger revision in `ledger`.
+    ledger_revision: u64,
+}
+
+/// What is on disk for the open chat. The writer thread holds it while it
+/// writes and gives it back.
+struct Disk {
+    /// `<id>.chat`
+    dir: PathBuf,
+    log: ConvLog,
+    generation: u64,
+    screen: Option<String>,
+    ledger: Option<(u64, String)>,
+    /// A one-file chat of an older version, deleted once converted.
+    legacy: Option<PathBuf>,
+}
+
+impl Disk {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            log: ConvLog::new(dir.join("conv")),
+            dir,
+            generation: 0,
+            screen: None,
+            ledger: None,
+            legacy: None,
+        }
+    }
+}
+
+/// One save: what the writer thread gets.
+struct Job {
+    chat: SavedChat,
+    next_id: u64,
+    change: Change,
+    screen: Vec<ChatEntry>,
+    /// When it changed since the last save.
+    ledger: Option<crate::compression_ledger::Ledger>,
+}
+
+type Written = (Disk, std::io::Result<()>);
+
+/// Limits for closed chats ([history]).
+#[derive(Debug, Clone, Copy)]
+pub struct Retention {
+    pub keep: usize,
+    pub keep_days: u64,
+    pub max_mb: u64,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            keep: KEEP,
+            keep_days: 0,
+            max_mb: 0,
+        }
+    }
+}
+
 pub struct ChatStore {
     dir: PathBuf,
     project: PathBuf,
-    /// The file of this chat; None until it is first saved.
+    /// The chat folder (`<id>.chat`) and its lock; None until first saved.
     open: Option<(PathBuf, File)>,
     mark: Option<Mark>,
     failed: bool,
+    /// What is on disk; None while a write has it.
+    disk: Option<Disk>,
     /// The write in progress.
-    pending: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    pending: Option<std::thread::JoinHandle<Written>>,
+    retention: Retention,
 }
 
 impl ChatStore {
@@ -98,8 +189,15 @@ impl ChatStore {
             open: None,
             mark: None,
             failed: false,
+            disk: None,
             pending: None,
+            retention: Retention::default(),
         }
+    }
+
+    pub fn with_retention(mut self, r: Retention) -> Self {
+        self.retention = r;
+        self
     }
 
     pub fn default_root() -> Option<PathBuf> {
@@ -108,14 +206,21 @@ impl ChatStore {
             .map(|d| d.join("chatus/chats"))
     }
 
-    /// Chat files, newest first.
+    /// Chats (folders, and one-file chats of older versions), newest first.
     fn files(&self) -> Vec<PathBuf> {
         let mut v: Vec<_> = fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .filter_map(|e| {
+                let p = e.path();
+                let when = match p.extension().and_then(|x| x.to_str()) {
+                    Some("chat") => fs::metadata(p.join("state.json")).ok()?.modified().ok()?,
+                    Some("json") => e.metadata().ok()?.modified().ok()?,
+                    _ => return None,
+                };
+                Some((when, p))
+            })
             .collect();
         v.sort();
         v.into_iter().rev().map(|(_, p)| p).collect()
@@ -130,14 +235,57 @@ impl ChatStore {
         }
     }
 
+    /// Read a chat folder: the chat, and what is on disk.
+    fn read_dir(dir: &Path) -> std::io::Result<(SavedChat, Disk)> {
+        let state: StateFile = serde_json::from_slice(&fs::read(dir.join("state.json"))?)?;
+        if state.format > FORMAT {
+            return Err(std::io::Error::other(format!(
+                "saved by a newer chatus (format {})",
+                state.format
+            )));
+        }
+        let (log, lines) = ConvLog::open(dir.join("conv"), state.segments, state.log_generation)?;
+        let mut chat = state.chat;
+        let (ids, conversation): (Vec<u64>, Vec<Message>) = lines.into_iter().unzip();
+        chat.conversation = conversation;
+        chat.identity = Some(crate::compression_ledger::Identity::from_parts(
+            ids,
+            state.next_id,
+        ));
+        if let Some(f) = &state.screen {
+            chat.messages = serde_json::from_slice(&read_zst(&dir.join(f))?)?;
+        }
+        let mut ledger = None;
+        if let Some(f) = &state.ledger {
+            chat.ledger = serde_json::from_slice(&read_zst(&dir.join(f))?)?;
+            ledger = Some((state.ledger_revision, f.clone()));
+        }
+        let disk = Disk {
+            dir: dir.to_path_buf(),
+            log,
+            generation: state.generation,
+            screen: state.screen,
+            ledger,
+            legacy: None,
+        };
+        Ok((chat, disk))
+    }
+
     /// Open the last chat of this folder; Ok(None) if there is none.
     pub fn load_last(&mut self) -> Result<Option<SavedChat>, String> {
         for path in self.files() {
             let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
             // Read once locked: not while another window may be writing.
             let lock = Self::lock(&path).map_err(|e| err(&e))?;
-            let text = fs::read_to_string(&path).map_err(|e| err(&e))?;
-            let chat: SavedChat = serde_json::from_str(&text).map_err(|e| err(&e))?;
+            let (chat, disk) = if path.extension().is_some_and(|x| x == "chat") {
+                Self::read_dir(&path).map_err(|e| err(&e))?
+            } else {
+                let text = fs::read_to_string(&path).map_err(|e| err(&e))?;
+                let chat: SavedChat = serde_json::from_str(&text).map_err(|e| err(&e))?;
+                let mut disk = Disk::new(path.with_extension("chat"));
+                disk.legacy = Some(path.clone());
+                (chat, disk)
+            };
             if chat.project != self.project {
                 continue;
             }
@@ -157,44 +305,89 @@ impl ChatStore {
                     &"compression ledger is missing its message identity map",
                 ));
             }
-            self.open = Some((path, lock));
+            self.open = Some((disk.dir.clone(), lock));
+            self.disk = Some(disk);
             return Ok(Some(chat));
         }
         Ok(None)
     }
 
-    /// This chat's name: its file's, without the extension.
+    /// This chat's name: its folder's, without the extension.
     pub fn chat_id(&self) -> Option<String> {
         let (path, _) = self.open.as_ref()?;
         Some(path.file_stem()?.to_string_lossy().into_owned())
     }
 
-    /// The file to write, created (and locked) on the first save.
-    fn ensure_open(&mut self) -> std::io::Result<PathBuf> {
+    /// The chat folder, created (and locked) on the first save.
+    fn ensure_open(&mut self) -> std::io::Result<()> {
         if self.open.is_none() {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(&self.dir)?;
             let id = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
-            let path = self.dir.join(format!("{id}-{}.json", std::process::id()));
+            let path = self.dir.join(format!("{id}-{}.chat", std::process::id()));
             let lock = Self::lock(&path)?.ok_or_else(|| std::io::Error::other("in use"))?;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            self.disk = Some(Disk::new(path.clone()));
             self.open = Some((path, lock));
             self.prune();
         }
-        let Some((path, _)) = &self.open else {
-            return Err(std::io::Error::other("no chat file"));
-        };
-        Ok(path.clone())
+        Ok(())
     }
 
-    fn write_file(path: &Path, chat: &SavedChat) -> std::io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        let mut f = private().truncate(true).open(&tmp)?;
-        f.write_all(&serde_json::to_vec(chat)?)?;
-        // on disk before it replaces the good copy
-        f.sync_data()?;
-        fs::rename(&tmp, path)
+    /// The writer thread: write what changed, then the state that names it.
+    fn write(job: Job, mut disk: Disk) -> Written {
+        let result = Self::write_inner(job, &mut disk);
+        if result.is_err() {
+            // Whatever was half done, the next save writes everything again.
+            disk.log.ids.clear();
+            disk.screen = None;
+            disk.ledger = None;
+        }
+        (disk, result)
+    }
+
+    fn write_inner(job: Job, disk: &mut Disk) -> std::io::Result<()> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&disk.dir)?;
+        disk.log.apply(job.change)?;
+        let mut obsolete = Vec::new();
+        disk.generation += 1;
+        let screen = format!("screen-{:06}.json.zst", disk.generation);
+        write_zst(&disk.dir.join(&screen), &serde_json::to_vec(&job.screen)?)?;
+        if let Some(old) = disk.screen.replace(screen) {
+            obsolete.push(disk.dir.join(old));
+        }
+        if let Some(ledger) = &job.ledger {
+            let name = format!("ledger-{:06}.json.zst", disk.generation);
+            write_zst(&disk.dir.join(&name), &serde_json::to_vec(ledger)?)?;
+            if let Some((_, old)) = disk.ledger.replace((ledger.revision, name)) {
+                obsolete.push(disk.dir.join(old));
+            }
+        }
+        let state = StateFile {
+            format: FORMAT,
+            chat: job.chat,
+            next_id: job.next_id,
+            segments: disk.log.segments.clone(),
+            log_generation: disk.log.generation,
+            generation: disk.generation,
+            screen: disk.screen.clone(),
+            ledger: disk.ledger.as_ref().map(|(_, f)| f.clone()),
+            ledger_revision: disk.ledger.as_ref().map_or(0, |(r, _)| *r),
+        };
+        chat_log::write_atomic(&disk.dir.join("state.json"), &serde_json::to_vec(&state)?)?;
+        disk.log.committed();
+        for p in obsolete {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(old) = disk.legacy.take() {
+            let _ = fs::remove_file(old);
+        }
+        Ok(())
     }
 
     /// The result of the write in progress once it has finished; with
@@ -204,10 +397,19 @@ impl ChatStore {
             return None;
         }
         let h = self.pending.take()?;
-        Some(
-            h.join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("the save thread panicked"))),
-        )
+        match h.join() {
+            Ok((disk, result)) => {
+                self.disk = Some(disk);
+                Some(result)
+            }
+            Err(_) => {
+                // The state of the disk is unknown: write the chat anew.
+                if let Some((dir, _)) = &self.open {
+                    self.disk = Some(Disk::new(dir.clone()));
+                }
+                Some(Err(std::io::Error::other("the save thread panicked")))
+            }
+        }
     }
 }
 
@@ -219,23 +421,89 @@ impl Drop for ChatStore {
 }
 
 impl ChatStore {
-    /// Delete the oldest chats, except open ones.
+    /// Delete closed chats past the limits: the oldest beyond `keep`, those
+    /// unchanged for `keep_days`, and the oldest while the folder holds more
+    /// than `max_mb`. Open (locked) chats stay.
     fn prune(&self) {
-        for path in self.files().into_iter().skip(KEEP - 1) {
-            if let Ok(Some(_lock)) = Self::lock(&path) {
-                let _ = fs::remove_file(&path);
+        let r = self.retention;
+        let now = std::time::SystemTime::now();
+        let mut total: u64 = 0;
+        for (i, path) in self.files().into_iter().enumerate() {
+            let size = du(&path);
+            let age = fs::metadata(if path.is_dir() {
+                path.join("state.json")
+            } else {
+                path.clone()
+            })
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or_default();
+            let too_old = r.keep_days > 0 && age.as_secs() > r.keep_days * 86_400;
+            let too_big = r.max_mb > 0 && total + size > r.max_mb * 1024 * 1024;
+            // `i + 1`: the chat being opened counts too.
+            let too_many = i + 1 >= r.keep.max(1);
+            if (too_old || too_big || too_many)
+                && let Ok(Some(_lock)) = Self::lock(&path)
+                && self.open.as_ref().is_none_or(|(p, _)| p != &path)
+            {
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
                 let _ = fs::remove_file(path.with_extension("lock"));
+                continue;
             }
+            total += size;
         }
     }
 
-    /// /clear: the next save starts a new file.
+    /// /clear: the next save starts a new chat.
     pub fn new_chat(&mut self) {
         // The old chat's last write finishes first.
         let _ = self.finished(true);
         self.open = None;
         self.mark = None;
+        self.disk = None;
     }
+
+    /// Bytes of the open chat on disk, and of its conversation uncompressed.
+    pub fn sizes(&self) -> Option<(u64, u64)> {
+        let (dir, _) = self.open.as_ref()?;
+        let plain = self.disk.as_ref().map_or(0, |d| d.log.sizes().1);
+        Some((du(dir), plain))
+    }
+}
+
+/// Bytes under `path` (a file or a folder).
+fn du(path: &Path) -> u64 {
+    match fs::metadata(path) {
+        Ok(m) if m.is_dir() => fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| du(&e.path()))
+            .sum(),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
+
+fn write_zst(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let z = zstd::bulk::compress(data, SIDE_LEVEL)?;
+    let mut f = private().truncate(true).open(path)?;
+    f.write_all(&z)?;
+    f.sync_data()
+}
+
+fn read_zst(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zstd::stream::read::Decoder::new(File::open(path)?)?,
+        &mut out,
+    )?;
+    Ok(out)
 }
 
 /// Chats may hold anything the user or a tool printed: owner only.
@@ -246,6 +514,7 @@ fn private() -> fs::OpenOptions {
 }
 
 impl App {
+    #[cfg(test)]
     fn saved_chat(&self, project: PathBuf) -> SavedChat {
         SavedChat {
             project,
@@ -278,9 +547,43 @@ impl App {
         }
     }
 
-    /// Save the chat if it changed. Called after every batch of events. The
-    /// file is written by a thread; while one write runs, changes wait for
-    /// the next call.
+    /// The chat without its large parts (they go to files of their own).
+    fn saved_meta(&self, project: PathBuf) -> SavedChat {
+        SavedChat {
+            project,
+            saved_at: chrono::Utc::now().timestamp(),
+            conversation: Vec::new(),
+            identity: None,
+            ledger: Default::default(),
+            messages: Vec::new(),
+            server: self.active_server_name.clone(),
+            model: self.active_model.clone(),
+            thinking_level: self.thinking_level,
+            thinking_budget: self.thinking_budget,
+            todo_items: self.todo_items.clone(),
+            queued_input: self
+                .steer_input
+                .iter()
+                .chain(&self.queued_input)
+                .cloned()
+                .collect(),
+            background: self.bg_tasks.running_labels(),
+            memory_session: self.memory_session_id.or(self.resume_session),
+            context_used: self.context_used,
+            usage_conv_len: self.usage_conv_len,
+            last_summary: self.last_summary.clone(),
+            archive: self.legacy_archive.clone(),
+            staged: self.legacy_staged.clone(),
+            compacted_since_reply: self.compacted_since_reply,
+            last_compact_after: self.last_compact_after,
+            scrollback_dropped: self.scrollback_dropped,
+        }
+    }
+
+    /// Save the chat if it changed. Called after every batch of events.
+    /// Only what changed is cut out of the conversation (see
+    /// `crate::chat_log`), and a thread writes it; while one write runs,
+    /// changes wait for the next call.
     pub fn save_chat(&mut self) {
         let Some(mut store) = self.chat_store.take() else {
             return;
@@ -308,16 +611,28 @@ impl App {
         );
         let started = self.conversation.iter().any(|m| m.role != "system");
         if started && store.mark.as_ref() != Some(&mark) {
-            match store.ensure_open() {
-                Ok(path) => {
-                    let chat = self.saved_chat(store.project.clone());
-                    store.pending = Some(std::thread::spawn(move || {
-                        ChatStore::write_file(&path, &chat)
-                    }));
-                    store.mark = Some(mark);
-                }
-                Err(e) => self.saved(&mut store, Err(e)),
+            if let Err(e) = store.ensure_open() {
+                self.saved(&mut store, Err(e));
+                self.chat_store = Some(store);
+                return;
             }
+            let Some(disk) = store.disk.take() else {
+                self.chat_store = Some(store);
+                return;
+            };
+            let ids = self.conversation.ids();
+            let plan = chat_log::plan(&disk.log.ids, ids);
+            let ledger_changed =
+                disk.ledger.as_ref().map(|(r, _)| *r) != Some(self.ledger.revision);
+            let job = Job {
+                chat: self.saved_meta(store.project.clone()),
+                next_id: self.conversation.identity.next(),
+                change: Change::of(&plan, ids, &self.conversation),
+                screen: self.messages.clone(),
+                ledger: ledger_changed.then(|| self.ledger.clone()),
+            };
+            store.pending = Some(std::thread::spawn(move || ChatStore::write(job, disk)));
+            store.mark = Some(mark);
         }
         self.chat_store = Some(store);
     }
@@ -592,7 +907,129 @@ mod tests {
         a.flush_chat();
         let files = a.chat_store.as_ref().unwrap().files();
         assert_eq!(files.len(), KEEP);
-        let mode = fs::metadata(&files[0]).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&files[0]), 0o700);
+        assert_eq!(mode(&files[0].join("conv")), 0o700);
+        assert_eq!(mode(&files[0].join("state.json")), 0o600);
+        for e in fs::read_dir(files[0].join("conv")).unwrap() {
+            assert_eq!(mode(&e.unwrap().path()), 0o600);
+        }
+    }
+
+    #[test]
+    fn a_one_file_chat_of_an_older_version_is_converted() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.conversation
+            .extend([msg("user", "old"), msg("assistant", "times")]);
+        a.messages.push(ChatEntry::User("old".into()));
+        let folder = d.path().join("-p-x");
+        fs::create_dir_all(&folder).unwrap();
+        let legacy = folder.join("20261201-000000.000-1.json");
+        fs::write(
+            &legacy,
+            serde_json::to_vec(&a.saved_chat("/p/x".into())).unwrap(),
+        )
+        .unwrap();
+
+        let mut s = ChatStore::new(d.path(), Path::new("/p/x"));
+        let mut b = app();
+        b.restore_chat(s.load_last().unwrap().unwrap());
+        b.chat_store = Some(s);
+        assert_eq!(wire(&b.conversation[..2]), wire(&a.conversation[..2]));
+        b.conversation.push(msg("user", "new"));
+        b.save_chat_on_quit();
+        b.chat_store = None;
+        assert!(!legacy.exists(), "converted, and the old file deleted");
+        assert!(
+            folder
+                .join("20261201-000000.000-1.chat/state.json")
+                .exists()
+        );
+
+        let mut s = ChatStore::new(d.path(), Path::new("/p/x"));
+        let mut c = app();
+        c.restore_chat(s.load_last().unwrap().unwrap());
+        assert_eq!(wire(&c.conversation), wire(&b.conversation));
+    }
+
+    #[test]
+    fn saves_write_only_what_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = chat_in(d.path(), "/p/x");
+        for i in 0..50 {
+            a.conversation.push(msg("user", &format!("message {i}")));
+        }
+        a.save_chat();
+        a.flush_chat();
+        let conv = |a: &App| {
+            let (dir, _) = a.chat_store.as_ref().unwrap().open.as_ref().unwrap();
+            dir.join("conv")
+        };
+        let files = |a: &App| -> Vec<String> {
+            let mut v: Vec<String> = fs::read_dir(conv(a))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = files(&a);
+        // A new message is appended to the same segment file.
+        a.conversation.push(msg("assistant", "appended"));
+        a.save_chat();
+        a.flush_chat();
+        assert_eq!(files(&a), before, "appended in place");
+        // An edit rewrites that segment under a new name.
+        a.conversation.set_content(3, "edited".into());
+        a.save_chat();
+        a.flush_chat();
+        assert_ne!(files(&a), before);
+        a.chat_store = None;
+        let mut s = ChatStore::new(d.path(), Path::new("/p/x"));
+        let mut b = app();
+        b.restore_chat(s.load_last().unwrap().unwrap());
+        assert_eq!(
+            wire(&b.conversation[..a.conversation.len()]),
+            wire(&a.conversation)
+        );
+        assert_eq!(
+            b.conversation.ids()[..a.conversation.len()],
+            a.conversation.ids()[..]
+        );
+    }
+
+    #[test]
+    fn closed_chats_go_by_age_but_the_open_one_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = chat_in(d.path(), "/p");
+        a.conversation.push(msg("user", "hi"));
+        a.save_chat();
+        a.flush_chat();
+        let first = a.chat_store.as_ref().unwrap().files()[0].clone();
+        // Age the first chat by a year.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(365 * 86_400);
+        File::options()
+            .write(true)
+            .open(first.join("state.json"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let store = a.chat_store.take().unwrap();
+        drop(store); // closed (unlocked)
+        let mut b = app();
+        b.chat_store = Some(
+            ChatStore::new(d.path(), Path::new("/p")).with_retention(Retention {
+                keep: 20,
+                keep_days: 30,
+                max_mb: 0,
+            }),
+        );
+        b.conversation.push(msg("user", "new"));
+        b.save_chat();
+        b.flush_chat();
+        let files = b.chat_store.as_ref().unwrap().files();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_ne!(files[0], first);
     }
 }

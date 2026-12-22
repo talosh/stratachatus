@@ -122,5 +122,4 @@ pub enum AppEvent {
         label: String,
         chunk: String,
     },
-    BackgroundTaskPoll,
 }

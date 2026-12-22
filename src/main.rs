@@ -14,6 +14,7 @@ mod autonomy;
 mod background_extract;
 #[cfg(test)]
 mod bench_context;
+mod chat_log;
 #[allow(
     dead_code,
     reason = "shared with the library, which also exposes legacy compaction helpers"
@@ -161,8 +162,13 @@ async fn main() -> Result<()> {
     if !extract.sessions.is_empty() {
         return background_extract::run(extract, &config, &project_dir).await;
     }
-    let mut chat_store =
-        resume::ChatStore::default_root().map(|root| resume::ChatStore::new(&root, &project_dir));
+    let retention = resume::Retention {
+        keep: config.history.chats_keep,
+        keep_days: config.history.chats_keep_days,
+        max_mb: config.history.chats_max_mb,
+    };
+    let mut chat_store = resume::ChatStore::default_root()
+        .map(|root| resume::ChatStore::new(&root, &project_dir).with_retention(retention));
     let mut saved_chat = None;
     if continue_chat && let Some(s) = &mut chat_store {
         match s.load_last() {
@@ -478,18 +484,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    let poll_tx = event_tx.clone();
-    let poll_interval = app.config.background.poll_interval;
-    tokio::spawn(async move {
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_secs(poll_interval.max(1)));
-        interval.tick().await; // skip the immediate first tick
-        loop {
-            interval.tick().await;
-            let _ = poll_tx.send(AppEvent::BackgroundTaskPoll);
-        }
-    });
-
     let mut ctrl_x_pending = false;
     let mut triple_esc = triple_esc::TripleEsc::default();
     loop {
@@ -541,7 +535,6 @@ async fn main() -> Result<()> {
                 }
                 AppEvent::Resize
                 | AppEvent::IdleTick
-                | AppEvent::BackgroundTaskPoll
                 | AppEvent::HealthCheck(_)
                 | AppEvent::ModelsLoaded(_)
                 | AppEvent::ContextLimit { .. }
@@ -854,26 +847,10 @@ async fn main() -> Result<()> {
                     result,
                     success,
                 } => {
-                    app.bg_tasks.complete(&label, result, success);
-                    // on_idle passes it on to the model.
+                    app.background_done(&label, result, success);
                 }
                 AppEvent::BackgroundTaskOutput { label, chunk } => {
                     app.bg_tasks.append_output(&label, chunk);
-                }
-                AppEvent::BackgroundTaskPoll => {
-                    if app.bg_tasks.has_running_tasks() && app.idle() {
-                        let summary = app.bg_tasks.running_summary();
-                        let content = format!("[Background tasks still running:]\n{}", summary);
-                        app.conversation.push(crate::api::types::Message {
-                            role: "system".into(),
-                            content: Some(content.clone()),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            reasoning_content: None,
-                        });
-                        app.messages.push(app::ChatEntry::System(content));
-                        app.request_next();
-                    }
                 }
             }
             app.on_idle();

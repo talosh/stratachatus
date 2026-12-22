@@ -267,8 +267,7 @@ impl App {
         self.events_fresh();
         if self.events.pending.is_empty()
             || self.events_held()
-            || !self.idle()
-            || !self.queued_input.is_empty()
+            || !self.schedule_idle()
             || tokio::runtime::Handle::try_current().is_err()
         {
             return;

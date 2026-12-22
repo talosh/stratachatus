@@ -52,8 +52,14 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     }
 
     if bg_count > 0 {
+        // Up to three by name and age; past that, the count.
+        let label = if bg_count <= 3 {
+            app.bg_tasks.running_brief()
+        } else {
+            format!("{bg_count} bg")
+        };
         line1_spans.push(Span::styled(
-            format!("  \u{2699} {} bg", bg_count),
+            format!("  \u{2699} {label}"),
             Style::default().fg(theme.accent),
         ));
     }

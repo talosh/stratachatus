@@ -37,7 +37,8 @@ const DELEGATE_TOOLS: &[&str] = &["claude_task", "claude_reply", "codex_task", "
 const BACKGROUND_NOTE: &str = " In this chat the call runs in the background: it returns at \
     once with a task label, and the result starts a turn of its own when it is done, so do \
     not wait or poll for it (bg_status shows progress, bg_cancel stops it). Claude and Codex \
-    can work at the same time.";
+    can work at the same time. Leave yourself a `handover` note for when the result comes \
+    back, which may be after the chat was compacted.";
 
 impl App {
     /// Every tool definition for `scope`, in a stable order.
@@ -50,6 +51,22 @@ impl App {
             for d in &mut mcp {
                 if self.runs_in_background(&d.function.name) {
                     d.function.description.push_str(BACKGROUND_NOTE);
+                    if let Some(props) = d
+                        .function
+                        .parameters
+                        .get_mut("properties")
+                        .and_then(|p| p.as_object_mut())
+                    {
+                        props.insert(
+                            "handover".into(),
+                            serde_json::json!({
+                                "type": "string",
+                                "description": "A note to yourself, given back with the result \
+                                    (not sent to the agent): why you started it, what to do \
+                                    with the result, what to check"
+                            }),
+                        );
+                    }
                 }
             }
         }
@@ -132,12 +149,18 @@ impl App {
             .map(|n| format!("{who}-{n}"))
             .find(|l| !self.bg_tasks.has(l))
             .unwrap_or_default();
-        let arguments: serde_json::Value =
+        let mut arguments: serde_json::Value =
             serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
+        // chatus's own field: kept for the result, not sent to the agent.
+        let handover = arguments
+            .as_object_mut()
+            .and_then(|o| o.remove("handover"))
+            .unwrap_or(serde_json::Value::Null);
         tc.function.arguments = serde_json::json!({
             "label": label,
             "tool": tc.function.name,
             "arguments": arguments,
+            "handover": handover,
         })
         .to_string();
         tc.function.name = "bg_run".into();
@@ -315,7 +338,11 @@ impl App {
             "bg_cancel" if scope == Scope::Main => {
                 match serde_json::from_str::<crate::tools::background::BgCancelArgs>(arguments) {
                     Ok(a) => match self.bg_tasks.cancel(&a.label) {
-                        Ok(()) => (format!("Task '{}' cancelled.", a.label), true),
+                        Ok(()) => {
+                            let took = self.bg_tasks.get(&a.label).map(|t| t.started_at.elapsed());
+                            let _ = self.write_task_record(&a.label, "cancelled", took, None);
+                            (format!("Task '{}' cancelled.", a.label), true)
+                        }
                         Err(e) => (e, false),
                     },
                     Err(e) => (format!("Invalid bg_cancel arguments: {e}"), false),

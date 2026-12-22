@@ -151,7 +151,15 @@ impl ApiClient {
         if no_tools {
             body["tool_choice"] = "none".into();
         }
-        let mut req = self.http.post(&url).json(&body);
+        let bytes = match &request.wire {
+            Some(wire) => crate::api::wire::splice(body, wire)?,
+            None => serde_json::to_vec(&body)?,
+        };
+        let mut req = self
+            .http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes);
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
@@ -585,6 +593,7 @@ mod tests {
             reasoning_effort: None,
             chat_template_kwargs: None,
             reasoning_budget_tokens: None,
+            wire: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
@@ -610,6 +619,7 @@ mod tests {
             chat_template_kwargs: None,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
+            wire: None,
         };
         let b = request_body(&r).unwrap();
         assert_eq!(b["stream_options"]["include_usage"], true);
@@ -785,6 +795,7 @@ mod tests {
             chat_template_kwargs: None,
             reasoning_effort: None,
             reasoning_budget_tokens: Some(1024),
+            wire: None,
         };
         let extra = serde_json::json!({"strata_checkpoint": false});
         let b = super::full_body("http://127.0.0.1:8080/v1", &r, extra.clone()).unwrap();

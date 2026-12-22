@@ -327,22 +327,45 @@ as e.g. `/usr/local/bin/chatus-agents-mcp` and add it as a stdio server)
 offers `claude_task` / `claude_reply` (`claude -p`), `codex_task` /
 `codex_reply` (`codex exec`) and `agents_status` (usage left on each). Both
 agents work in the project folder and may edit files there unless the call
-passes `sandbox: "read-only"`.
-
-The tasks take minutes, so in the main chat a call to `claude_task`,
-`codex_task`, `claude_reply` or `codex_reply` runs in the background, as
-`bg_run` would run it, even when the model calls the tool directly. The call
-returns at once with a label (`claude-1`, `codex-1`, ...), the chat goes on,
-and the result starts a turn of its own. `bg_status` shows the tasks and
-`bg_cancel` stops one; the `claude` or `codex` process stops with it.
-Claude, Codex and `agents_status` can run at the same time: chatus sends
-several calls to a stdio MCP server at once, and agents-mcp 1.2.0 answers
-each in a thread of its own. Subagents still wait for the result. `[tools]
-delegate_background = false` runs direct calls in the foreground again. For Claude, the project's
+passes `sandbox: "read-only"`. For Claude, the project's
 `.claude/settings.json` deny rules still apply, e.g. `"deny":
 ["Edit(/live/**)", "Write(/live/**)"]` keeps it out of `live/`. Claude Code's
 own `claude mcp serve` is no substitute: its `Agent` tool asks before each
 file write, and an MCP client cannot answer, so every write is refused.
+
+The tasks take minutes, so in the main chat a call to `claude_task`,
+`codex_task`, `claude_reply` or `codex_reply` runs in the background, as
+`bg_run` would run it, even when the model calls the tool directly. The call
+returns at once with a label (`claude-1`, `codex-1`, ...) and the chat goes
+on. `bg_status` shows the tasks and `bg_cancel` stops one; the `claude` or
+`codex` process stops with it. Claude, Codex and `agents_status` can run at
+the same time: chatus sends several calls to a stdio MCP server at once, and
+agents-mcp (1.2.0 and later) answers each in a thread of its own. Subagents
+still wait for the result. `[tools] delegate_background = false` runs direct
+calls in the foreground again. agents-mcp 1.3.0 asks each agent to end its
+reply with a short `## Handover` section: files changed, what is left, how
+to check.
+
+**When a background task ends.** Every `bg_run` task, Claude and Codex
+included, comes back on its own; the model does not poll. A result that
+arrives while the model is working joins its next request; when it is idle,
+the result starts a turn. The header lists running tasks with their age
+(`⚙ claude-1 4m, codex-1 52s`); there are no "still running" turns.
+
+- **Note to itself.** `bg_run`, and the Claude/Codex tools in the main chat,
+  take an optional `handover`: why the model started the task and what to do
+  with the result. It is not sent to the tool. It comes back with the result,
+  which may be after the chat was compacted.
+- **Record.** Each task has a file `.chatus/handover/<date>_<time>_<label>.md`
+  in the project: tool, arguments (the prompt), the note, start and end,
+  status, and the whole result (with Claude's `session_id` or Codex's
+  `thread_id` for a follow-up). It is written when the task starts and again
+  when it ends or is cancelled. One still at `status: running` belongs to a
+  task that chatus quit before it finished.
+- **The message.** `[Background task 'claude-1' (mcp_agents_claude_task)
+  completed after 5m 12s]`, the note, the record's path, and the result,
+  shortened to fit the context. When it is shortened, the agent's `##
+  Handover` section is given in full first.
 
 ## Usage
 
@@ -373,8 +396,9 @@ recovered, and the last summary. `waits for a reply` means idle work starts
 once the server has read this context. Parts that do not fit the terminal
 width are left off from the end.
 
-Chats are saved as they go, in `~/.local/state/chatus/chats/<folder>/` (the
-last 20 per folder, readable by you only). `--continue` reopens the last one
+Chats are saved as they go, in `~/.local/state/chatus/chats/<folder>/`, one
+folder per chat (readable by you only; see "Saved chats" under History for
+the layout and limits). `--continue` reopens the last one
 with everything the model had: messages, tool calls and results, model,
 thinking level and to-do list. Commands still running when it closed are not
 restarted. After `/clear` the next message starts a new saved chat.
@@ -1012,8 +1036,8 @@ log.
 - **Drawing** lays out each entry once and keeps it; a frame draws only
   what is in view. It costs the same after an hour or a month.
 - **The saved chat** (`--continue`) holds the screen's entries, the
-  conversation and the ledger. It is written and synced by a thread of its
-  own, so the screen never waits for the disk.
+  conversation and the ledger. A save writes only what changed, on a thread
+  of its own, so the screen never waits for the disk (see below).
 - **The compression ledger** keeps what the live prompt needs. Superseded
   records and the originals behind committed summaries go to the log.
 - **Background tasks**: the 32 newest finished ones are kept for
@@ -1043,7 +1067,46 @@ log_rotate_mb = 16     # new log file past this size (compressed)
 log_keep_days = 180    # delete log files older than this (0 = by size only)
 log_max_mb = 2048      # at most this much log per folder (0 = by age only)
 cache_keep_days = 30   # saved tool outputs and research files (0 = keep)
+chats_keep = 20        # saved chats per folder for --continue
+chats_keep_days = 90   # delete closed chats unchanged this long (0 = by count and size)
+chats_max_mb = 4096    # at most this much saved chat per folder (0 = no limit)
 ```
+
+#### Saved chats
+
+On a seamless server nothing leaves the conversation: the server compacts
+its own copy and needs every original message to recognise the chat. A chat
+that runs for weeks reaches tens of thousands of messages, so it is kept as
+a segmented log rather than one file:
+
+```
+<id>.chat/
+  state.json               # small parts, and which files hold the rest
+  conv/000000000000-000003.jsonl.zst   # cold segments: zstd level 19
+  conv/000000024911-000019.jsonl       # the two newest: plain, appended to
+  screen-000412.json.zst   # the screen's entries
+  ledger-000408.json.zst   # the compression ledger
+<id>.lock                  # held while the chat is open
+```
+
+- One message per line, `{"id": …, "m": …}`. A segment rolls past 4 MiB;
+  all but the two newest are compressed (about 5.7x; read them with
+  `zstdcat`).
+- A save compares message IDs with what is on disk: new messages are
+  appended, a few edited ones are patched in their segment, and a history
+  that changed in its structure is cut and written from there. On a
+  28,000-message chat a save took ~170 ms of the screen's time and wrote
+  90 MB; now it takes ~1.5 ms and writes what is new.
+- Crash safety: replaced files get new names and are synced before
+  `state.json`, the commit point, names them; `state.json` is replaced
+  atomically. Only the lines it counts are read, so a line half-written in
+  a crash is ignored.
+- Closed chats are deleted past `chats_keep` per folder, after
+  `chats_keep_days` unchanged, and the oldest first while the folder holds
+  more than `chats_max_mb`. The open chat is never deleted.
+- A chat saved as one `.json` file by an older chatus is converted on its
+  first save; converting a 90 MB chat takes about a minute on the writer
+  thread.
 
 ### System prompt
 

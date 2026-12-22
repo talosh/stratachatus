@@ -157,6 +157,7 @@ async fn run_single_agent(
             chat_template_kwargs: None,
             reasoning_effort: ctx.reasoning_effort.clone(),
             reasoning_budget_tokens: ctx.reasoning_budget,
+            wire: None,
         };
         let mut streaming_buffer = String::new();
         let mut assembling_tool_calls: HashMap<u32, ToolCall> = HashMap::new();

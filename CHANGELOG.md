@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.66] - 2026-12-22
+
+### Added
+
+- Saved chats are segmented logs. Each chat is a folder `<id>.chat/` with `state.json` (the
+  commit point, replaced atomically), the conversation in `conv/` as JSON-lines segments of
+  4 MiB, and the screen and ledger as zstd files. All but the two newest segments are compressed
+  with zstd level 19, about 5.7x. A save compares message IDs with the disk: it appends new
+  messages, patches edited ones in place, or cuts the log and writes from the first structural
+  change. Only counted lines are read, so a line torn in a crash is ignored. On a 28,000-message
+  chat a save used to clone the conversation on the UI thread (~170 ms) and write 90 MB every
+  10-30 s. It now takes ~1.5 ms there and writes only what is new, and the chat takes 23 MB on
+  disk. Chats saved as one `.json` file are converted on their first save.
+- `[history] chats_keep` (20), `chats_keep_days` (90) and `chats_max_mb` (4096) limit closed
+  chats per folder. The open chat is never deleted. `/history` shows the chat's size on disk.
+
+- Background task handover. `bg_run`, and the Claude/Codex tools in the main chat, take an
+  optional `handover` note. The model writes why it started the task and what to do with the
+  result. The note is not passed to the tool and comes back with the result. Each task has a
+  record, `.chatus/handover/<date>_<time>_<label>.md`, with the tool, arguments, note, times,
+  status and the whole result. It is written when the task starts and again when it ends or is
+  cancelled. The result message names the record. When the result is shortened, the message
+  gives the agent's `## Handover` section in full.
+- agents-mcp 1.3.0 asks Claude and Codex to end each reply with a short `## Handover` section:
+  files changed, what is left, how to check.
+
+### Changed
+
+- A background result that arrives while the model is working joins its next request. It no
+  longer waits for the turn to end.
+- The header lists running background tasks by label and age (`⚙ claude-1 4m, codex-1 52s`).
+- Requests are built from a cache of each message's wire JSON, keyed by its ID, with pictures
+  already expanded. On a 28,000-message chat, every request used to clone the conversation,
+  build a `serde_json::Value` tree, re-read and base64-encode every picture in the history,
+  and serialize 74 MB. That took ~450 ms before a byte went out. It now takes ~8 ms, plus
+  ~60 ms assembling the body off the UI thread. A warm-up request gets the same speed-up.
+- On a seamless server, edited messages no longer re-plan local idle compaction at the end of
+  every turn. That compaction never runs there, and on a long chat the planning held the screen
+  for ~0.9 s.
+
+- Before the server reports any prompt progress, the waiting line counts up after 3 seconds:
+  `Waiting for the server · 12s`. A request queued behind background compaction, or behind
+  another chat, used to show a bare "Thinking".
+
+### Fixed
+
+- A reply cut short (by queued input, an event or Ctrl+C) reached no token count from the server.
+  chatus then estimated the whole local conversation and dropped the server's count. On a
+  seamless server the local history keeps every message (28,000 in one chat), so a 50k prompt was
+  called 23M tokens. The next request then said "larger than the model's context: the server
+  compacts it first. This can take a few minutes." The server's last count now stands, with what
+  came after it estimated on top.
+- While a background task ran and the model was idle, chatus started a model turn every 30
+  seconds to say so. A 10-minute Claude task cost some 20 turns, each one re-reading the prompt.
+  Those turns are gone, and `[background] poll_interval` is no longer used.
+- A scheduled message, an event or the next continuous cycle could go ahead of messages sent
+  with Alt+Enter, or with Enter on an empty line, when the reply ended without another request.
+  The scheduled text was sent first and the user's messages were added after it. They now go
+  first, as their own turn.
+
 ## [0.5.65] - 2026-12-20
 
 ### Changed

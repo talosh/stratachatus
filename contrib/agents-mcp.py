@@ -19,6 +19,10 @@ Codex task and agents_status do not wait for one another (chatus 0.5.65+ sends
 them at once and runs the tasks in the background). A notifications/cancelled
 for a call stops the claude or codex it started.
 
+Every task and reply asks the agent to end with a short `## Handover`
+section (what changed, what is left, how to check); chatus gives that section
+back separately when the whole reply does not fit.
+
 Why not `claude mcp serve`: its Agent tool asks for every file write, and an
 MCP client cannot answer, so each write was refused ("you haven't granted
 it yet"); project permission rules do not change that. `claude -p` honours
@@ -37,9 +41,22 @@ import threading
 import time
 from datetime import datetime
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 CLAUDE_CACHE_SECS = 600
 _claude_cache = {"at": 0.0, "data": None}
+
+# Appended to every prompt: the caller may get the reply long after it
+# asked, and shortened.
+HANDOVER_ASK = (
+    "\n\nEnd your reply with a short section headed exactly `## Handover`: the files you "
+    "changed, what is left to do or did not work, and how to check the result. A few "
+    "lines; nothing after it."
+)
+
+
+def with_handover(prompt):
+    return prompt if "## Handover" in prompt else prompt + HANDOVER_ASK
+
 
 CHECK_FIRST = (
     "Claude and Codex run on the user's paid subscriptions with usage limits: call "
@@ -283,7 +300,7 @@ def codex_exec(prompt, cwd, sandbox, model, timeout, thread_id=None):
     cmd += ["-"]  # prompt from stdin
     started = time.time()
     try:
-        r = run(cmd, timeout, cwd=cwd, stdin=prompt)
+        r = run(cmd, timeout, cwd=cwd, stdin=with_handover(prompt))
     except subprocess.TimeoutExpired:
         os.unlink(last)
         return f"codex did not finish within {timeout}s", False
@@ -330,7 +347,7 @@ def claude_exec(prompt, cwd, sandbox, model, timeout, session_id=None):
     started = time.time()
     try:
         # The prompt goes on stdin: a long one would not fit in argv.
-        r = run(cmd, timeout, cwd=cwd, stdin=prompt)
+        r = run(cmd, timeout, cwd=cwd, stdin=with_handover(prompt))
     except subprocess.TimeoutExpired:
         return f"claude did not finish within {timeout}s", False
     try:
@@ -383,7 +400,8 @@ TOOLS = [
             "apply. Pass sandbox \"read-only\" for look-only tasks. Commands that change "
             "things are refused. Takes 1-10 minutes. Give it a self-contained prompt: it "
             "does not see this conversation. " + CHECK_FIRST + " The reply ends with a "
-            "session_id for claude_reply, and lists any tool use that was refused."
+            "session_id for claude_reply, and lists any tool use that was refused. Claude is "
+            "asked to end with a `## Handover` section."
         ),
         "inputSchema": {
             "type": "object",
@@ -418,7 +436,8 @@ TOOLS = [
             "It works in the project folder (or `cwd`): reads files and runs commands in a "
             "sandbox that can edit files in the folder (\"workspace-write\", the default); pass sandbox \"read-only\" for look-only tasks. Takes 1-10 minutes. "
             "Give it a self-contained prompt: it does not see this conversation. "
-            + CHECK_FIRST + " The reply ends with a thread_id for codex_reply."
+            + CHECK_FIRST + " The reply ends with a thread_id for codex_reply. Codex is asked to "
+            "end with a `## Handover` section."
         ),
         "inputSchema": {
             "type": "object",

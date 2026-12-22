@@ -396,6 +396,20 @@ impl App {
         self.eligibility().iter().rposition(|&e| e).map(|i| i + 1)
     }
 
+    /// Edited messages have new IDs: retire the idle work planned on them.
+    /// Not where the server compacts the conversation itself and nothing is
+    /// staged here: no idle work is planned then (`maybe_idle_compact`
+    /// steps aside), and on a 28,000-message chat this walk held the screen
+    /// for ~0.9 s at the end of every turn. Idle work and /compact plan
+    /// before they start in any case.
+    fn retire_planned(&mut self) {
+        if crate::api::client::seamless_on() && self.ledger.staged() == 0 {
+            return;
+        }
+        let eligible = self.eligibility();
+        self.ledger.plan(&self.conversation, &eligible);
+    }
+
     fn eligibility(&self) -> Vec<bool> {
         self.ledger.eligible(
             &self.conversation,
@@ -439,6 +453,7 @@ impl App {
         self.preempt_maintenance();
         self.inject_events();
         self.inject_scheduled();
+        self.push_background_results();
         self.inject_steer();
         // Before the threshold check: what it leaves out does not count.
         self.drop_settled_thinking();
@@ -791,8 +806,7 @@ impl App {
     /// (An estimate of everything alone would be far too high on a server
     /// that compacts the conversation itself.)
     fn after_dropping(&mut self, before: u64, counted: u64, scale: f64) {
-        let eligible = self.eligibility();
-        self.ledger.plan(&self.conversation, &eligible);
+        self.retire_planned();
         self.context_revision += 1;
         self.request_seq += 1;
         let whole = compact::scaled(
@@ -1425,9 +1439,7 @@ impl App {
             }
         }
         if dropped > 0 {
-            // Edited messages have new IDs: retire the idle work planned on them.
-            let eligible = self.eligibility();
-            self.ledger.plan(&self.conversation, &eligible);
+            self.retire_planned();
             self.context_revision += 1;
             self.request_seq += 1;
             // The server's count less what was left out, rather than an
@@ -1506,7 +1518,19 @@ impl App {
             chat_template_kwargs: None,
             reasoning_effort: self.effective_thinking().wire().map(str::to_string),
             reasoning_budget_tokens: self.event_budget(),
+            wire: None,
         }
+    }
+
+    /// A request with the whole conversation, from the wire cache: only
+    /// messages new since the last request are encoded.
+    pub(crate) fn conversation_request(&mut self, max_tokens: Option<u32>) -> ChatRequest {
+        let wire = self
+            .wire_cache
+            .build(self.conversation.ids(), &self.conversation);
+        let mut request = self.build_request(Vec::new(), max_tokens);
+        request.wire = Some(wire);
+        request
     }
 
     /// After a memory extraction: read the conversation into the cache again
@@ -1526,7 +1550,7 @@ impl App {
     fn warm_cache(&mut self) {
         self.warm_revision = self.context_revision;
         self.warm_len = self.conversation.len();
-        let request = self.build_request(self.conversation.to_vec(), Some(1));
+        let request = self.conversation_request(Some(1));
         self.send_warm_up(request, WarmKind::Conversation);
     }
 

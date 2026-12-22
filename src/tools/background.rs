@@ -8,6 +8,7 @@ use serde::Deserialize;
 use tokio::sync::oneshot;
 
 use crate::tools::Tool;
+pub use crate::tools::handover::TaskMeta;
 
 const BLOCKED_BG_TOOLS: &[&str] = &["bg_run", "bg_status", "bg_cancel"];
 
@@ -22,6 +23,9 @@ pub struct BgRunArgs {
     pub label: String,
     pub tool: String,
     pub arguments: serde_json::Value,
+    /// The model's note to itself, given back with the result.
+    #[serde(default)]
+    pub handover: Option<String>,
 }
 
 impl BgRunTool {
@@ -46,9 +50,11 @@ impl Tool for BgRunTool {
 
     fn description(&self) -> &str {
         "Run a tool in the background. Returns immediately, allowing other work \
-         to continue; when it finishes, its result starts a turn of its own, so there is \
-         no need to poll or wait for it. Use it with shell for long jobs (codex exec, \
-         backtests): up to 12h, default 6h (timeout_secs), never nohup or &. bg_status \
+         to continue; when it finishes, its result comes back on its own (into your next \
+         request, or a turn of its own when you are idle), so there is no need to poll or \
+         wait for it. Use it with shell for long jobs (codex exec, backtests): up to 12h, \
+         default 6h (timeout_secs), never nohup or &. Leave yourself a `handover` note: it \
+         comes back with the result, which may be after the chat was compacted. bg_status \
          shows progress, bg_cancel aborts."
     }
 
@@ -67,6 +73,10 @@ impl Tool for BgRunTool {
                 "arguments": {
                     "type": "object",
                     "description": "The arguments to pass to the tool, exactly as if calling it directly"
+                },
+                "handover": {
+                    "type": "string",
+                    "description": "A note to yourself, given back with the result: why you started it, what to do with the result, what to check"
                 }
             },
             "required": ["label", "tool", "arguments"]
@@ -178,9 +188,7 @@ impl std::fmt::Display for BackgroundTaskStatus {
 pub struct BackgroundTask {
     pub label: String,
     pub tool_name: String,
-    /// Raw arguments the task was launched with. Retained as metadata for the
-    /// task record; not currently read back during execution.
-    #[allow(dead_code)]
+    /// Raw arguments the task was launched with, for its handover record.
     pub arguments: String,
     pub status: BackgroundTaskStatus,
     pub output_chunks: Vec<String>,
@@ -190,6 +198,7 @@ pub struct BackgroundTask {
     pub finished_at: Option<Instant>,
     pub abort_tx: Option<oneshot::Sender<()>>,
     pub acknowledged: bool,
+    pub meta: TaskMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +208,7 @@ pub struct CompletedTaskResult {
     pub result: String,
     pub success: bool,
     pub elapsed: Duration,
+    pub meta: TaskMeta,
 }
 
 /// Finished tasks kept for bg_status.
@@ -240,6 +250,7 @@ impl BackgroundTaskManager {
         self.tasks.contains_key(label)
     }
 
+    #[cfg(test)]
     pub fn has_running_tasks(&self) -> bool {
         self.tasks
             .values()
@@ -305,6 +316,7 @@ impl BackgroundTaskManager {
                 result,
                 success,
                 elapsed,
+                meta: task.meta.clone(),
             });
             self.forget_old();
         }
@@ -409,6 +421,39 @@ impl BackgroundTaskManager {
         out
     }
 
+    pub(crate) fn tasks_mut(&mut self) -> &mut HashMap<String, BackgroundTask> {
+        &mut self.tasks
+    }
+
+    /// The task, if there is one by that label.
+    pub fn get(&self, label: &str) -> Option<&BackgroundTask> {
+        self.tasks.get(label)
+    }
+
+    /// Running tasks for the header: "claude-1 4m, codex-1 52s" (sorted).
+    pub fn running_brief(&self) -> String {
+        let mut v: Vec<&BackgroundTask> = self
+            .tasks
+            .values()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .collect();
+        v.sort_by_key(|t| t.started_at);
+        v.iter()
+            .map(|t| {
+                let s = t.started_at.elapsed().as_secs();
+                let age = if s < 60 {
+                    format!("{s}s")
+                } else if s < 3600 {
+                    format!("{}m", s / 60)
+                } else {
+                    format!("{}h{:02}m", s / 3600, s % 3600 / 60)
+                };
+                format!("{} {age}", t.label)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn running_labels(&self) -> Vec<String> {
         let running = |t: &&BackgroundTask| t.status == BackgroundTaskStatus::Running;
         let mut v: Vec<String> = self
@@ -419,25 +464,6 @@ impl BackgroundTaskManager {
             .collect();
         v.sort();
         v
-    }
-
-    /// Like `summary` but only for running tasks.
-    pub fn running_summary(&self) -> String {
-        let mut out = String::new();
-        for task in self.tasks.values() {
-            if task.status != BackgroundTaskStatus::Running {
-                continue;
-            }
-            let elapsed = Instant::now().duration_since(task.started_at);
-            let _ = writeln!(
-                out,
-                "[{}] {} — Running ({})",
-                task.label,
-                task.tool_name,
-                format_duration(elapsed)
-            );
-        }
-        out
     }
 
     /// Drain the completed-task queue into a `Vec`.
@@ -481,6 +507,7 @@ mod tests {
             finished_at: None,
             abort_tx: None,
             acknowledged: false,
+            meta: TaskMeta::default(),
         }
     }
 
@@ -499,6 +526,7 @@ mod tests {
             finished_at: None,
             abort_tx: Some(tx),
             acknowledged: false,
+            meta: TaskMeta::default(),
         };
         (task, rx)
     }
@@ -727,6 +755,7 @@ mod tests {
             finished_at: None,
             abort_tx: Some(tx),
             acknowledged: false,
+            meta: TaskMeta::default(),
         };
 
         // Insert
@@ -782,6 +811,7 @@ mod tests {
                 finished_at: None,
                 abort_tx: None,
                 acknowledged: false,
+                meta: TaskMeta::default(),
             };
             mgr.insert(task).unwrap();
         }
@@ -800,9 +830,11 @@ mod tests {
         assert!(!completed[1].success);
 
         // Summary shows remaining running task
-        let summary = mgr.running_summary();
-        assert!(summary.contains("test"));
-        assert!(!summary.contains("build"));
+        let brief = mgr.running_brief();
+        assert!(
+            brief.starts_with("test ") && !brief.contains("build"),
+            "{brief}"
+        );
     }
 
     #[test]
@@ -821,6 +853,7 @@ mod tests {
             finished_at: None,
             abort_tx: Some(tx),
             acknowledged: false,
+            meta: TaskMeta::default(),
         };
         mgr.insert(task).unwrap();
         mgr.clear_all();

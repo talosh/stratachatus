@@ -208,6 +208,7 @@ async fn ask(api: &ApiClient, model: String, user: String) -> Result<String, Mem
         chat_template_kwargs: None,
         reasoning_effort: Some("none".into()),
         reasoning_budget_tokens: None,
+        wire: None,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let collect = async {

@@ -272,6 +272,7 @@ pub async fn run(
         chat_template_kwargs: None,
         reasoning_effort: Some("none".into()),
         reasoning_budget_tokens: None,
+        wire: None,
     };
 
     // Joined, not spawned: a caller's timeout then also drops the request,

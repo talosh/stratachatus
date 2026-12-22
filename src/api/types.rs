@@ -21,6 +21,10 @@ pub struct ChatRequest {
     /// Hard cap on thinking tokens (strata/llama.cpp).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_budget_tokens: Option<u32>,
+    /// The main conversation already in wire form (`crate::api::wire`):
+    /// sent as `messages` instead of `messages` above, which is then empty.
+    #[serde(skip)]
+    pub wire: Option<std::sync::Arc<[crate::api::wire::Wire]>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -279,6 +283,7 @@ mod tests {
             chat_template_kwargs: None,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
+            wire: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("tools").is_none());
@@ -328,6 +333,7 @@ mod tests {
             chat_template_kwargs: None,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
+            wire: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["think"], true);
@@ -345,6 +351,7 @@ mod tests {
             chat_template_kwargs: None,
             reasoning_effort: None,
             reasoning_budget_tokens: None,
+            wire: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("think").is_none());

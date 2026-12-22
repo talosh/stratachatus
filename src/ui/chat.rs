@@ -393,6 +393,17 @@ fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme, width:
 }
 
 /// "Reading prompt 12.3k / 48.0k (25%, 2k cached) · ~1m 20s left".
+/// Before the server reports anything: the prompt is read from the cache,
+/// or the request waits for the engine (a single turn, taken by background
+/// compaction or another chat). The server then sends only keep-alives.
+fn waiting_label(secs: u64) -> String {
+    match secs {
+        0..3 => "Thinking".to_string(),
+        3..60 => format!("Waiting for the server · {secs}s"),
+        _ => format!("Waiting for the server · {}m {:02}s", secs / 60, secs % 60),
+    }
+}
+
 fn wait_label(secs: u64) -> String {
     if secs == 0 {
         "Waiting for compaction".to_string()
@@ -1013,10 +1024,11 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             2 => "\u{2022}\u{2022}\u{2022}",
             _ => "\u{2022}\u{2022}",
         };
+        let waited = app.request_sent.map_or(0, |t| t.elapsed().as_secs());
         let label = match (app.prompt_progress, app.server_wait) {
             (Some(pp), _) => progress_label(&pp),
             (None, Some(secs)) => wait_label(secs),
-            (None, None) => "Thinking".to_string(),
+            (None, None) => waiting_label(waited),
         };
         lines.push(Line::from(Span::styled(
             format!("{label} {dots}"),
@@ -1495,6 +1507,13 @@ mod tests {
         assert!(!out.contains("queued:"));
         app.close_btw();
         assert!(!render(&app, 90, 20).contains("btw"));
+    }
+
+    #[test]
+    fn the_waiting_line_counts_once_it_is_long() {
+        assert_eq!(waiting_label(1), "Thinking");
+        assert_eq!(waiting_label(12), "Waiting for the server · 12s");
+        assert_eq!(waiting_label(125), "Waiting for the server · 2m 05s");
     }
 
     #[test]

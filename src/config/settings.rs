@@ -12,6 +12,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
+    #[allow(dead_code)] // `[background] poll_interval` is no longer used
     pub background: BackgroundConfig,
     #[serde(default)]
     pub context: ContextConfig,
@@ -558,6 +559,14 @@ pub struct HistoryConfig {
     /// Delete saved tool outputs, fetched pages and research files older
     /// than this many days (0 = keep).
     pub cache_keep_days: u64,
+    /// Saved chats kept per folder for --continue (the open one included).
+    pub chats_keep: usize,
+    /// Delete closed chats unchanged for this many days (0 = by count and
+    /// size only).
+    pub chats_keep_days: u64,
+    /// Keep at most this much saved chat per folder (MiB on disk; 0 = no
+    /// limit). The oldest closed chats go first; the open one always stays.
+    pub chats_max_mb: u64,
 }
 
 /// `[thinking]`: cutting thinking that goes in circles (see `loop_guard`).
@@ -594,6 +603,9 @@ impl Default for HistoryConfig {
             log_keep_days: 180,
             log_max_mb: 2048,
             cache_keep_days: 30,
+            chats_keep: 20,
+            chats_keep_days: 90,
+            chats_max_mb: 4096,
         }
     }
 }
@@ -646,6 +658,9 @@ impl ContextConfig {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct BackgroundConfig {
+    /// No longer used: running tasks are shown in the header instead of a
+    /// model turn every `poll_interval` seconds. Kept so old configs load.
+    #[allow(dead_code)]
     #[serde(default = "default_poll_interval")]
     pub poll_interval: u64,
 }

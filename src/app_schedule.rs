@@ -28,9 +28,12 @@ fn wall(at: Instant, now: Instant) -> chrono::DateTime<Local> {
 }
 
 impl App {
-    /// The model is not working and nothing is waiting on the user.
-    fn schedule_idle(&self) -> bool {
-        self.idle() && self.queued_input.is_empty()
+    /// The model is not working and no message of the user's waits to be
+    /// sent: neither queued (Enter while busy) nor sent early (Alt+Enter, or
+    /// Enter on an empty line), which a reply that ends without a next
+    /// request leaves for `on_idle`. The user's go first.
+    pub(crate) fn schedule_idle(&self) -> bool {
+        self.idle() && self.queued_input.is_empty() && self.steer_input.is_empty()
     }
 
     fn scheduled_text(e: &Entry) -> String {
@@ -801,6 +804,24 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert!(turns[0].starts_with("[Scheduled message \"Q\" (every 1d)]\nqueued text"));
         assert_eq!(app.input_buffer, "", "input line untouched");
+    }
+
+    #[tokio::test]
+    async fn waiting_user_messages_go_before_queued_scheduled_ones() {
+        for steer in [false, true] {
+            let (mut app, _d) = app_with_file(FILE);
+            app.schedule_queue.push(entry(&app, "Q"));
+            if steer {
+                app.steer_input.push("mine".into()); // Alt+Enter
+            } else {
+                app.queued_input.push("mine".into()); // Enter while busy
+            }
+            // A reply that ended without a next request: the tick comes first.
+            app.schedule_tick();
+            app.on_idle();
+            assert_eq!(user_turns(&app), ["mine"], "steer: {steer}");
+            assert_eq!(app.schedule_queue.len(), 1, "still waiting");
+        }
     }
 
     #[tokio::test]

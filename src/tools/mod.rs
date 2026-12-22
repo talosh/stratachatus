@@ -4,6 +4,7 @@ pub mod bare_call;
 pub mod catalog;
 pub mod exec;
 pub mod filesystem;
+pub mod handover;
 pub mod permissions;
 pub mod policy;
 pub mod shell;

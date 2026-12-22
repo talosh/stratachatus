@@ -236,6 +236,10 @@ pub struct App {
     /// The server's progress in reading the prompt of the request in flight;
     /// shown instead of "Thinking" until the first token.
     pub prompt_progress: Option<crate::api::types::PromptProgress>,
+    /// The conversation's wire form, by message ID (`crate::api::wire`).
+    pub wire_cache: crate::api::wire::WireCache,
+    /// When the current request went out, for the waiting line's timer.
+    pub request_sent: Option<std::time::Instant>,
     /// Seconds the server has held this request to compact the conversation.
     pub server_wait: Option<u64>,
     /// Last key press or model/tool activity, for idle compaction.
@@ -566,6 +570,8 @@ impl App {
             inline_think: false,
             stream_task: None,
             prompt_progress: None,
+            request_sent: None,
+            wire_cache: Default::default(),
             server_wait: None,
             last_activity: std::time::Instant::now(),
             subagent_states: Vec::new(),
@@ -1756,19 +1762,24 @@ impl App {
     }
 
     /// Add finished background tasks to the conversation; false if none.
-    fn push_background_results(&mut self) -> bool {
+    /// Also called before every request (`request_next`), so a result that
+    /// comes in while the model is working reaches it at its next step.
+    pub fn push_background_results(&mut self) -> bool {
         let completed = self.bg_tasks.drain_completed();
         let any = !completed.is_empty();
         for r in completed {
             let status = if r.success { "completed" } else { "failed" };
-            let content = format!(
-                "[Background task '{}' ({}) {} after {:.1}s]\n{}",
-                r.label,
-                r.tool_name,
+            let fitted = self.fit_tool_output(r.result.clone(), &r.label);
+            let content = crate::tools::handover::Done {
+                label: &r.label,
+                tool: &r.tool_name,
                 status,
-                r.elapsed.as_secs_f64(),
-                self.fit_tool_output(r.result, &r.label)
-            );
+                elapsed: r.elapsed,
+                meta: &r.meta,
+                full: &r.result,
+                fitted: &fitted,
+            }
+            .message();
             self.conversation.push(Message {
                 role: "system".into(),
                 content: Some(content.clone()),
@@ -1776,9 +1787,65 @@ impl App {
                 tool_call_id: None,
                 reasoning_content: None,
             });
-            self.messages.push(ChatEntry::System(content));
+            self.messages
+                .push(ChatEntry::System(display_head(&content, 30)));
         }
         any
+    }
+
+    /// A background task ended: keep its result for the model and write
+    /// its handover record.
+    pub fn background_done(&mut self, label: &str, result: String, success: bool) {
+        let running = self
+            .bg_tasks
+            .get(label)
+            .is_some_and(|t| t.status == crate::tools::background::BackgroundTaskStatus::Running);
+        if !running {
+            return; // cancelled meanwhile: its record says so already
+        }
+        let elapsed = self.bg_tasks.get(label).map(|t| t.started_at.elapsed());
+        let status = if success { "completed" } else { "failed" };
+        let _ = self.write_task_record(label, status, elapsed, Some(&result));
+        self.bg_tasks.complete(label, result, success);
+        // on_idle, or the next request, passes it on to the model.
+    }
+
+    /// (Re)write a task's handover record. Returns a note for the tool
+    /// result: its path, or why it could not be written.
+    pub fn write_task_record(
+        &mut self,
+        label: &str,
+        status: &str,
+        elapsed: Option<std::time::Duration>,
+        result: Option<&str>,
+    ) -> String {
+        let Some(t) = self.bg_tasks.get(label) else {
+            return String::new();
+        };
+        let Some(path) = t.meta.record.clone() else {
+            return String::new();
+        };
+        let written = crate::tools::handover::Record {
+            label,
+            tool: &t.tool_name,
+            arguments: &t.arguments,
+            meta: &t.meta,
+            status,
+            elapsed,
+            result,
+        }
+        .write(&path);
+        match written {
+            Ok(()) => format!(" Record: {}", path.display()),
+            Err(e) => {
+                let note = format!("Could not write {}: {e}", path.display());
+                self.messages.push(ChatEntry::System(note.clone()));
+                if let Some(t) = self.bg_tasks.tasks_mut().get_mut(label) {
+                    t.meta.record = None;
+                }
+                format!(" ({note})")
+            }
+        }
     }
 
     pub fn todo_tool_definitions(&self) -> Vec<ToolDefinition> {
@@ -1857,6 +1924,7 @@ impl App {
         self.waiting_for_response = true;
         self.streaming_reply = true;
         self.prompt_progress = None;
+        self.request_sent = Some(std::time::Instant::now());
         self.server_wait = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
@@ -1865,7 +1933,7 @@ impl App {
             self.config.thinking.loop_guard,
         );
         self.inline_think = false;
-        let request = self.build_request(self.conversation.to_vec(), None);
+        let request = self.conversation_request(None);
         let tx = self.turn_tx();
         let client = ApiClient::new(self.api_client.server().clone());
         while self.turn_tasks.try_join_next().is_some() {}
@@ -1979,22 +2047,27 @@ impl App {
         // If the server didn't provide usage stats (e.g. Ollama streaming),
         // build approximate usage from what we can observe.
         if self.last_token_usage.is_none() && self.streaming_token_count > 0 {
-            // Rough estimate: ~4 chars per token for prompt context
-            let prompt_estimate = self
-                .conversation
-                .iter()
-                .filter_map(|m| m.content.as_ref())
-                .map(|c| c.len() as u32 / 4)
-                .sum::<u32>();
+            // No count for this request: a reply cut short (Ctrl+C, queued
+            // input, an event) or a server that sends none. The server's
+            // last count still holds, with what came after it estimated on
+            // top. Estimating the whole conversation instead called a 50k
+            // prompt on a seamless server 23M tokens (its 28,000 local
+            // messages), and the next request "larger than the context".
+            let prompt_estimate = self.estimate_prompt_tokens().min(u64::from(u32::MAX)) as u32;
             let completion = self.streaming_token_count;
             self.last_token_usage = Some(Usage {
                 prompt_tokens: prompt_estimate,
                 completion_tokens: completion,
-                total_tokens: prompt_estimate + completion,
+                total_tokens: prompt_estimate.saturating_add(completion),
                 prompt_tokens_details: None,
                 speed: None,
             });
-            self.context_used = Some(((prompt_estimate + completion) as u64, true));
+            let counted = matches!(self.context_used, Some((_, false)))
+                && self.usage_conv_len <= self.conversation.len();
+            if !counted {
+                self.context_used =
+                    Some((u64::from(prompt_estimate.saturating_add(completion)), true));
+            }
         } else if let Some(ref u) = self.last_token_usage {
             self.context_used = Some((u64::from(u.prompt_tokens + u.completion_tokens), false));
         }
@@ -2279,6 +2352,16 @@ impl App {
                 }
                 let inner_args_str = args.arguments.to_string();
                 let label = args.label.clone();
+                let started = chrono::Local::now();
+                let meta = crate::tools::background::TaskMeta {
+                    handover: args.handover.clone().filter(|h| !h.trim().is_empty()),
+                    record: Some(crate::tools::handover::record_path(
+                        &self.project_dir,
+                        &label,
+                        started,
+                    )),
+                    started: Some(started),
+                };
                 let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
                 let task = crate::tools::background::BackgroundTask {
                     label: label.clone(),
@@ -2292,6 +2375,7 @@ impl App {
                     finished_at: None,
                     abort_tx: Some(abort_tx),
                     acknowledged: false,
+                    meta,
                 };
                 if let Err(e) = self.bg_tasks.insert(task) {
                     tx.send(AppEvent::ToolResult {
@@ -2301,6 +2385,7 @@ impl App {
                     });
                     return;
                 }
+                let record = self.write_task_record(&label, "running", None, None);
                 self.spawn_background_tool(
                     label.clone(),
                     inner_tool.clone(),
@@ -2312,8 +2397,8 @@ impl App {
                     tool_call_id: call_id,
                     result: format!(
                         "Background task '{label}' started ({inner_tool}: {}). Its result \
-                         starts a turn of its own when it is done: do not wait or poll for it. \
-                         bg_status shows progress.",
+                         comes back on its own when it is done: do not wait or poll for it. \
+                         bg_status shows progress.{record}",
                         crate::tools::policy::display(&inner_tool, &inner_args_str)
                     ),
                     success: true,
@@ -2891,6 +2976,7 @@ impl App {
             // default applies (strata: most of the context window).
             reasoning_effort: self.effective_thinking().wire().map(str::to_string),
             reasoning_budget_tokens: self.thinking_budget,
+            wire: None,
         };
 
         let tx = self.turn_tx();
@@ -3285,6 +3371,8 @@ mod app_tests {
                 },
             });
         }
+        let project = tempfile::tempdir().unwrap();
+        app.project_dir = project.path().to_path_buf();
         assert!(app.runs_in_background("mcp_agents_claude_reply"));
         assert!(!app.runs_in_background("mcp_agents_agents_status"));
         assert!(!app.runs_in_background("shell"));
@@ -3319,6 +3407,80 @@ mod app_tests {
         app.config.tools.delegate_background = false;
         assert!(!app.runs_in_background("mcp_agents_claude_task"));
         assert_eq!(desc(&app, Scope::Main), "Hand a task over.");
+    }
+
+    #[tokio::test]
+    async fn a_background_result_comes_back_with_its_handover_and_record() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        app.project_dir = project.path().to_path_buf();
+        app.mcp_tool_map.insert(
+            "mcp_agents_claude_task".into(),
+            ("agents".into(), "claude_task".into()),
+        );
+        app.mcp_tool_defs.push(crate::api::types::ToolDefinition {
+            tool_type: "function".into(),
+            function: crate::api::types::FunctionDefinition {
+                name: "mcp_agents_claude_task".into(),
+                description: "Hand a task over.".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"prompt": {}}}),
+            },
+        });
+        let def = app
+            .tool_definitions_for(Scope::Main)
+            .into_iter()
+            .find(|d| d.function.name == "mcp_agents_claude_task")
+            .unwrap();
+        assert!(def.function.parameters["properties"]["handover"].is_object());
+
+        let (said, ok) = call_outcome(
+            &mut app,
+            &mut rx,
+            "mcp_agents_claude_task",
+            r#"{"prompt":"fix it","handover":"then run the tests and commit"}"#,
+        );
+        assert!(ok, "{said}");
+        let t = app.bg_tasks.get("claude-1").unwrap();
+        assert_eq!(
+            t.arguments, r#"{"prompt":"fix it"}"#,
+            "the note is not sent on"
+        );
+        assert_eq!(
+            t.meta.handover.as_deref(),
+            Some("then run the tests and commit")
+        );
+        let record = t.meta.record.clone().unwrap();
+        assert!(
+            said.contains(&format!("Record: {}", record.display())),
+            "{said}"
+        );
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert!(text.contains("- status: running"), "{text}");
+
+        // The task's own run (agents not connected) may end first: replace it.
+        app.bg_tasks.tasks_mut().get_mut("claude-1").unwrap().status =
+            crate::tools::background::BackgroundTaskStatus::Running;
+        let _ = app.bg_tasks.drain_completed();
+        app.background_done(
+            "claude-1",
+            "Fixed.\n\n## Handover\n- changed: a.rs\n\n[claude_task] {}".into(),
+            true,
+        );
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert!(text.contains("- status: completed") && text.contains("- changed: a.rs"));
+
+        let before = app.conversation.len();
+        assert!(app.push_background_results());
+        let msg = app.conversation[before].content.clone().unwrap();
+        assert!(
+            msg.starts_with("[Background task 'claude-1' (mcp_agents_claude_task) completed after")
+                && msg.contains("Your note when you started it: then run the tests and commit")
+                && msg.contains(&record.display().to_string())
+                && msg.contains("Result:\nFixed."),
+            "{msg}"
+        );
+        assert!(!app.push_background_results(), "delivered once");
     }
 
     #[test]
@@ -3742,6 +3904,44 @@ mod app_tests {
     }
 
     // --- handle_stream_event ---
+
+    #[test]
+    fn a_reply_cut_short_keeps_the_servers_count() {
+        let mut app = test_app();
+        // A long local history (a seamless server compacts its own copy)...
+        for i in 0..400 {
+            app.conversation.push(Message {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: Some("word ".repeat(500)),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
+        let whole = crate::compact::est_tokens_all(&app.conversation);
+        assert!(whole > 50_000);
+        // ...of which the server counted 5,000 tokens at its last reply.
+        app.context_used = Some((5_000, false));
+        app.usage_conv_len = app.conversation.len();
+        // The next reply is interrupted before its count arrives.
+        app.last_token_usage = None;
+        app.handle_stream_event(StreamEvent::Token("partial answer".into()));
+        app.stop_turn();
+        assert_eq!(app.context_used, Some((5_000, false)), "the count stands");
+        let est = app.estimate_prompt_tokens();
+        assert!(
+            (5_000..6_000).contains(&est),
+            "{est}: the count, not the whole history"
+        );
+        let u = app.last_token_usage.as_ref().unwrap();
+        assert!(u.prompt_tokens < 6_000, "{}", u.prompt_tokens);
+
+        // With no count at all, everything is estimated, as before.
+        let mut fresh = test_app();
+        fresh.handle_stream_event(StreamEvent::Token("hi".into()));
+        fresh.stop_turn();
+        assert!(matches!(fresh.context_used, Some((_, true))));
+    }
 
     #[test]
     fn stream_event_token_appends() {
