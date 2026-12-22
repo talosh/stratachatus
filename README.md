@@ -327,9 +327,20 @@ as e.g. `/usr/local/bin/chatus-agents-mcp` and add it as a stdio server)
 offers `claude_task` / `claude_reply` (`claude -p`), `codex_task` /
 `codex_reply` (`codex exec`) and `agents_status` (usage left on each). Both
 agents work in the project folder and may edit files there unless the call
-passes `sandbox: "read-only"`. For Claude, the project's
-`.claude/settings.json` deny rules still apply, e.g. `"deny":
-["Edit(/live/**)", "Write(/live/**)"]` keeps it out of `live/`. Claude Code's
+passes `sandbox: "read-only"`. Claude (agents-mcp 1.4.0 and later) then runs
+with `--permission-mode bypassPermissions`: it edits files and runs any
+command, scripts included, without asking, since nobody is there to approve.
+Only the project's `.claude/settings.json` deny rules still apply, e.g.
+`"deny": ["Edit(/live/**)", "Write(/live/**)"]` stops its own edits in
+`live/`. With `sandbox: "read-only"` it may only look, and commands that
+change things are refused.
+
+> **Warning:** deny rules on `Edit` and `Write` stop only Claude's file
+> tools. A script or shell command it runs can still change those files, so
+> a write-enabled task can reach anything the user running chatus can. Use
+> `read-only` for tasks that should not change anything.
+
+Claude Code's
 own `claude mcp serve` is no substitute: its `Agent` tool asks before each
 file write, and an MCP client cannot answer, so every write is refused.
 

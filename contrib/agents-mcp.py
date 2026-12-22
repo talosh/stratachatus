@@ -7,8 +7,9 @@ Tools:
                  Codex: read from `codex app-server` (costs nothing).
                  Claude: one tiny Haiku call through `claude -p` (its stream
                  reports the limits); cached for 10 minutes.
-  claude_task    run `claude -p` in the project folder; it may edit files there
-                 by default (--permission-mode acceptEdits), or only look.
+  claude_task    run `claude -p` in the project folder; by default it may edit
+                 files and run any command (--permission-mode
+                 bypassPermissions), or only look.
   claude_reply   continue a claude_task session with a follow-up prompt.
   codex_task     run `codex exec` in the project folder, workspace-write by
                  default (edits files in the folder), or read-only.
@@ -41,7 +42,7 @@ import threading
 import time
 from datetime import datetime
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 CLAUDE_CACHE_SECS = 600
 _claude_cache = {"at": 0.0, "data": None}
 
@@ -328,10 +329,12 @@ def codex_exec(prompt, cwd, sandbox, model, timeout, thread_id=None):
     return f"{answer or '(codex gave no final message)'}\n\n[codex_task] {json.dumps(meta)}", True
 
 
-# Edits only: commands that change things are refused either way (nobody can
-# approve them); read-only commands (ls, cat, grep, git log) run.
+# workspace-write runs everything without asking (nobody is there to approve):
+# edits, scripts, any shell command. Only the project's .claude/settings.json
+# deny rules still apply. read-only still refuses edits and commands that
+# change things; read-only commands (ls, cat, grep, git log) run.
 CLAUDE_MODES = {
-    "workspace-write": ["--permission-mode", "acceptEdits"],
+    "workspace-write": ["--permission-mode", "bypassPermissions"],
     "read-only": ["--permission-mode", "default",
                   "--disallowedTools", "Edit", "Write", "NotebookEdit"],
 }
@@ -394,11 +397,12 @@ TOOLS = [
         "name": "claude_task",
         "description": (
             "Hand a task to Claude Code (a strong coding agent) and get its final answer. "
-            "It works in the project folder (or `cwd`): reads files, runs read-only "
-            "commands and, with sandbox \"workspace-write\" (the default), creates and "
-            "edits files there; the project's .claude/settings.json deny rules still "
-            "apply. Pass sandbox \"read-only\" for look-only tasks. Commands that change "
-            "things are refused. Takes 1-10 minutes. Give it a self-contained prompt: it "
+            "It works in the project folder (or `cwd`). With sandbox \"workspace-write\" "
+            "(the default) it creates and edits files and runs any command, scripts "
+            "included, without asking; the project's .claude/settings.json deny rules "
+            "still apply. Pass sandbox \"read-only\" for look-only tasks: it reads files "
+            "and runs read-only commands, and commands that change things are refused "
+            "only there. Takes 1-10 minutes. Give it a self-contained prompt: it "
             "does not see this conversation. " + CHECK_FIRST + " The reply ends with a "
             "session_id for claude_reply, and lists any tool use that was refused. Claude is "
             "asked to end with a `## Handover` section."

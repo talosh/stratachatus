@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- agents-mcp 1.4.0 runs write-enabled Claude tasks (`sandbox: "workspace-write"`, the default)
+  with `--permission-mode bypassPermissions` instead of `acceptEdits`. They can now run any
+  command, scripts included. Before, commands such as `python3 script.py` needed approval nobody
+  could give, so tasks wrote scripts they could not run. Only the project's
+  `.claude/settings.json` deny rules still apply. These rules stop Claude's own edits, but not a
+  script or command that changes the same files. `read-only` still refuses edits and commands
+  that change things.
+
 ## [0.5.67] - 2026-12-22
 
 ### Fixed
