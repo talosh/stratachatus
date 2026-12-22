@@ -391,12 +391,39 @@ To skip the prompts every time, set `yolo = true` under `[defaults]` in
 `~/.config/chatus/config.toml`.
 
 The header shows the model and server, then the context in use with the
-last request's prefill and generation speed, then compression:
+last request's prefill and generation speed, then the request in progress,
+then compression:
 
 ```
 Context: 62.3k / 98.3k (63.3%) · last 62.3k in (59.1k cached) / 1.4k out · prefill 3.1k @ 839 t/s · gen 102 t/s
+◐ Reading prompt 12s ▕██████▉         ▏ 40.0k / 76.0k 43% · 1.25k t/s · ~28s left · 13.0k cached
 Compression: idle from 34.4k, full at 78.6k · compressing segment 31 · 2 staged −9.8k · recovered 55.9k · last segment 2.9k→212 in 14s
 ```
+
+The third line follows each request (and each cache warm-up) stage by stage,
+four times a second, each stage with its own timer:
+
+- `Sending the request ▕███▏ 34 / 75 MB`: the upload, counted as it goes.
+- `Server is preparing the request`: the body is out and the server has not
+  answered yet (it parses it and matches the conversation).
+- `Waiting for the engine`: the server answered and sends only keep-alives.
+  The request is queued (behind background compaction, a read-ahead or
+  another chat) or read from the cache.
+- `Server compacts the conversation first`: strata holds the request.
+- `Reading prompt`: progress bar, the speed over the last 3 s, time left.
+- `Thinking`, `Answering`, `Writing a call to <tool>`: tokens and speed.
+
+`last heard 8s ago` appears when the server has been quiet for 3 s. When
+the request is over, the line says where its time went:
+
+```
+Last request 52s: send 0.1s 75 MB · server 5.1s · queue 2.0s · read 19.6s 19.4k @ 1.0k t/s · think 26s 2.7k @ 102 t/s
+```
+
+Only what an OpenAI-compatible stream already carries is used.
+[docs/live-status-design.md](docs/live-status-design.md) describes what a
+server could add, compatibly, to show why a request waits and the server's
+background work (compaction stage, progress, engine share, time left).
 
 Speeds come from the server's `timings` (llama.cpp, strata). Prefill counts
 only the tokens read, not those served from the prompt cache. Servers without

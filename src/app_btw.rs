@@ -132,7 +132,10 @@ impl App {
             return;
         }
         match event {
-            StreamEvent::ServerWait(_) => {}
+            StreamEvent::ServerWait(_)
+            | StreamEvent::Sent { .. }
+            | StreamEvent::Accepted
+            | StreamEvent::Beat => {}
             StreamEvent::PromptProgress(pp) => {
                 if matches!(b.phase, Phase::Waiting | Phase::Reading(_)) {
                     b.phase = Phase::Reading(pp);

@@ -123,6 +123,12 @@ pub struct App {
     pub auto: crate::autonomy::Autonomy,
     /// A warm-up request is in flight.
     pub warming: bool,
+    /// The request of this turn in progress, stage by stage (the header).
+    pub live: Option<crate::live::Live>,
+    /// The cache warm-up in progress.
+    pub warm_live: Option<crate::live::Live>,
+    /// The last finished request or warm-up: where its time went.
+    pub last_live: Option<crate::live::Summary>,
     /// The prefix changed while a warm-up was in flight.
     pub warm_again: bool,
     /// MCP tools from servers with `alwaysLoadTools: true` (never deferred).
@@ -507,6 +513,9 @@ impl App {
             events: Default::default(),
             auto: Default::default(),
             warming: false,
+            live: None,
+            warm_live: None,
+            last_live: None,
             warm_again: false,
             mcp_always_loaded: Default::default(),
             event_tx,
@@ -1510,6 +1519,7 @@ impl App {
     /// Stop the work in progress, if any, and leave the conversation valid.
     /// What was already shown of the reply is kept.
     pub fn stop_turn(&mut self) {
+        self.end_live(crate::live::Outcome::Stopped);
         self.preempt_maintenance();
         self.discard_compaction();
         self.turn += 1;
@@ -1594,6 +1604,7 @@ impl App {
     }
 
     pub fn handle_stream_failed(&mut self, error: String) {
+        self.end_live(crate::live::Outcome::Failed);
         if std::mem::take(&mut self.oversize_sent) {
             // A lost connection says nothing about the server. Any other
             // failure does: asking again would most likely fail the same way.
@@ -1933,7 +1944,10 @@ impl App {
             self.config.thinking.loop_guard,
         );
         self.inline_think = false;
+        let built = std::time::Instant::now();
         let request = self.conversation_request(None);
+        self.end_live(crate::live::Outcome::Stopped);
+        self.live = Some(crate::live::Live::new(false, built.elapsed()));
         let tx = self.turn_tx();
         let client = ApiClient::new(self.api_client.server().clone());
         while self.turn_tasks.try_join_next().is_some() {}
@@ -1951,7 +1965,47 @@ impl App {
         }));
     }
 
+    /// The request of this turn is over: keep where its time went.
+    pub(crate) fn end_live(&mut self, outcome: crate::live::Outcome) {
+        if let Some(live) = self.live.take() {
+            let completion = self
+                .last_token_usage
+                .as_ref()
+                .map(|u| u64::from(u.completion_tokens));
+            self.last_live = Some(live.finish(outcome, completion));
+        }
+    }
+
+    /// What the header's live line learns from a stream event.
+    pub(crate) fn live_signal(&self, event: &StreamEvent) -> Option<crate::live::Signal> {
+        use crate::live::Signal;
+        Some(match event {
+            StreamEvent::Sent { sent, total } => Signal::Sent {
+                sent: *sent,
+                total: *total,
+            },
+            StreamEvent::Accepted => Signal::Accepted,
+            StreamEvent::Beat => Signal::Beat,
+            StreamEvent::ServerWait(s) => Signal::ServerWait(*s),
+            StreamEvent::PromptProgress(pp) => Signal::Progress(*pp),
+            StreamEvent::Reasoning(_) => Signal::Thinking,
+            StreamEvent::Token(_) if self.inline_think => Signal::Thinking,
+            StreamEvent::Token(_) => Signal::Answering,
+            StreamEvent::ToolCallDelta(d) => {
+                Signal::Calling(d.function.as_ref().and_then(|f| f.name.clone()))
+            }
+            StreamEvent::Usage(_) | StreamEvent::Done => return None,
+        })
+    }
+
     pub fn handle_stream_event(&mut self, event: StreamEvent) {
+        if self.live.is_some()
+            && !matches!(event, StreamEvent::Token(_))
+            && let Some(signal) = self.live_signal(&event)
+            && let Some(live) = self.live.as_mut()
+        {
+            live.feed(signal);
+        }
         match event {
             StreamEvent::Reasoning(text) => {
                 // Shown through the existing <think> handling; kept apart
@@ -1973,9 +2027,17 @@ impl App {
                 self.streaming_token_count += 1;
                 self.close_reasoning();
                 self.streaming_buffer.push_str(&text);
-                if self.inline_thinking(&text)
-                    && let Some(verdict) = self.loop_guard.feed(&text)
-                {
+                let thinking = self.inline_thinking(&text);
+                // after `inline_thinking`, which knows whether this is
+                // inside <think>
+                if let Some(live) = self.live.as_mut() {
+                    live.feed(if self.inline_think || thinking {
+                        crate::live::Signal::Thinking
+                    } else {
+                        crate::live::Signal::Answering
+                    });
+                }
+                if thinking && let Some(verdict) = self.loop_guard.feed(&text) {
                     self.cut_thinking(verdict);
                 }
             }
@@ -2010,6 +2072,8 @@ impl App {
                     self.server_wait = Some(secs);
                 }
             }
+            // only the header's line (above)
+            StreamEvent::Sent { .. } | StreamEvent::Accepted | StreamEvent::Beat => {}
             StreamEvent::PromptProgress(pp) => {
                 if self.waiting_for_response {
                     self.server_wait = None;
@@ -2026,10 +2090,17 @@ impl App {
                 if usage.speed.is_some() {
                     self.last_speed = usage.speed;
                 }
+                // strata sends the usage after the end
+                if self.live.is_none()
+                    && let Some(s) = self.last_live.as_mut().filter(|s| !s.warm)
+                {
+                    s.recount(u64::from(usage.completion_tokens));
+                }
                 self.last_token_usage = Some(usage);
             }
             StreamEvent::Done => {
                 self.loop_cuts = 0;
+                self.end_live(crate::live::Outcome::Done);
                 self.finalize_response();
             }
         }
@@ -2714,7 +2785,10 @@ impl App {
                     }
                 }
             }
-            StreamEvent::ServerWait(_) => {}
+            StreamEvent::ServerWait(_)
+            | StreamEvent::Sent { .. }
+            | StreamEvent::Accepted
+            | StreamEvent::Beat => {}
             StreamEvent::PromptProgress(pp) => {
                 let state = &mut self.subagent_states[index];
                 if matches!(state.phase, Phase::Waiting | Phase::Reading(_)) {

@@ -76,6 +76,11 @@ pub enum AppEvent {
     CompactDone {
         id: u64,
     },
+    /// An event of the cache warm-up's stream, as it comes (the header).
+    WarmStream {
+        id: u64,
+        event: crate::api::client::StreamEvent,
+    },
     /// Post-compaction cache warm-up finished.
     CacheWarmed {
         id: u64,

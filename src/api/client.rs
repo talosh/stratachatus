@@ -158,8 +158,8 @@ impl ApiClient {
         let mut req = self
             .http
             .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(bytes);
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        req = upload(req, bytes, &tx);
         if let Some(ref key) = self.server.api_key {
             req = req.bearer_auth(key);
         }
@@ -168,6 +168,7 @@ impl ApiClient {
         }
         let sent = std::time::Instant::now();
         let response = req.send().await.context("failed to connect to server")?;
+        let _ = tx.send(StreamEvent::Accepted);
         if !summary
             && let Some(h) = response
                 .headers()
@@ -222,6 +223,36 @@ impl ApiClient {
         }
         Ok(())
     }
+}
+
+/// Pieces of a large body go out one at a time, so its upload can be shown
+/// (a 75 MB conversation takes a moment even on a local link). The length is
+/// given: the server gets an ordinary body, not a chunked one.
+const UPLOAD_PIECE: usize = 1 << 20;
+
+fn upload(
+    req: reqwest::RequestBuilder,
+    bytes: Vec<u8>,
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+) -> reqwest::RequestBuilder {
+    let total = bytes.len() as u64;
+    if bytes.len() <= UPLOAD_PIECE {
+        let _ = tx.send(StreamEvent::Sent { sent: total, total });
+        return req.body(bytes);
+    }
+    let bytes = bytes::Bytes::from(bytes);
+    let tx = tx.clone();
+    let pieces = (0..bytes.len())
+        .step_by(UPLOAD_PIECE)
+        .map(move |at| bytes.slice(at..(at + UPLOAD_PIECE).min(bytes.len())));
+    let mut sent = 0u64;
+    let stream = futures::stream::iter(pieces).map(move |piece| {
+        sent += piece.len() as u64;
+        let _ = tx.send(StreamEvent::Sent { sent, total });
+        Ok::<_, std::io::Error>(piece)
+    });
+    req.header(reqwest::header::CONTENT_LENGTH, total)
+        .body(reqwest::Body::wrap_stream(stream))
 }
 
 /// The server answered, but the summary stopped for another reason than a
@@ -311,6 +342,10 @@ impl SseReader {
     fn line(&mut self, line: &str, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<()> {
         if let Some(secs) = line.trim().strip_prefix(": strata-seamless waiting ") {
             let _ = tx.send(StreamEvent::ServerWait(secs.parse().unwrap_or(0)));
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            let _ = tx.send(StreamEvent::Beat);
             return Ok(());
         }
         if let Some(data) = line.trim().strip_prefix("data:").map(str::trim) {
@@ -541,17 +576,27 @@ pub enum StreamEvent {
     /// The server holds the request until it has compacted the conversation;
     /// seconds waited so far.
     ServerWait(u64),
+    /// `sent` of the body's `total` bytes are out.
+    Sent {
+        sent: u64,
+        total: u64,
+    },
+    /// The server answered (status and headers).
+    Accepted,
+    /// A keep-alive comment: the server is there.
+    Beat,
     Done,
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_waiting_comment_is_an_event_and_other_comments_are_not() {
+    fn a_waiting_comment_says_how_long_and_other_comments_are_beats() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut r = super::SseReader::default();
         r.feed(b": keep-alive\n\n: strata-seamless waiting 15\n\n", &tx)
             .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(super::StreamEvent::Beat)));
         assert!(matches!(
             rx.try_recv(),
             Ok(super::StreamEvent::ServerWait(15))
@@ -601,10 +646,108 @@ mod tests {
                 .stream_request_as(request, serde_json::Value::Null, tx, false, false)
                 .await
         });
-        let event = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv()).await;
+        let done = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    super::StreamEvent::Done => return true,
+                    super::StreamEvent::Sent { .. }
+                    | super::StreamEvent::Accepted
+                    | super::StreamEvent::Beat => {}
+                    _ => return false,
+                }
+            }
+            false
+        })
+        .await;
         task.abort();
         server.abort();
-        assert!(matches!(event, Ok(Some(super::StreamEvent::Done))));
+        assert_eq!(done, Ok(true));
+    }
+
+    /// A large body goes out in pieces that are counted, with its length
+    /// given: the server sees an ordinary body, not a chunked one.
+    #[tokio::test]
+    async fn a_large_body_is_counted_out_with_its_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0; 1 << 16];
+            let (head, length) = loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+                if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&got[..end]).to_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .expect("a length")
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    got.drain(..end + 4);
+                    break (head, length);
+                }
+            };
+            while got.len() < length {
+                let n = sock.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                .await
+                .unwrap();
+            (
+                head,
+                serde_json::from_slice::<serde_json::Value>(&got).is_ok(),
+            )
+        });
+        let client = super::ApiClient::new(crate::config::settings::ServerConfig {
+            name: "test".into(),
+            url,
+            api_key: None,
+        });
+        let request = crate::api::types::ChatRequest {
+            model: "m".into(),
+            messages: vec![crate::api::types::Message {
+                role: "user".into(),
+                content: Some("x".repeat(3 << 20)),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            stream: true,
+            tools: None,
+            think: false,
+            max_tokens: None,
+            reasoning_effort: None,
+            chat_template_kwargs: None,
+            reasoning_budget_tokens: None,
+            wire: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client
+            .stream_request_as(request, serde_json::Value::Null, tx, false, false)
+            .await
+            .unwrap();
+        let (head, whole) = server.await.unwrap();
+        assert!(!head.contains("transfer-encoding"), "{head}");
+        assert!(whole, "the body arrived whole");
+        let mut sent = Vec::new();
+        let mut accepted_after_sent = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                super::StreamEvent::Sent { sent: s, total } => sent.push((s, total)),
+                super::StreamEvent::Accepted => {
+                    accepted_after_sent = sent.last().is_some_and(|(s, t)| s == t)
+                }
+                _ => {}
+            }
+        }
+        assert!(sent.len() >= 3, "{sent:?}");
+        assert!(sent.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(accepted_after_sent);
     }
 
     #[test]

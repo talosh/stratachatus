@@ -11,7 +11,7 @@ use crate::app_context::CompressionStatus;
 use crate::config::theme::Theme;
 
 /// Rows the header takes, borders included.
-pub const HEIGHT: u16 = 5;
+pub const HEIGHT: u16 = 6;
 
 #[cfg(not(tarpaulin_include))]
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
@@ -96,7 +96,19 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     // Line 2: context window usage, last turn and its speed
     let width = area.width.saturating_sub(2) as usize;
     let line2 = context_line(app, theme, width);
-    // Line 3: when compression starts, what it is doing, what it saved
+    // Line 3: the request in progress, stage by stage; else the last one
+    let line_live = fit(
+        live_parts(app)
+            .into_iter()
+            .map(|g| {
+                g.into_iter()
+                    .map(|(t, tint)| Span::styled(t, Style::default().fg(super::tint(theme, tint))))
+                    .collect()
+            })
+            .collect(),
+        width,
+    );
+    // Line 4: when compression starts, what it is doing, what it saved
     let line3 = fit(
         compression_parts(&app.compression_status())
             .into_iter()
@@ -120,7 +132,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border));
 
-    let header = Paragraph::new(vec![line1, line2, line3]).block(block);
+    let header = Paragraph::new(vec![line1, line2, line_live, line3]).block(block);
 
     f.render_widget(header, area);
 }
@@ -189,6 +201,18 @@ fn context_line<'a>(app: &App, theme: &Theme, width: usize) -> Line<'a> {
         groups.push(vec![Span::styled(format!(" · {part}"), muted)]);
     }
     fit(groups, width)
+}
+
+/// The turn's request in progress, else the warm-up, else where the last
+/// one's time went.
+fn live_parts(app: &App) -> Vec<Vec<(String, Tint)>> {
+    if let Some(l) = app.live.as_ref().or(app.warm_live.as_ref()) {
+        return l.line(app.anim_frame);
+    }
+    match &app.last_live {
+        Some(s) => s.line(),
+        None => vec![vec![("No request yet".to_string(), Tint::Muted)]],
+    }
 }
 
 /// The first group, then each next one while the line still fits.
@@ -301,6 +325,61 @@ mod tests {
             .iter()
             .map(|g| g.iter().map(|(t, _)| t.as_str()).collect())
             .collect()
+    }
+
+    fn render(app: &App, width: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::from_config("dark", &Default::default());
+        let mut t = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
+        t.draw(|f| draw(f, app, &theme, f.area())).unwrap();
+        let b = t.backend().buffer().clone();
+        (0..b.area.height)
+            .map(|y| {
+                let row: String = (0..b.area.width).map(|x| b[(x, y)].symbol()).collect();
+                row.trim_end().to_string() + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_live_line_follows_the_request_then_says_where_its_time_went() {
+        use crate::api::types::PromptProgress;
+        use crate::live::{Live, Outcome, Signal};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Default::default(), Default::default(), tx, None).unwrap();
+        assert!(render(&app, 140).contains("No request yet"));
+        let mut live = Live::new(false, std::time::Duration::from_millis(40));
+        live.feed(Signal::Sent {
+            sent: 75 << 20,
+            total: 75 << 20,
+        });
+        live.feed(Signal::Accepted);
+        for (processed, ms) in [(20_000, 0), (30_000, 8_000), (40_000, 16_000)] {
+            live.feed(Signal::Progress(PromptProgress {
+                total: 76_000,
+                cache: 13_000,
+                processed,
+                time_ms: ms,
+            }));
+        }
+        app.live = Some(live);
+        let screen = render(&app, 140);
+        println!("{screen}");
+        assert!(
+            screen.contains("Reading prompt ") && screen.contains("▕██████"),
+            "{screen}"
+        );
+        assert!(screen.contains("40.0k / 76.0k"), "{screen}");
+        assert!(screen.contains("1.25k t/s"), "{screen}");
+        // narrow: the stage and the bar stay, the rest goes
+        let narrow = render(&app, 60);
+        println!("{narrow}");
+        assert!(narrow.contains("Reading prompt"), "{narrow}");
+        app.last_live = Some(app.live.take().unwrap().finish(Outcome::Done, None));
+        let screen = render(&app, 140);
+        println!("{screen}");
+        assert!(screen.contains("Last request"), "{screen}");
+        assert!(screen.contains("read "), "{screen}");
     }
 
     #[test]

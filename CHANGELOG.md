@@ -17,6 +17,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.68] - 2026-12-22
+
+### Added
+
+- The header has a live line for the request in progress, warm-ups included, redrawn four times a
+  second. It shows each stage with its own timer:
+  - sending the request, with the upload counted in 1 MiB pieces (the server still gets an
+    ordinary body with Content-Length);
+  - the server preparing it (no response yet);
+  - waiting for the engine (only keep-alives come);
+  - held for compaction;
+  - reading the prompt, with a progress bar, the speed over the last 3 s on the server's clock,
+    time left and cached tokens;
+  - thinking, answering or writing a named tool call, with tokens and speed.
+
+  `last heard Ns ago` appears after 3 s of silence. When the request ends, the line shows where
+  its time went: `Last request 52s: send 0.1s 75 MB · server 5.1s · read 19.6s 19.4k @ 1.0k t/s ·
+  think 26s 2.7k @ 102 t/s`. Generated-token counts use the server's usage when it comes. Only
+  what an OpenAI-compatible stream already carries is used.
+- `docs/live-status-design.md`: a compatible design for what a server could add (request status
+  in the stream, a background-activity feed for compaction and read-ahead), for the Rust server.
+
+### Fixed
+
+- A cache warm-up showed nothing while it ran: its prompt progress was read only after it ended.
+  After a restart, a 46-second warm-up looked like a hang.
+
 ## [0.5.67] - 2026-12-22
 
 ### Fixed

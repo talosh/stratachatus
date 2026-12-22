@@ -1644,21 +1644,29 @@ impl App {
         let started = Instant::now();
         self.warm_seq += 1;
         let id = self.warm_seq;
+        self.end_warm_live(crate::live::Outcome::Stopped);
+        self.warm_live = Some(crate::live::Live::new(true, std::time::Duration::ZERO));
         self.warm_task = Some(tokio::spawn(async move {
             let (stx, mut srx) = mpsc::unbounded_channel();
-            let res = client
-                .chat_stream_with(
+            // Events go to the header as they come; the usage is kept.
+            let forward = async {
+                let mut prompt = None;
+                while let Some(ev) = srx.recv().await {
+                    if let StreamEvent::Usage(u) = &ev {
+                        prompt = Some(u.prompt_tokens);
+                    }
+                    let _ = tx.send(AppEvent::WarmStream { id, event: ev });
+                }
+                prompt
+            };
+            let (res, prompt) = tokio::join!(
+                client.chat_stream_with(
                     request,
                     serde_json::json!({"strata_checkpoint": false}),
                     stx,
-                )
-                .await;
-            let mut prompt = None;
-            while let Ok(ev) = srx.try_recv() {
-                if let StreamEvent::Usage(u) = ev {
-                    prompt = Some(u.prompt_tokens);
-                }
-            }
+                ),
+                forward
+            );
             let _ = tx.send(AppEvent::CacheWarmed {
                 id,
                 kind,
@@ -1667,6 +1675,27 @@ impl App {
                 error: res.err().map(|e| e.to_string()),
             });
         }));
+    }
+
+    /// A warm-up's stream event: only the header's line learns from it.
+    pub fn on_warm_stream(&mut self, id: u64, event: StreamEvent) {
+        if id != self.warm_seq {
+            return;
+        }
+        let signal = match event {
+            StreamEvent::Reasoning(_) => Some(crate::live::Signal::Thinking),
+            StreamEvent::Token(_) => Some(crate::live::Signal::Answering),
+            ref e => self.live_signal(e),
+        };
+        if let (Some(live), Some(signal)) = (self.warm_live.as_mut(), signal) {
+            live.feed(signal);
+        }
+    }
+
+    fn end_warm_live(&mut self, outcome: crate::live::Outcome) {
+        if let Some(live) = self.warm_live.take() {
+            self.last_live = Some(live.finish(outcome, None));
+        }
     }
 
     pub fn on_cache_warmed(
@@ -1680,6 +1709,11 @@ impl App {
         if id != self.warm_seq {
             return;
         }
+        self.end_warm_live(if error.is_none() {
+            crate::live::Outcome::Done
+        } else {
+            crate::live::Outcome::Failed
+        });
         self.warm_task = None;
         self.warming = false;
         if kind == WarmKind::Conversation
@@ -1722,6 +1756,7 @@ impl App {
             task.abort();
             self.warm_seq += 1;
         }
+        self.end_warm_live(crate::live::Outcome::Stopped);
         self.warming = false;
         self.warm_again = false;
     }
@@ -2193,7 +2228,12 @@ async fn summary_attempt(
                     progress.send_replace(SummaryProgress::Reading(pp));
                 }
                 StreamEvent::Usage(u) => usage = Some(u),
-                StreamEvent::ToolCallDelta(_) | StreamEvent::ServerWait(_) | StreamEvent::Done => {}
+                StreamEvent::ToolCallDelta(_)
+                | StreamEvent::ServerWait(_)
+                | StreamEvent::Sent { .. }
+                | StreamEvent::Accepted
+                | StreamEvent::Beat
+                | StreamEvent::Done => {}
             }
         }
         (text, usage)

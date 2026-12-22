@@ -26,6 +26,7 @@ mod event;
 mod events;
 mod history;
 mod line_edit;
+mod live;
 mod loop_guard;
 mod mcp;
 mod memory;
@@ -509,8 +510,12 @@ async fn main() -> Result<()> {
         // While something runs, redraw at least once a second so elapsed
         // times move even when the server is quiet (e.g. a queued request).
         let ticking = !app.idle() || app.btw.as_ref().is_some_and(|b| !b.finished());
-        let mut pending = if ticking {
-            match tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv()).await {
+        // A request in progress: four frames a second, so its timers, bar
+        // and speed move as the server goes.
+        let live = app.live.is_some() || app.warm_live.is_some();
+        let beat = std::time::Duration::from_millis(if live { 250 } else { 1000 });
+        let mut pending = if ticking || live {
+            match tokio::time::timeout(beat, event_rx.recv()).await {
                 Ok(ev) => ev,
                 Err(_) => continue,
             }
@@ -745,6 +750,7 @@ async fn main() -> Result<()> {
                     app.last_activity = std::time::Instant::now();
                     app.collect_compaction(id);
                 }
+                AppEvent::WarmStream { id, event } => app.on_warm_stream(id, event),
                 AppEvent::CacheWarmed {
                     id,
                     kind,
