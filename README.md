@@ -390,17 +390,16 @@ chatus --ask    # ask before running tools, even with yolo = true in the config
 To skip the prompts every time, set `yolo = true` under `[defaults]` in
 `~/.config/chatus/config.toml`.
 
-The header shows the model and server, then the context in use with the
-last request's prefill and generation speed, then the request in progress,
-then compression:
+The header shows the model and server, then the request in progress, then
+the context in use and compression:
 
 ```
-Context: 62.3k / 98.3k (63.3%) · last 62.3k in (59.1k cached) / 1.4k out · prefill 3.1k @ 839 t/s · gen 102 t/s
+Model: qwen4  Server: strata  Status: ● Online  ⚙ claude-1 4m  ↻ cycle 14
 ◐ Reading prompt 12s ▕██████▉         ▏ 40.0k / 76.0k 43% · 1.25k t/s · ~28s left · 13.0k cached
-Compression: idle from 34.4k, full at 78.6k · compressing segment 31 · 2 staged −9.8k · recovered 55.9k · last segment 2.9k→212 in 14s
+Context: 62.3k / 98.3k (63.3%) · Compression: idle from 34.4k, full at 78.6k · compressing segment 31 · 2 staged −9.8k
 ```
 
-The third line follows each request (and each cache warm-up) stage by stage,
+The second line follows each request (and each cache warm-up) stage by stage,
 four times a second, each stage with its own timer:
 
 - `Sending the request ▕███▏ 34 / 75 MB`: the upload, counted as it goes.
@@ -425,10 +424,16 @@ Only what an OpenAI-compatible stream already carries is used.
 server could add, compatibly, to show why a request waits and the server's
 background work (compaction stage, progress, engine share, time left).
 
-Speeds come from the server's `timings` (llama.cpp, strata). Prefill counts
-only the tokens read, not those served from the prompt cache. Servers without
-`timings` are timed by chatus and marked `≈` (network and queueing included).
-The compression line shows where idle work and full compaction start, what
+A continuous loop shows its cycle on the first line, and its state only
+when it needs attention or says what comes next (`held · /schedule start`,
+`stalled`, `waiting · next cycle 14:05:00`); what a running cycle does is
+on the second line.
+
+`/usage` has the server's own numbers for the last request: tokens, cached
+tokens, and prefill and generation speed from its `timings` (llama.cpp,
+strata). Prefill there counts only the tokens read, not those served from the
+prompt cache. Servers without `timings` are timed by chatus and marked `≈`.
+The compression part shows where idle work and full compaction start, what
 runs now, summaries staged and the tokens they will free, the tokens already
 recovered, and the last summary. `waits for a reply` means idle work starts
 once the server has read this context. Parts that do not fit the terminal

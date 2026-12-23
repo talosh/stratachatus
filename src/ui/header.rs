@@ -5,13 +5,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::api::context::short;
-use crate::api::types::Speed;
 use crate::app::{App, Tint};
 use crate::app_context::CompressionStatus;
 use crate::config::theme::Theme;
 
 /// Rows the header takes, borders included.
-pub const HEIGHT: u16 = 6;
+pub const HEIGHT: u16 = 5;
 
 #[cfg(not(tarpaulin_include))]
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
@@ -93,33 +92,26 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
     let line1 = Line::from(line1_spans);
 
-    // Line 2: context window usage, last turn and its speed
     let width = area.width.saturating_sub(2) as usize;
-    let line2 = context_line(app, theme, width);
-    // Line 3: the request in progress, stage by stage; else the last one
-    let line_live = fit(
-        live_parts(app)
-            .into_iter()
-            .map(|g| {
-                g.into_iter()
-                    .map(|(t, tint)| Span::styled(t, Style::default().fg(super::tint(theme, tint))))
-                    .collect()
-            })
-            .collect(),
-        width,
-    );
-    // Line 4: when compression starts, what it is doing, what it saved
-    let line3 = fit(
-        compression_parts(&app.compression_status())
-            .into_iter()
-            .map(|g| {
-                g.into_iter()
-                    .map(|(t, tint)| Span::styled(t, Style::default().fg(super::tint(theme, tint))))
-                    .collect()
-            })
-            .collect(),
-        width,
-    );
+    let styled = |groups: Vec<Vec<(String, Tint)>>| {
+        fit(
+            groups
+                .into_iter()
+                .map(|g| {
+                    g.into_iter()
+                        .map(|(t, tint)| {
+                            Span::styled(t, Style::default().fg(super::tint(theme, tint)))
+                        })
+                        .collect()
+                })
+                .collect(),
+            width,
+        )
+    };
+    // Line 2: the request in progress, stage by stage; else the last one
+    let line2 = styled(live_parts(app));
+    // Line 3: the context in use, then compression
+    let line3 = styled(context_and_compression(app));
 
     let block = Block::default()
         .title(Line::from(vec![
@@ -132,75 +124,53 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border));
 
-    let header = Paragraph::new(vec![line1, line2, line_live, line3]).block(block);
+    let header = Paragraph::new(vec![line1, line2, line3]).block(block);
 
     f.render_widget(header, area);
 }
 
-/// "Context: 12.3k / 262k (4.7%) · last 11.9k in (11.2k cached) / 412 out ·
-/// prefill 312 @ 590 t/s · gen 41.3 t/s", as much as fits in `width`.
-/// The percentage turns accent at 70% and red at 90%.
-fn context_line<'a>(app: &App, theme: &Theme, width: usize) -> Line<'a> {
-    let muted = Style::default().fg(theme.muted);
-    let mut groups: Vec<Vec<Span<'a>>> = Vec::new();
-    match app.context_used {
-        None => {
-            let label = match app.context_limit {
-                Some((n, _)) => format!("Context: — / {}", short(n)),
-                None => "Context: \u{2014}".to_string(),
-            };
-            groups.push(vec![Span::styled(
-                label,
-                muted.add_modifier(Modifier::ITALIC),
-            )]);
-        }
-        Some((used, est)) => {
+/// "Context: 12.3k / 262k (4.7%)", then the compression groups. The
+/// percentage turns accent at 70% and red at 90%. Speeds are on the live
+/// line, as the request goes and in its summary.
+fn context_and_compression(app: &App) -> Vec<Vec<(String, Tint)>> {
+    let context = match (app.context_used, app.context_limit) {
+        (None, Some((n, _))) => vec![
+            ("Context: — / ".to_string(), Tint::Muted),
+            (short(n), Tint::Muted),
+        ],
+        (None, None) => vec![("Context: —".to_string(), Tint::Muted)],
+        (Some((used, est)), limit) => {
             let approx = if est { "≈" } else { "" };
-            let mut spans = vec![
-                Span::styled("Context: ", muted),
-                Span::styled(
-                    format!("{approx}{}", short(used)),
-                    Style::default().fg(theme.fg),
-                ),
+            let mut g = vec![
+                ("Context: ".to_string(), Tint::Muted),
+                (format!("{approx}{}", short(used)), Tint::Fg),
             ];
-            if let Some((limit, _)) = app.context_limit {
+            if let Some((limit, _)) = limit {
                 let pct = used as f64 * 100.0 / limit as f64;
-                let color = if pct >= 90.0 {
-                    theme.tool_denied
+                let tint = if pct >= 90.0 {
+                    Tint::Denied
                 } else if pct >= 70.0 {
-                    theme.accent
+                    Tint::Accent
                 } else {
-                    theme.fg
+                    Tint::Fg
                 };
-                spans.push(Span::styled(format!(" / {} ", short(limit)), muted));
-                spans.push(Span::styled(
-                    format!("({pct:.1}%)"),
-                    Style::default().fg(color),
-                ));
+                g.push((format!(" / {} ", short(limit)), Tint::Muted));
+                g.push((format!("({pct:.1}%)"), tint));
             }
-            groups.push(spans);
-            if let Some(ref u) = app.last_token_usage {
-                let cached = u
-                    .cached_tokens()
-                    .filter(|&c| c > 0)
-                    .map(|c| format!(" ({} cached)", short(c.into())))
-                    .unwrap_or_default();
-                groups.push(vec![Span::styled(
-                    format!(
-                        " · last {}{} in{cached} / {} out",
-                        approx,
-                        short(u.prompt_tokens.into()),
-                        short(u.completion_tokens.into())
-                    ),
-                    muted,
-                )]);
-            }
+            g
         }
+    };
+    let mut groups = vec![context];
+    for (i, mut g) in compression_parts(&app.compression_status())
+        .into_iter()
+        .enumerate()
+    {
+        if i == 0 {
+            g.insert(0, (" · ".to_string(), Tint::Muted));
+        }
+        groups.push(g);
     }
-    for part in app.last_speed.as_ref().map(speed_parts).unwrap_or_default() {
-        groups.push(vec![Span::styled(format!(" · {part}"), muted)]);
-    }
-    fit(groups, width)
+    groups
 }
 
 /// The turn's request in progress, else the warm-up, else where the last
@@ -228,31 +198,6 @@ fn fit<'a>(groups: Vec<Vec<Span<'a>>>, width: usize) -> Line<'a> {
         spans.extend(group);
     }
     Line::from(spans)
-}
-
-fn rate(r: f64) -> String {
-    if r >= 100.0 {
-        format!("{r:.0}")
-    } else {
-        format!("{r:.1}")
-    }
-}
-
-/// "prefill 312 @ 590 t/s", "gen 41.3 t/s"; "≈" when chatus timed it.
-fn speed_parts(s: &Speed) -> Vec<String> {
-    let approx = if s.measured { "≈" } else { "" };
-    let mut parts = Vec::new();
-    if let Some(r) = s.prefill_rate {
-        parts.push(format!(
-            "prefill {} @ {approx}{} t/s",
-            short(s.prefill_tokens),
-            rate(r)
-        ));
-    }
-    if let Some(r) = s.gen_rate {
-        parts.push(format!("gen {approx}{} t/s", rate(r)));
-    }
-    parts
 }
 
 /// "Compression: idle from 33.6k, full at 76.8k · compressing segment 7 ·
@@ -363,8 +308,18 @@ mod tests {
             }));
         }
         app.live = Some(live);
+        app.context_used = Some((50_123, false));
+        app.context_limit = Some((147_456, "test"));
         let screen = render(&app, 140);
         println!("{screen}");
+        // three lines: model, the live line, then context and compression
+        let rows: Vec<&str> = screen.lines().collect();
+        assert!(rows[2].contains("Reading prompt"), "{screen}");
+        assert!(
+            rows[3].contains("Context: 50.1k / 147k (34.0%) · Compression:"),
+            "{screen}"
+        );
+        assert_eq!(rows.len(), 5, "{screen}");
         assert!(
             screen.contains("Reading prompt ") && screen.contains("▕██████"),
             "{screen}"
@@ -380,24 +335,6 @@ mod tests {
         println!("{screen}");
         assert!(screen.contains("Last request"), "{screen}");
         assert!(screen.contains("read "), "{screen}");
-    }
-
-    #[test]
-    fn speed_shows_server_rates_and_marks_client_timing() {
-        let s = Speed {
-            prefill_tokens: 312,
-            prefill_rate: Some(590.4),
-            gen_tokens: 412,
-            gen_rate: Some(41.27),
-            measured: false,
-        };
-        assert_eq!(speed_parts(&s), ["prefill 312 @ 590 t/s", "gen 41.3 t/s"]);
-        let s = Speed {
-            prefill_rate: None,
-            measured: true,
-            ..s
-        };
-        assert_eq!(speed_parts(&s), ["gen ≈41.3 t/s"]);
     }
 
     #[test]
@@ -436,6 +373,26 @@ mod tests {
         assert_eq!(text(&compression_parts(&c))[1], " · waits for a reply");
         c.auto = false;
         assert_eq!(text(&compression_parts(&c))[0], "Compression: auto off");
+    }
+
+    #[test]
+    fn the_progress_bar_is_dim() {
+        use crate::api::types::PromptProgress;
+        use crate::live::{Live, Signal};
+        let mut live = Live::new(false, std::time::Duration::ZERO);
+        live.feed(Signal::Progress(PromptProgress {
+            total: 100,
+            cache: 0,
+            processed: 50,
+            time_ms: 1_000,
+        }));
+        let groups = live.line(0);
+        let bar = groups
+            .iter()
+            .flatten()
+            .find(|(t, _)| t.starts_with('▕'))
+            .unwrap();
+        assert_eq!(bar.1, Tint::Muted);
     }
 
     #[test]

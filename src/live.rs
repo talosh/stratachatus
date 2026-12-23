@@ -316,7 +316,7 @@ impl Live {
             Stage::Sending if self.total > 0 => {
                 groups.push(vec![
                     (" ".to_string(), Tint::Muted),
-                    (bar(self.sent as f64 / self.total as f64, 10), Tint::Accent),
+                    (bar(self.sent as f64 / self.total as f64, 10), Tint::Muted),
                     (
                         format!(" {} / {}", mib(self.sent), mib(self.total)),
                         Tint::Fg,
@@ -339,7 +339,7 @@ impl Live {
                 });
                 groups.push(vec![
                     (" ".to_string(), Tint::Muted),
-                    (bar(p.fraction(), 16), Tint::Accent),
+                    (bar(p.fraction(), 16), Tint::Muted),
                     (
                         format!(
                             " {} / {} {:.0}%",

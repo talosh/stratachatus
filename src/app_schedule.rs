@@ -471,9 +471,20 @@ impl App {
                     State::Held | State::Paused => Tint::Accent,
                     _ => Tint::Muted,
                 };
-                let mut text = format!("↻ cycle {} · {}", self.auto.cycle, state.label());
-                if !detail.is_empty() {
-                    text.push_str(&format!(" · {detail}"));
+                let mut text = format!("↻ cycle {}", self.auto.cycle);
+                // Working states are on the header's live line (and a warm-up
+                // too): only what needs attention or what comes next is said.
+                if !matches!(
+                    state,
+                    State::Thinking | State::Tool | State::Delegated | State::Compressing
+                ) {
+                    text.push_str(&format!(" · {}", state.label()));
+                    let detail = detail
+                        .strip_prefix("warming the cache · ")
+                        .unwrap_or(&detail);
+                    if !detail.is_empty() {
+                        text.push_str(&format!(" · {detail}"));
+                    }
                 }
                 Some((text, tint))
             }
@@ -966,6 +977,22 @@ mod tests {
         // That turn counts: the next cycle follows the pause after it.
         reply(&mut app);
         assert!(app.auto.next(Instant::now(), 0).unwrap().0 > Instant::now());
+    }
+
+    #[tokio::test]
+    async fn the_loop_item_leaves_working_states_to_the_live_line() {
+        let (mut app, _d) = looping();
+        app.schedule_tick();
+        assert!(!app.idle(), "a cycle is running");
+        let (text, _) = app.auto_header().unwrap();
+        assert!(
+            text.starts_with("↻ cycle ") && !text.contains("thinking"),
+            "{text}"
+        );
+        assert!(!text.contains('·'), "{text}");
+        app.abort_streaming();
+        let (text, _) = app.auto_header().unwrap();
+        assert!(text.contains("· held · /schedule start"), "{text}");
     }
 
     #[tokio::test]

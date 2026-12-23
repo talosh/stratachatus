@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.69] - 2026-12-23
+
+### Changed
+
+- The header has three lines instead of four:
+  - model and server;
+  - the live request line;
+  - context and compression together.
+
+  The line with the last request's token counts and prefill and generation speeds is gone. The
+  live line shows those speeds while a request runs, and in its summary afterwards. The server's
+  own figures stay in `/usage`.
+- Progress bars on the live line are dim grey, so they do not stand out while a request runs.
+- The loop item on the first line shows only `↻ cycle N` while a cycle works: thinking, a tool,
+  delegated work or compression are on the live line. It still shows states that need attention
+  or say what comes next: held, paused, error, stalled, and waiting with the next cycle's time.
+
 ## [0.5.68] - 2026-12-22
 
 ### Added
