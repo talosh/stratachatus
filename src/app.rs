@@ -1823,6 +1823,26 @@ impl App {
 
     /// (Re)write a task's handover record. Returns a note for the tool
     /// result: its path, or why it could not be written.
+    /// A background task's output or progress report: kept for bg_status
+    /// and the header, and in its record, written again at most once a
+    /// minute while it runs (so `cat` shows where an agent is).
+    pub fn background_output(&mut self, label: &str, chunk: String) {
+        self.bg_tasks.append_output(label, chunk);
+        let due = self.bg_tasks.get(label).is_some_and(|t| {
+            t.meta.record.is_some()
+                && t.status == crate::tools::background::BackgroundTaskStatus::Running
+                && t.meta
+                    .recorded
+                    .is_none_or(|w| w.elapsed() >= std::time::Duration::from_secs(60))
+        });
+        if due {
+            if let Some(t) = self.bg_tasks.tasks_mut().get_mut(label) {
+                t.meta.recorded = Some(std::time::Instant::now());
+            }
+            self.write_task_record(label, "running", None, None);
+        }
+    }
+
     pub fn write_task_record(
         &mut self,
         label: &str,
@@ -1844,6 +1864,7 @@ impl App {
             status,
             elapsed,
             result,
+            progress: &t.output_chunks,
         }
         .write(&path);
         match written {
@@ -2435,6 +2456,7 @@ impl App {
                         started,
                     )),
                     started: Some(started),
+                    recorded: None,
                 };
                 let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
                 let task = crate::tools::background::BackgroundTask {

@@ -357,6 +357,28 @@ calls in the foreground again. agents-mcp 1.3.0 asks each agent to end its
 reply with a short `## Handover` section: files changed, what is left, how
 to check.
 
+**Watching a Claude or Codex task.** agents-mcp 1.5.0 reports each step an
+agent takes, as it takes it (`Bash: python3 scripts/s077.py`, `Edit:
+src/a.rs`, `says: …`), and a heartbeat every 30 s while a long step runs.
+They come as MCP progress notifications and show in three places:
+- the header, after the task: `⚙ claude-7 4m · Bash: python3 scripts/s077…`;
+- `bg_status`, and the task's record (rewritten at most once a minute while
+  it runs; `cat .chatus/handover/*_claude-7.md`);
+- `~/.cache/chatus/mcp/agents.log` (`tail -f`).
+
+How long chatus waits for a call: the server's `timeout` from `mcp.json`, or
+the call's own `timeout_secs` plus 2 minutes, whichever is longer. Each
+progress report extends the deadline by the server's `timeout` again, up to
+6 hours. Before 0.5.70, the server's `timeout` alone applied, so a Claude
+task asked to run for 25 minutes was cut off at 16 while it worked.
+
+**Questions.** `claude -p` and `codex exec` have nobody to ask while they
+work: Claude's `AskUserQuestion` is turned off. Instead, both are asked to
+stop when they need a decision they cannot make, and to list it under `##
+Questions`. The result then starts with those questions and how to answer
+them: `claude_reply` with the `session_id`, or `codex_reply` with the
+`thread_id`, in the same session. The model may also ask you.
+
 **When a background task ends.** Every `bg_run` task, Claude and Codex
 included, comes back on its own; the model does not poll. A result that
 arrives while the model is working joins its next request; when it is idle,
@@ -369,14 +391,16 @@ the result starts a turn. The header lists running tasks with their age
   which may be after the chat was compacted.
 - **Record.** Each task has a file `.chatus/handover/<date>_<time>_<label>.md`
   in the project: tool, arguments (the prompt), the note, start and end,
-  status, and the whole result (with Claude's `session_id` or Codex's
-  `thread_id` for a follow-up). It is written when the task starts and again
-  when it ends or is cancelled. One still at `status: running` belongs to a
-  task that chatus quit before it finished.
+  status, the last 40 progress reports, and the whole result (with Claude's
+  `session_id` or Codex's `thread_id` for a follow-up). It is written when
+  the task starts, at most once a minute while it reports progress, and when
+  it ends or is cancelled. One still at `status: running` and not changing
+  belongs to a task that chatus quit before it finished.
 - **The message.** `[Background task 'claude-1' (mcp_agents_claude_task)
-  completed after 5m 12s]`, the note, the record's path, and the result,
-  shortened to fit the context. When it is shortened, the agent's `##
-  Handover` section is given in full first.
+  completed after 5m 12s]`, the agent's questions if it stopped with any,
+  the note, the record's path, and the result, shortened to fit the context.
+  When it is shortened, the agent's `## Handover` section is given in full
+  first.
 
 ## Usage
 

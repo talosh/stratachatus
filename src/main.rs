@@ -856,7 +856,7 @@ async fn main() -> Result<()> {
                     app.background_done(&label, result, success);
                 }
                 AppEvent::BackgroundTaskOutput { label, chunk } => {
-                    app.bg_tasks.append_output(&label, chunk);
+                    app.background_output(&label, chunk);
                 }
             }
             app.on_idle();

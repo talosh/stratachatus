@@ -30,6 +30,8 @@ type Reply = oneshot::Sender<Result<Value>>;
 struct Shared {
     stdin: Mutex<ChildStdin>,
     pending: StdMutex<HashMap<u64, Reply>>,
+    /// Requests that asked for progress: their id is the token.
+    watchers: StdMutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<crate::mcp::Progress>>>,
     next_id: AtomicU64,
     closed: AtomicBool,
     log: StdMutex<Option<std::fs::File>>,
@@ -55,10 +57,29 @@ impl Shared {
     }
 
     async fn request(self: &Arc<Self>, method: &str, params: Option<Value>) -> Result<Value> {
+        self.request_watched(method, params, None).await
+    }
+
+    async fn request_watched(
+        self: &Arc<Self>,
+        method: &str,
+        mut params: Option<Value>,
+        watch: Option<tokio::sync::mpsc::UnboundedSender<crate::mcp::Progress>>,
+    ) -> Result<Value> {
         if self.closed.load(Ordering::SeqCst) {
             bail!("MCP server exited");
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Some(w) = watch {
+            let p = params.get_or_insert_with(|| serde_json::json!({}));
+            if let Some(o) = p.as_object_mut() {
+                let meta = o.entry("_meta").or_insert_with(|| serde_json::json!({}));
+                if let Some(m) = meta.as_object_mut() {
+                    m.insert("progressToken".into(), id.into());
+                }
+            }
+            self.watchers.lock().unwrap().insert(id, w);
+        }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         let mut waiting = Waiting {
@@ -72,7 +93,31 @@ impl Shared {
         .await?;
         let reply = rx.await.map_err(|_| anyhow!("MCP server exited"));
         waiting.answered = true;
+        self.watchers.lock().unwrap().remove(&id);
         reply?
+    }
+
+    /// A progress report: to the request that asked for it (the server
+    /// logs its own).
+    fn progress(&self, params: &Value) {
+        let token = params.get("progressToken").and_then(|t| {
+            t.as_u64()
+                .or_else(|| t.as_str().and_then(|s| s.parse().ok()))
+        });
+        let Some(token) = token else { return };
+        if let Some(w) = self.watchers.lock().unwrap().get(&token) {
+            let _ = w.send(crate::mcp::Progress {
+                progress: params
+                    .get("progress")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                total: params.get("total").and_then(Value::as_f64),
+                message: params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+            });
+        }
     }
 
     /// The server is gone: fail every request still waiting.
@@ -119,7 +164,11 @@ impl Shared {
                     }
                 }
                 Some(Incoming::Notification { method: m, params }) => {
-                    self.log_line(&describe_notification(&m, &params));
+                    if m == "notifications/progress" {
+                        self.progress(&params);
+                    } else {
+                        self.log_line(&describe_notification(&m, &params));
+                    }
                 }
                 None => self.log_line(&format!("[unrecognised] {text}")),
             }
@@ -143,6 +192,7 @@ impl Drop for Waiting {
             return;
         }
         self.shared.pending.lock().unwrap().remove(&self.id);
+        self.shared.watchers.lock().unwrap().remove(&self.id);
         if self.shared.closed.load(Ordering::SeqCst) {
             return;
         }
@@ -166,6 +216,15 @@ struct StdioCaller(Arc<Shared>);
 impl McpCaller for StdioCaller {
     async fn request(&self, method: &str, params: Option<Value>) -> Result<Value> {
         self.0.request(method, params).await
+    }
+
+    async fn request_watched(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        progress: tokio::sync::mpsc::UnboundedSender<crate::mcp::Progress>,
+    ) -> Result<Value> {
+        self.0.request_watched(method, params, Some(progress)).await
     }
 }
 
@@ -227,6 +286,7 @@ impl StdioTransport {
         let shared = Arc::new(Shared {
             stdin: Mutex::new(stdin),
             pending: StdMutex::new(HashMap::new()),
+            watchers: StdMutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             log: StdMutex::new(open_log()),
@@ -326,6 +386,66 @@ done
         let got = v["v"].as_str().unwrap();
         assert!(got.starts_with("hello "), "{got}");
         assert!(got.ends_with(dir.path().file_name().unwrap().to_str().unwrap()));
+    }
+
+    /// A tool that reports progress every 0.6 s for 2.4 s (`slow`), and one
+    /// that says nothing for 2 s (`quiet`).
+    const PROGRESS: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *notifications/*) continue ;;
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2024-11-05\"}}" ;;
+    *tools/list*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"slow\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"quiet\",\"inputSchema\":{\"type\":\"object\"}}]}}" ;;
+    *'"name":"slow"'*)
+      tok=$(printf '%s' "$line" | sed -n 's/.*"progressToken":\([0-9]*\).*/\1/p')
+      for i in 1 2 3 4; do
+        sleep 0.6
+        echo "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":$tok,\"progress\":$i,\"message\":\"step $i\"}}"
+      done
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}" ;;
+    *'"name":"quiet"'*)
+      sleep 2
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"late\"}]}}" ;;
+  esac
+done
+"#;
+
+    /// A call that reports progress outlives the server's timeout (1 s
+    /// here), and its messages come out as they arrive; a quiet one does
+    /// not.
+    #[tokio::test]
+    async fn progress_keeps_a_call_alive_and_is_passed_on() {
+        let e = McpServerEntry {
+            command: Some("sh".into()),
+            args: Some(vec!["-c".into(), PROGRESS.into()]),
+            timeout: Some(1000),
+            ..Default::default()
+        };
+        let s = crate::mcp::McpServer::connect("p".into(), &e)
+            .await
+            .unwrap();
+        let c = s.tool_caller().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = c
+            .call_tool_watched("slow", serde_json::json!({}), Some(tx))
+            .await
+            .unwrap();
+        assert_eq!(out, "done");
+        let mut got = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            got.push(m);
+        }
+        assert_eq!(got, ["step 1", "step 2", "step 3", "step 4"]);
+        let err = c
+            .call_tool_watched("quiet", serde_json::json!({}), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("did not answer tools/call within 1 s"),
+            "{err}"
+        );
     }
 
     /// Replies in the reverse order of the requests; logs cancellations.

@@ -31,11 +31,53 @@ pub trait McpTransport: Send + Sync {
     }
 }
 
+/// A server's `notifications/progress` for a request in flight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    pub progress: f64,
+    pub total: Option<f64>,
+    pub message: Option<String>,
+}
+
 /// Sends requests on a transport that answers them in any order.
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait McpCaller: Send + Sync {
     async fn request(&self, method: &str, params: Option<Value>) -> Result<Value>;
+    /// `request` with a `progressToken` in its `_meta`: the server's
+    /// progress notifications for it go to `progress`. A transport that
+    /// cannot route them sends a plain request.
+    async fn request_watched(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        progress: tokio::sync::mpsc::UnboundedSender<Progress>,
+    ) -> Result<Value> {
+        let _ = progress;
+        self.request(method, params).await
+    }
+}
+
+/// Added to a call's own `timeout_secs`: the server's start-up and the
+/// answer's way back.
+const CALL_GRACE: Duration = Duration::from_secs(120);
+/// No call runs longer than this, progress or not (a background task's
+/// own default).
+const CALL_MAX: Duration = Duration::from_secs(6 * 3600);
+
+/// How long to wait for a call: the server's timeout, or the time the call
+/// asks its server for (`timeout_secs`, as agents-mcp takes it) and a
+/// grace, whichever is longer. A Claude task asked for 25 minutes and was
+/// cut off at the server's 16.
+pub fn allowance(base: Duration, arguments: &Value) -> Duration {
+    let asked = arguments
+        .get("timeout_secs")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .map(|s| Duration::from_secs(s) + CALL_GRACE);
+    asked.map_or(base, |a| a.max(base)).min(CALL_MAX.max(base))
 }
 
 /// Calls a server's tools without holding its lock (see
@@ -48,16 +90,48 @@ pub struct ToolCaller {
 }
 
 impl ToolCaller {
-    pub async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<String> {
+    /// `call_tool` for a long call: it waits as long as the call asks for
+    /// (`allowance`), and each progress report the server sends gives it
+    /// the server's timeout again from then on (up to `CALL_MAX`): a call
+    /// that reports progress is alive. The reports' messages go to `live`.
+    pub async fn call_tool_watched(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<String> {
+        let wait = allowance(self.timeout, &arguments);
         let params = Some(serde_json::json!({"name": tool_name, "arguments": arguments}));
-        let v = within(
-            &self.name,
-            self.timeout,
-            "tools/call",
-            self.caller.request("tools/call", params),
-        )
-        .await?;
-        types::render_call_result(v)
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+        let call = self.caller.request_watched("tools/call", params, ptx);
+        tokio::pin!(call);
+        let start = tokio::time::Instant::now();
+        let cap = start + CALL_MAX.max(wait);
+        let mut deadline = start + wait;
+        let mut heard = None;
+        loop {
+            tokio::select! {
+                r = &mut call => return types::render_call_result(r?),
+                Some(p) = prx.recv() => {
+                    let now = tokio::time::Instant::now();
+                    heard = Some(now);
+                    deadline = deadline.max(now + self.timeout).min(cap);
+                    if let (Some(live), Some(m)) = (&live, p.message.filter(|m| !m.trim().is_empty())) {
+                        let _ = live.send(m);
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let quiet = heard.map_or(String::new(), |h| {
+                        format!(" (last progress {} s before)", h.elapsed().as_secs())
+                    });
+                    bail!(
+                        "MCP server '{}' did not answer tools/call within {} s{quiet}",
+                        self.name,
+                        start.elapsed().as_secs()
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -226,5 +300,36 @@ mod tests {
         );
         assert_eq!(exposed_name("my server", "a.b/c"), "mcp_my_server_a_b_c");
         assert_eq!(exposed_name(&"s".repeat(80), "t").len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod allowance_tests {
+    use super::*;
+
+    #[test]
+    fn a_call_gets_the_time_it_asks_its_server_for() {
+        let base = Duration::from_secs(960);
+        // claude-7 asked for 1500 s and was cut off at 960
+        let j = |v: serde_json::Value| allowance(base, &v);
+        assert_eq!(
+            j(serde_json::json!({"timeout_secs": 1500})),
+            Duration::from_secs(1620)
+        );
+        assert_eq!(
+            j(serde_json::json!({"timeout_secs": "2400"})),
+            Duration::from_secs(2520)
+        );
+        assert_eq!(
+            j(serde_json::json!({"timeout_secs": 60})),
+            base,
+            "never less than the server's"
+        );
+        assert_eq!(j(serde_json::json!({})), base);
+        assert_eq!(
+            j(serde_json::json!({"timeout_secs": 999_999})),
+            CALL_MAX,
+            "capped"
+        );
     }
 }

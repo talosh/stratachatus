@@ -83,7 +83,7 @@ pub async fn run(
         crate::memory::tool::NAME => {
             return crate::memory::tool::execute(env.memory.as_deref(), arguments).await;
         }
-        n if n.starts_with("mcp_") => return run_mcp(n, arguments, env).await,
+        n if n.starts_with("mcp_") => return run_mcp(n, arguments, env, live).await,
         other => return (format!("Unknown tool: {other}"), false),
     };
     match result {
@@ -92,7 +92,14 @@ pub async fn run(
     }
 }
 
-async fn run_mcp(name: &str, arguments: &str, env: &ExecEnv) -> (String, bool) {
+/// `live`: the server's progress messages, as they come (a background
+/// task's output).
+async fn run_mcp(
+    name: &str,
+    arguments: &str,
+    env: &ExecEnv,
+    live: Option<mpsc::UnboundedSender<String>>,
+) -> (String, bool) {
     let Some((server, tool)) = env.mcp_tool_map.get(name) else {
         return (format!("Unknown MCP tool: {name}"), false);
     };
@@ -106,7 +113,7 @@ async fn run_mcp(name: &str, arguments: &str, env: &ExecEnv) -> (String, bool) {
     // not hold up others to the same server.
     let caller = srv.lock().await.tool_caller();
     let out = match caller {
-        Some(c) => c.call_tool(tool, args).await,
+        Some(c) => c.call_tool_watched(tool, args, live).await,
         None => srv.lock().await.call_tool(tool, args).await,
     };
     match out {

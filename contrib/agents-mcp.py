@@ -42,13 +42,17 @@ import threading
 import time
 from datetime import datetime
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 CLAUDE_CACHE_SECS = 600
 _claude_cache = {"at": 0.0, "data": None}
 
 # Appended to every prompt: the caller may get the reply long after it
 # asked, and shortened.
 HANDOVER_ASK = (
+    "\n\nNobody can answer you while you work. If you need a decision or information "
+    "you cannot get yourself, do not guess: stop, and before the handover put the "
+    "questions in a section headed exactly `## Questions`; the caller answers in a "
+    "follow-up message in this session."
     "\n\nEnd your reply with a short section headed exactly `## Handover`: the files you "
     "changed, what is left to do or did not work, and how to check the result. A few "
     "lines; nothing after it."
@@ -58,6 +62,15 @@ HANDOVER_ASK = (
 def with_handover(prompt):
     return prompt if "## Handover" in prompt else prompt + HANDOVER_ASK
 
+
+PROGRESS_NOTE = (
+    "It reports each step as progress while it works (a running task with recent steps "
+    "is alive: do not stop it for being slow)."
+)
+TIMEOUT_NOTE = (
+    "Seconds the agent may take before it is stopped; default 900. Analyses over large "
+    "data can need 1800 or more. chatus waits this long, and longer while steps keep coming."
+)
 
 CHECK_FIRST = (
     "Claude and Codex run on the user's paid subscriptions with usage limits: call "
@@ -91,8 +104,45 @@ def when(ts):
 _procs = {}
 _cancelled = set()
 _procs_lock = threading.Lock()
-_call = threading.local()  # .id: the request this thread is answering
+_call = threading.local()  # .id: the request this thread is answering; .token: its progressToken
 _out_lock = threading.Lock()
+
+HEARTBEAT_SECS = 30
+
+
+class Progress:
+    """Reports how a call goes, as MCP notifications/progress when the client
+    asked (a progressToken in the request's _meta), and in the log
+    (~/.cache/chatus/mcp/agents.log for chatus): the agent's steps as they
+    come, and a heartbeat every 30 s while a step runs, so that a long task
+    is seen to be alive. chatus waits for a call as long as it reports."""
+
+    def __init__(self, what):
+        self.what, self.token, self.rid = what, getattr(_call, "token", None), getattr(_call, "id", None)
+        self.started, self.steps, self.last = time.time(), 0, time.time()
+        self.done = threading.Event()
+        threading.Thread(target=self._beat, daemon=True).start()
+
+    def say(self, message, step=True):
+        message = " ".join(str(message).split())[:300]
+        if not message:
+            return
+        if step:
+            self.steps += 1
+        self.last = time.time()
+        log(f"call {self.rid}: {message}")
+        if self.token is not None:
+            send({"jsonrpc": "2.0", "method": "notifications/progress",
+                  "params": {"progressToken": self.token, "progress": self.steps, "message": message}})
+
+    def _beat(self):
+        while not self.done.wait(5):
+            if time.time() - self.last >= HEARTBEAT_SECS:
+                took = int(time.time() - self.started)
+                self.say(f"{self.what} working, {took // 60}m {took % 60:02d}s, {self.steps} steps so far", step=False)
+
+    def stop(self):
+        self.done.set()
 
 
 def stop(p):
@@ -109,12 +159,14 @@ def stop(p):
             continue
 
 
-def run(cmd, timeout, cwd=None, stdin=None):
+def run(cmd, timeout, cwd=None, stdin=None, on_line=None):
+    """`on_line`: each line of stdout as it comes (an agent's events), not all
+    of it at the end."""
     # Its own process group, so stop() reaches the tools it runs too; stdin
     # is never ours (that is the JSON-RPC pipe).
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         cwd=cwd, start_new_session=True)
+                         cwd=cwd, start_new_session=True, bufsize=1)
     rid = getattr(_call, "id", None)
     with _procs_lock:
         if rid is not None:
@@ -123,15 +175,61 @@ def run(cmd, timeout, cwd=None, stdin=None):
     if cancelled:
         stop(p)
     try:
-        out, err = p.communicate(stdin, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        stop(p)
-        p.communicate()
-        raise
+        if on_line is None:
+            try:
+                out, err = p.communicate(stdin, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                stop(p)
+                p.communicate()
+                raise
+            return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+        return _streamed(p, cmd, timeout, stdin, on_line)
     finally:
         with _procs_lock:
             _procs.pop(rid, None)
-    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def _streamed(p, cmd, timeout, stdin, on_line):
+    timed_out = threading.Event()
+
+    def expire():
+        timed_out.set()
+        stop(p)
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
+
+    def feed():
+        try:
+            if stdin is not None:
+                p.stdin.write(stdin)
+            p.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    err = []
+    threads = [threading.Thread(target=lambda: err.append(p.stderr.read()), daemon=True)]
+    if stdin is not None:
+        threads.append(threading.Thread(target=feed, daemon=True))
+    for t in threads:
+        t.start()
+    out = []
+    try:
+        for line in p.stdout:
+            out.append(line)
+            try:
+                on_line(line)
+            except Exception as e:  # noqa: BLE001 (a report must not stop the task)
+                log(f"progress: {type(e).__name__}: {e}")
+        p.wait()
+    finally:
+        timer.cancel()
+        for t in threads:
+            t.join(5)
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    return subprocess.CompletedProcess(cmd, p.returncode, "".join(out), "".join(err))
 
 
 def cancel(rid):
@@ -287,6 +385,32 @@ def codex_status():
     return out
 
 
+def codex_events(report):
+    """`codex exec --json` events as progress: commands, file changes,
+    searches and messages."""
+    def on_line(line):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return
+        item = ev.get("item") or {}
+        kind, started = item.get("type"), ev.get("type") == "item.started"
+        if kind == "command_execution" and started:
+            report.say("command: " + first_line(item.get("command") or ""))
+        elif ev.get("type") != "item.completed":
+            return
+        elif kind == "file_change":
+            paths = [c.get("path", "") for c in item.get("changes") or []]
+            report.say("changed: " + ", ".join(p for p in paths if p)[:200])
+        elif kind == "web_search":
+            report.say("search: " + first_line(item.get("query") or ""))
+        elif kind == "mcp_tool_call":
+            report.say(f"tool: {item.get('server', '')} {item.get('tool', '')}".strip())
+        elif kind == "agent_message":
+            report.say("says: " + first_line(item.get("text") or ""))
+    return on_line
+
+
 def codex_exec(prompt, cwd, sandbox, model, timeout, thread_id=None):
     with tempfile.NamedTemporaryFile("r", suffix=".txt", delete=False) as f:
         last = f.name
@@ -300,11 +424,14 @@ def codex_exec(prompt, cwd, sandbox, model, timeout, thread_id=None):
         cmd += ["-m", model]
     cmd += ["-"]  # prompt from stdin
     started = time.time()
+    report = Progress("codex")
     try:
-        r = run(cmd, timeout, cwd=cwd, stdin=with_handover(prompt))
+        r = run(cmd, timeout, cwd=cwd, stdin=with_handover(prompt), on_line=codex_events(report))
     except subprocess.TimeoutExpired:
         os.unlink(last)
-        return f"codex did not finish within {timeout}s", False
+        return f"codex did not finish within {timeout}s ({report.steps} steps)", False
+    finally:
+        report.stop()
     thread, usage, errors = thread_id, None, []
     for line in r.stdout.splitlines():
         try:
@@ -333,29 +460,73 @@ def codex_exec(prompt, cwd, sandbox, model, timeout, thread_id=None):
 # edits, scripts, any shell command. Only the project's .claude/settings.json
 # deny rules still apply. read-only still refuses edits and commands that
 # change things; read-only commands (ls, cat, grep, git log) run.
+# AskUserQuestion is off in both: nobody is there to answer it; questions go
+# in a `## Questions` section of the reply (HANDOVER_ASK).
 CLAUDE_MODES = {
-    "workspace-write": ["--permission-mode", "bypassPermissions"],
+    "workspace-write": ["--permission-mode", "bypassPermissions",
+                        "--disallowedTools", "AskUserQuestion"],
     "read-only": ["--permission-mode", "default",
-                  "--disallowedTools", "Edit", "Write", "NotebookEdit"],
+                  "--disallowedTools", "Edit", "Write", "NotebookEdit", "AskUserQuestion"],
 }
 
 
+def first_line(text, width=120):
+    line = next((x.strip() for x in str(text).splitlines() if x.strip()), "")
+    return line if len(line) <= width else line[:width - 1] + "…"
+
+
+def claude_step(tool, inp):
+    """'Bash: python3 scripts/s077.py', 'Edit: src/a.rs', 'Grep: spread'."""
+    inp = inp if isinstance(inp, dict) else {}
+    for key in ("command", "file_path", "notebook_path", "pattern", "path", "url", "query",
+                "description", "prompt"):
+        if inp.get(key):
+            return f"{tool}: {first_line(inp[key])}"
+    return tool
+
+
+def claude_events(report, seen):
+    """Reads `claude -p --output-format stream-json` line by line: each tool use
+    and each piece of text becomes a progress report; the closing `result`
+    event is kept in `seen`."""
+    def on_line(line):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return
+        kind = ev.get("type")
+        if kind == "result":
+            seen["result"] = ev
+        elif kind == "system" and ev.get("subtype") == "init":
+            seen["session_id"] = ev.get("session_id")
+            report.say(f"claude started ({ev.get('model') or 'default model'})", step=False)
+        elif kind == "assistant":
+            for part in (ev.get("message") or {}).get("content") or []:
+                if part.get("type") == "tool_use":
+                    report.say(claude_step(part.get("name") or "tool", part.get("input")))
+                elif part.get("type") == "text" and part.get("text", "").strip():
+                    report.say("says: " + first_line(part["text"]))
+    return on_line
+
+
 def claude_exec(prompt, cwd, sandbox, model, timeout, session_id=None):
-    cmd = ["claude", "-p", "--output-format", "json"]
+    cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose"]
     cmd += CLAUDE_MODES[sandbox]
     if session_id:
         cmd += ["--resume", session_id]
     if model:
         cmd += ["--model", model]
     started = time.time()
+    report, seen = Progress("claude"), {}
     try:
         # The prompt goes on stdin: a long one would not fit in argv.
-        r = run(cmd, timeout, cwd=cwd, stdin=with_handover(prompt))
+        r = run(cmd, timeout, cwd=cwd, stdin=with_handover(prompt), on_line=claude_events(report, seen))
     except subprocess.TimeoutExpired:
-        return f"claude did not finish within {timeout}s", False
-    try:
-        out = json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
+        return f"claude did not finish within {timeout}s ({report.steps} steps)", False
+    finally:
+        report.stop()
+    out = seen.get("result")
+    if out is None:
         tail = ((r.stderr or "") + (r.stdout or "")).strip()[-800:]
         return f"claude exited with {r.returncode}.\n{tail}".strip(), False
     answer = (out.get("result") or "").strip()
@@ -405,7 +576,9 @@ TOOLS = [
             "only there. Takes 1-10 minutes. Give it a self-contained prompt: it "
             "does not see this conversation. " + CHECK_FIRST + " The reply ends with a "
             "session_id for claude_reply, and lists any tool use that was refused. Claude is "
-            "asked to end with a `## Handover` section."
+            "asked to end with a `## Handover` section, and to stop with a `## Questions` "
+            "section when it needs a decision it cannot make: answer with claude_reply. "
+            + PROGRESS_NOTE
         ),
         "inputSchema": {
             "type": "object",
@@ -415,7 +588,7 @@ TOOLS = [
                             "description": "Default workspace-write (can edit files in cwd); read-only to only look"},
                 "cwd": {"type": "string", "description": "Folder to work in (default: the project)"},
                 "model": {"type": "string", "description": "Claude model, e.g. opus or sonnet (normally omit)"},
-                "timeout_secs": {"type": "integer", "description": "Default 900"},
+                "timeout_secs": {"type": "integer", "description": TIMEOUT_NOTE},
             },
             "required": ["prompt"],
         },
@@ -428,7 +601,7 @@ TOOLS = [
             "properties": {
                 "session_id": {"type": "string"},
                 "prompt": {"type": "string"},
-                "timeout_secs": {"type": "integer", "description": "Default 900"},
+                "timeout_secs": {"type": "integer", "description": TIMEOUT_NOTE},
             },
             "required": ["session_id", "prompt"],
         },
@@ -441,7 +614,8 @@ TOOLS = [
             "sandbox that can edit files in the folder (\"workspace-write\", the default); pass sandbox \"read-only\" for look-only tasks. Takes 1-10 minutes. "
             "Give it a self-contained prompt: it does not see this conversation. "
             + CHECK_FIRST + " The reply ends with a thread_id for codex_reply. Codex is asked to "
-            "end with a `## Handover` section."
+            "end with a `## Handover` section, and to stop with a `## Questions` section when "
+            "it needs a decision it cannot make: answer with codex_reply. " + PROGRESS_NOTE
         ),
         "inputSchema": {
             "type": "object",
@@ -451,7 +625,7 @@ TOOLS = [
                             "description": "Default workspace-write (can edit files in cwd); read-only to only look"},
                 "cwd": {"type": "string", "description": "Folder to work in (default: the project)"},
                 "model": {"type": "string", "description": "Codex model override (normally omit)"},
-                "timeout_secs": {"type": "integer", "description": "Default 900"},
+                "timeout_secs": {"type": "integer", "description": TIMEOUT_NOTE},
             },
             "required": ["prompt"],
         },
@@ -464,7 +638,7 @@ TOOLS = [
             "properties": {
                 "thread_id": {"type": "string"},
                 "prompt": {"type": "string"},
-                "timeout_secs": {"type": "integer", "description": "Default 900"},
+                "timeout_secs": {"type": "integer", "description": TIMEOUT_NOTE},
             },
             "required": ["thread_id", "prompt"],
         },
@@ -545,6 +719,7 @@ def send(msg):
 
 def answer_call(mid, params):
     _call.id = mid
+    _call.token = ((params.get("_meta") or {}).get("progressToken"))
     try:
         text, ok = call_tool(params.get("name"), params.get("arguments") or {})
     except Exception as e:  # noqa: BLE001

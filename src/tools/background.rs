@@ -454,6 +454,28 @@ impl BackgroundTaskManager {
             .join(", ")
     }
 
+    /// The newest running task's latest report, on one short line (an
+    /// agent's step: "Bash: python3 scripts/s077.py").
+    pub fn latest_step(&self, width: usize) -> Option<String> {
+        let t = self
+            .tasks
+            .values()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .max_by_key(|t| t.started_at)?;
+        let line = t
+            .output_chunks
+            .last()?
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())?
+            .trim();
+        let mut s: String = line.chars().take(width).collect();
+        if line.chars().count() > width {
+            s.push('…');
+        }
+        Some(s)
+    }
+
     pub fn running_labels(&self) -> Vec<String> {
         let running = |t: &&BackgroundTask| t.status == BackgroundTaskStatus::Running;
         let mut v: Vec<String> = self

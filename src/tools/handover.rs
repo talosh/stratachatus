@@ -31,7 +31,12 @@ pub struct TaskMeta {
     /// The record file, once written.
     pub record: Option<PathBuf>,
     pub started: Option<DateTime<Local>>,
+    /// When the record was last written while the task ran.
+    pub recorded: Option<std::time::Instant>,
 }
+
+/// Progress lines a record keeps (the newest).
+pub const RECORD_PROGRESS: usize = 40;
 
 /// The record file for a task started at `started` in `project`.
 pub fn record_path(project: &Path, label: &str, started: DateTime<Local>) -> PathBuf {
@@ -61,6 +66,8 @@ pub struct Record<'a> {
     pub status: &'a str,
     pub elapsed: Option<Duration>,
     pub result: Option<&'a str>,
+    /// What the task reported as it went (agents' steps, shell output).
+    pub progress: &'a [String],
 }
 
 impl Record<'_> {
@@ -92,6 +99,23 @@ impl Record<'_> {
             .and_then(|v| serde_json::to_string_pretty(&v).ok())
             .unwrap_or_else(|| self.arguments.to_string());
         let _ = write!(out, "\n## Arguments\n\n```json\n{args}\n```\n");
+        if !self.progress.is_empty() {
+            let from = self.progress.len().saturating_sub(RECORD_PROGRESS);
+            let _ = write!(
+                out,
+                "\n## Progress ({}last {} reports)\n\n```\n",
+                if self.status == "running" {
+                    "so far, "
+                } else {
+                    ""
+                },
+                self.progress.len() - from
+            );
+            for line in &self.progress[from..] {
+                let _ = writeln!(out, "{}", line.trim_end());
+            }
+            out.push_str("```\n");
+        }
         if let Some(r) = self.result {
             let _ = write!(out, "\n## Result\n\n{}\n", r.trim_end());
         }
@@ -122,8 +146,17 @@ pub fn took(d: Duration) -> String {
 /// heading: up to the next heading of the same or a higher level, or the
 /// agents-mcp metadata line (`[claude_task] {...}`).
 pub fn agent_handover(result: &str) -> Option<&str> {
+    agent_section(result, "## Handover")
+}
+
+/// The `## Questions` section: what the agent could not decide alone.
+pub fn agent_questions(result: &str) -> Option<&str> {
+    agent_section(result, "## Questions")
+}
+
+fn agent_section<'a>(result: &'a str, heading: &str) -> Option<&'a str> {
     let start = result
-        .match_indices("## Handover")
+        .match_indices(heading)
         .filter(|(i, _)| *i == 0 || result[..*i].ends_with('\n'))
         .map(|(i, _)| i)
         .last()?;
@@ -166,6 +199,18 @@ impl Done<'_> {
             self.status,
             took(self.elapsed)
         );
+        if let Some(q) = agent_questions(self.full) {
+            let how = if self.tool.contains("codex") {
+                "codex_reply with its thread_id"
+            } else {
+                "claude_reply with its session_id"
+            };
+            let _ = writeln!(
+                out,
+                "The agent stopped with questions. Answer them with {how} (below), or ask \
+                 the user if only they can:\n{q}"
+            );
+        }
         if let Some(h) = &self.meta.handover {
             let _ = writeln!(out, "Your note when you started it: {}", h.trim());
         }
@@ -213,6 +258,7 @@ mod tests {
             handover: Some("review the diff, then commit".into()),
             record: Some("/p/.chatus/handover/x.md".into()),
             started: None,
+            recorded: None,
         };
         let done = Done {
             label: "claude-1",
@@ -244,6 +290,27 @@ mod tests {
     }
 
     #[test]
+    fn questions_come_first_with_how_to_answer() {
+        let meta = TaskMeta::default();
+        let full = "I need a decision.\n\n## Questions\n1. Widen the stop to 150bp?\n\n## Handover\n- nothing changed\n\n[claude_task] {\"session_id\": \"s9\"}";
+        let m = Done {
+            label: "claude-8",
+            tool: "mcp_agents_claude_task",
+            status: "completed",
+            elapsed: Duration::from_secs(40),
+            meta: &meta,
+            full,
+            fitted: full,
+        }
+        .message();
+        let q = m.find("The agent stopped with questions").unwrap();
+        assert!(q < m.find("Result:").unwrap());
+        assert!(m.contains("claude_reply with its session_id"), "{m}");
+        assert!(m.contains("1. Widen the stop to 150bp?"), "{m}");
+        assert_eq!(agent_questions("no questions"), None);
+    }
+
+    #[test]
     fn records_are_written_and_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let started = Local::now();
@@ -260,7 +327,9 @@ mod tests {
             handover: Some("why".into()),
             record: Some(path.clone()),
             started: Some(started),
+            recorded: None,
         };
+        let steps: Vec<String> = (0..50).map(|i| format!("Bash: step {i}")).collect();
         let mut rec = Record {
             label: "claude/1",
             tool: "mcp_agents_claude_task",
@@ -269,10 +338,17 @@ mod tests {
             status: "running",
             elapsed: None,
             result: None,
+            progress: &steps,
         };
         rec.write(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("- status: running") && text.contains("\"prompt\": \"fix it\""));
+        // the newest reports, so far
+        assert!(
+            text.contains("## Progress (so far, last 40 reports)"),
+            "{text}"
+        );
+        assert!(text.contains("Bash: step 49") && !text.contains("Bash: step 9\n"));
         assert!(text.contains("## Note from the model when it started the task\n\nwhy"));
         rec.status = "completed";
         rec.elapsed = Some(Duration::from_secs(75));

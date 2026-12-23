@@ -61,6 +61,12 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             format!("  \u{2699} {label}"),
             Style::default().fg(theme.accent),
         ));
+        if let Some(step) = app.bg_tasks.latest_step(48) {
+            line1_spans.push(Span::styled(
+                format!(" · {step}"),
+                Style::default().fg(theme.muted),
+            ));
+        }
     }
 
     // Thinking level (Claude Code style indicator); hidden at the default.

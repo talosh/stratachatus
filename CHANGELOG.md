@@ -17,6 +17,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.70] - 2026-12-23
+
+### Fixed
+
+- Claude and Codex tasks were cut off while they worked. chatus waited for any call to the
+  `agents` server for the server's `timeout` in `mcp.json`, 960 s here. Tasks the model had asked
+  to run for 1500 s and 2400 s (`timeout_secs`) were cancelled at 16 minutes, which killed
+  `claude` with nothing returned ("did not answer tools/call within 960 s"). A call now waits for
+  its own `timeout_secs` plus 2 minutes when that is longer. Each progress report from the server
+  extends the deadline by the server's timeout, up to 6 hours.
+
+### Added
+
+- MCP progress: a long call asks for progress (a `progressToken` in `_meta`), and the server's
+  `notifications/progress` for it become the background task's output. The header shows the
+  newest task's latest step (`⚙ claude-7 4m · Bash: python3 scripts/s077…`), and so does
+  `bg_status`. The task record keeps the last 40 reports and is rewritten at most once a minute
+  while the task runs.
+- A result whose agent stopped with a `## Questions` section starts with those questions and how
+  to answer them (`claude_reply` / `codex_reply` in the same session).
+- agents-mcp 1.5.0:
+  - Claude runs with `--output-format stream-json`. Each tool use and message is reported as
+    progress (`Bash: …`, `Edit: …`, `says: …`), and so are Codex's `--json` events (commands,
+    file changes, searches, messages).
+  - A heartbeat goes out every 30 s while a step runs, and everything goes to the log too
+    (`~/.cache/chatus/mcp/agents.log`).
+  - Agents are asked to stop with `## Questions` instead of guessing, and Claude's
+    `AskUserQuestion` is off, since nobody can answer it mid-run.
+  - The `timeout_secs` description says that analyses over large data can need 1800 s or more.
+
 ## [0.5.69] - 2026-12-23
 
 ### Changed
