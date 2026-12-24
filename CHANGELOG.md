@@ -17,6 +17,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.75] - 2026-12-24
+
+### Fixed
+
+- A model that could not end its turn kept it going for ever. Since 17:12 today the trading model
+  ended every reply with a tool call such as `echo "turn ended - c1862"`. A tool call always
+  makes chatus send the result and ask for another reply, so each cycle ran for about 50 replies
+  of the same summary and an echo, until a scheduled message broke in. chatus now counts the
+  replies in a row whose tool calls only print (bare `echo`, `printf`, `true`, `:`) or whose
+  text repeats an earlier reply of the same turn. After 2 the tool result tells the model how a
+  turn ends. After 4 chatus ends the turn, and the next cycle tells the model why. A replay over
+  today's transcript stopped only on such runs: echoes, plus a few repeated `get_book` and empty
+  `todo` calls under the same summary.
+- The cycle's closing instruction and the `next_cycle` tool now say how a turn ends: a reply with
+  no tool call ends it; every tool call, echo included, continues it.
+- In continuous operation the model drifted from the real time and cycle number. It headed each
+  reply `Cycle N — … (HH:MM UTC)` by counting on from its previous reply, a minute and a cycle at a
+  time. The time stamp at the top of the message, separated from the cycle line by recalled
+  memory, went unread. With cycles seconds apart, by 13:19 it said 15:35 and was 56 cycles ahead.
+  - The cycle header now carries the time to the second:
+    `[Continuous operation "NAME" · cycle 1114 · Thu 2026-12-24 13:18:05 UTC]`, and so does a
+    continued cycle's.
+  - The closing instruction says to take both from the header, not from earlier replies.
+- Background results carry the time they reached the model:
+  `[Background task 'claude-3' (…) completed after 5m 12s · Thu 2026-12-24 13:18:05 UTC]`.
+
 ## [0.5.73] - 2026-12-24
 
 ### Changed

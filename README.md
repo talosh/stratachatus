@@ -886,6 +886,25 @@ max_chars = 50000   # cut thinking longer than this (about 4 per token; 0 = no l
 max_cuts = 2        # cuts in a row before the turn stops
 ```
 
+**A turn that cannot end.** A turn ends only with a reply that has no tool
+call. A model that believes every reply needs one writes its summary, adds
+`echo "turn ended"`, gets the echo back, and is asked for another reply. In
+one trading chat this went on for about 50 replies a cycle. chatus counts the
+replies in a row that go nowhere: their tool calls only print (a bare `echo`,
+`printf`, `true` or `:`, with no redirect, pipe or `&&`), or their text says
+again what an earlier reply of the same turn said (8 words or more, 80% of
+them shared). A new user message, scheduled message, event or background
+result starts the count again.
+
+- After 2 such replies the last tool result gets a note: a tool call never
+  ends a turn; if the work is done, reply with text and no tool call.
+- After 4, chatus ends the turn itself and says so. In continuous operation
+  the next cycle tells the model that its last turn was ended for this.
+
+The cycle's closing instruction and the `next_cycle` tool also say how a turn
+ends: a reply with no tool call ends it; every tool call, echo included,
+continues it.
+
 Where the server supports it, `/think budget <tokens>` ends long thinking
 more gently: the server closes it and the model answers with what it has.
 
@@ -1127,9 +1146,13 @@ engine time when a model only answers in text, but it also leaves gaps in a
 loop meant to keep watching, so it is off unless asked for. The header then
 says `next cycle 11:32:27 (6 turns without a tool call)`.
 
-The model sees `[Continuous operation "NAME" · cycle N]`, the message, any
-running background tasks ("do not start them again") and how the last cycle
-failed, if it did. The chat shows each cycle as `↻ NAME · cycle N` followed
+The model sees `[Continuous operation "NAME" · cycle N · Thu 2026-12-24
+13:18:05 UTC]`, the message, any running background tasks ("do not start them
+again") and how the last cycle failed, if it did. The closing instruction
+tells it to take the time and cycle number from that header, not to work them
+out from its earlier replies: a model that heads each reply with them
+otherwise counts on from its last one, a minute and a cycle at a time, and
+drifts by hours when cycles come seconds apart. The chat shows each cycle as `↻ NAME · cycle N` followed
 by the message. The closing instruction is the same every cycle, so only
 the prompt view (`/prompt`) shows it. With `wait` set it can call `next_cycle(minutes, reason)`
 (up to `wait`) when nothing useful can be done; a scheduled message, you or a
@@ -1263,7 +1286,8 @@ default): the ones you type, Alt+Enter messages, scheduled and cycle messages
 and loop-guard notes. An event from a monitor carries the same stamp in its
 header (`[Event · market · WARNING · Tue 2026-12-15 08:53 UTC]`, the time it
 happened); the chat shows only the clock time. It goes into the message, not
-the system prompt, so the prompt cache stays valid.
+the system prompt, so the prompt cache stays valid. Cycle headers and
+background results carry the time to the second whether this is on or not.
 
 `/system` shows which file is in use, `/system show` prints it, and
 `/system reload` re-reads it into the running session. The server's prompt

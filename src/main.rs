@@ -35,6 +35,7 @@ mod resume;
 mod schedule;
 mod seamless_view;
 mod skills;
+mod stuck;
 mod subagent;
 mod system_prompt;
 mod thinking;

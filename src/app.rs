@@ -1799,6 +1799,7 @@ impl App {
                 meta: &r.meta,
                 full: &r.result,
                 fitted: &fitted,
+                at: Some(crate::system_prompt::now_to_the_second()),
             }
             .message();
             self.conversation.push(Message {
@@ -2362,6 +2363,9 @@ impl App {
 
     pub fn process_next_tool_call(&mut self) {
         let Some(mut tc) = self.pending_tool_calls.first().cloned() else {
+            if self.turn_cannot_end() {
+                return;
+            }
             self.request_next();
             return;
         };

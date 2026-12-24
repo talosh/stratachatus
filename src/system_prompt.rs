@@ -92,6 +92,16 @@ pub fn stamp_of(secs: i64) -> String {
     )
 }
 
+/// Now, to the second: "Thu 2026-12-24 13:18:05 UTC". In the loop's cycle
+/// header and on background results, where a model that counts minutes
+/// from its own replies would otherwise drift.
+pub fn now_to_the_second() -> String {
+    let secs = now_secs();
+    let s = stamp_of(secs);
+    let sec = secs.rem_euclid(60);
+    s.replacen(" UTC", &format!(":{sec:02} UTC"), 1)
+}
+
 fn today() -> String {
     date_of(now_secs())
 }
@@ -151,6 +161,14 @@ mod tests {
         assert!(load(&project, &config).is_none());
         std::fs::write(config.join("chatus").join(FILE_NAME), "g").unwrap();
         assert_eq!(load(&project, &config).unwrap().text, "g");
+    }
+
+    #[test]
+    fn now_to_the_second_has_seconds() {
+        let s = now_to_the_second();
+        // "Thu 2026-12-24 13:18:05 UTC"
+        assert_eq!(s.len(), 27, "{s}");
+        assert!(s.ends_with(" UTC") && s.matches(':').count() == 2, "{s}");
     }
 
     #[test]

@@ -203,16 +203,22 @@ pub struct Done<'a> {
     pub meta: &'a TaskMeta,
     pub full: &'a str,
     pub fitted: &'a str,
+    /// When the result reached the model: "Thu 2026-12-24 13:18:05 UTC".
+    pub at: Option<String>,
 }
 
 impl Done<'_> {
     pub fn message(&self) -> String {
         let mut out = format!(
-            "[Background task '{}' ({}) {} after {}]\n",
+            "[Background task '{}' ({}) {} after {}{}]\n",
             self.label,
             self.tool,
             self.status,
-            took(self.elapsed)
+            took(self.elapsed),
+            self.at
+                .as_ref()
+                .map(|t| format!(" · {t}"))
+                .unwrap_or_default()
         );
         if let Some(q) = agent_questions(self.full) {
             let how = if self.tool.contains("codex") {
@@ -293,12 +299,20 @@ mod tests {
             meta: &meta,
             full: REPLY,
             fitted: REPLY,
+            at: None,
         };
         let m = done.message();
         assert!(m.starts_with(
             "[Background task 'claude-1' (mcp_agents_claude_task) completed after 5m 12s]\n"
         ));
         assert!(m.contains("Your note when you started it: review the diff, then commit"));
+        let at = Done {
+            at: Some("Thu 2026-12-24 13:18:05 UTC".into()),
+            ..done
+        };
+        assert!(at.message().starts_with(
+            "[Background task 'claude-1' (mcp_agents_claude_task) completed after 5m 12s · Thu 2026-12-24 13:18:05 UTC]\n"
+        ));
         assert!(m.contains("Record (arguments, note, whole result): /p/.chatus/handover/x.md"));
         assert!(
             !m.contains("The agent's handover"),
@@ -306,6 +320,7 @@ mod tests {
         );
         let cut = Done {
             fitted: "Done. [... cut ...]",
+            at: None,
             ..done
         };
         assert!(
@@ -326,6 +341,7 @@ mod tests {
             meta: &meta,
             full,
             fitted: full,
+            at: None,
         }
         .message();
         let q = m.find("The agent stopped with questions").unwrap();

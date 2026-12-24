@@ -170,6 +170,9 @@ pub struct Autonomy {
     pub last_error: Option<String>,
     /// Told to the model with the first cycle after a restart.
     pub restart_note: Option<String>,
+    /// Told to the model with the next cycle: chatus ended the last turn
+    /// (see `crate::stuck`).
+    pub ended_note: Option<String>,
     pub checkpoint: Option<DateTime<Local>>,
     /// The last stream, tool or compression event.
     pub progress: Instant,
@@ -199,6 +202,7 @@ impl Default for Autonomy {
             held: false,
             last_error: None,
             restart_note: None,
+            ended_note: None,
             checkpoint: None,
             progress: now,
             human: now,
@@ -451,7 +455,7 @@ pub fn tool_definition(most: Duration) -> crate::api::types::ToolDefinition {
             description: format!(
                 "Continuous operation: when nothing useful can be done now, wait before the \
                  next cycle (at most {most} minutes). It does not block: call it, then end \
-                 your turn. Not for waiting on bg_run tasks or subagents: they start a turn \
+                 your turn with a reply that has no tool call. Not for waiting on bg_run tasks or subagents: they start a turn \
                  when they finish. A scheduled message, the user or a finished background \
                  task can start a turn sooner; such a turn ends the wait unless it calls \
                  next_cycle again."

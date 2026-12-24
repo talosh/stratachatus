@@ -300,6 +300,9 @@ impl App {
         if let Some(r) = self.auto.restart_note.take() {
             notes.push(r);
         }
+        if let Some(r) = self.auto.ended_note.take() {
+            notes.push(r);
+        }
         if let Some(err) = &self.auto.last_error {
             notes.push(format!("The last cycle failed: {err}"));
         }
@@ -328,9 +331,17 @@ impl App {
                 span(e.pause)
             ),
         });
+        if let Some(closing) = notes.last_mut() {
+            closing.push_str(
+                " A reply with no tool call ends your turn; every tool call, echo included, \
+                 continues it. The time and the cycle number are in this message's header: use them as \
+                 they are. Do not work them out from your earlier replies.",
+            );
+        }
         let text = format!(
-            "[Continuous operation \"{}\" · cycle {n}]\n{}\n\n{}",
+            "[Continuous operation \"{}\" · cycle {n} · {}]\n{}\n\n{}",
             e.name,
+            crate::system_prompt::now_to_the_second(),
             e.body,
             notes.join("\n")
         );
@@ -918,7 +929,23 @@ mod tests {
         app.schedule_tick();
         let turns = user_turns(&app);
         assert_eq!(turns.len(), 1);
-        assert!(turns[0].contains("[Continuous operation \"Loop\" · cycle 1]\nKeep going."));
+        // The header carries the time to the second, so the model need not
+        // count minutes from its own replies.
+        let head = turns[0]
+            .lines()
+            .find(|l| l.starts_with("[Continuous operation"))
+            .unwrap();
+        assert!(
+            head.starts_with("[Continuous operation \"Loop\" · cycle 1 · "),
+            "{head}"
+        );
+        let clock = head.rsplit(" · ").next().unwrap();
+        assert!(
+            clock.ends_with(" UTC]") && clock.matches(':').count() == 2,
+            "{head}"
+        );
+        assert!(turns[0].contains("]\nKeep going."));
+        assert!(turns[0].contains("Do not work them out from your earlier replies."));
         assert!(turns[0].contains("call next_cycle with the minutes to wait (at most 60)"));
         // The chat shows the cycle's message; the prompt view the closing note.
         let n = app.messages.len();
