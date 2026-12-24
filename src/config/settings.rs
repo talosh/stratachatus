@@ -342,9 +342,9 @@ pub struct ToolsConfig {
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
-            deferred: ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
-                .map(String::from)
-                .to_vec(),
+            // bg_run and its status/cancel stay in full: the model should
+            // reach for them first for anything long.
+            deferred: ["subagent", "research"].map(String::from).to_vec(),
             defer_mcp: true,
             subagents: "auto".into(),
             delegate_background: true,

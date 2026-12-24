@@ -17,6 +17,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.72] - 2026-12-24
+
+### Added
+
+- Background tasks can be looked up across sessions:
+  - each task's start and end go to `.chatus/handover/tasks.jsonl` (the newest 1000 tasks);
+  - everything a task prints or reports goes to a log next to its record (up to 10 MiB).
+
+  This follows MCP's tasks (a list with status and filters) and background job tools elsewhere:
+  metadata, listing, and output kept in a file instead of the context. Results still come back
+  on their own, so there is nothing to poll.
+- `bg_status` queries:
+  - without a label, it lists running tasks with their latest step, then the newest finished,
+    filtered by `status` (`questions` for agents that stopped with some), `tag`, `query` (words in
+    the label, command, tags, note or result) and `since` (`6h`, `3d`), up to `limit`;
+  - with a label, it shows the task's command, status, start and loop cycle, tags, note, record,
+    and its log: the last lines, the lines containing `grep`, or a page from `offset`;
+  - tasks from earlier sessions are included, and one left running by a chatus that quit says so.
+- `tags` on `bg_run` and on direct Claude/Codex calls, to find a task again. Like `handover`, they
+  are not sent to the tool, and they go into the record.
+- Claude and Codex task labels are numbered after the project's history, so `claude-8` follows
+  yesterday's `claude-7` instead of starting again at `claude-1`.
+
+### Changed
+
+- The `shell` tool's default timeout is now 96 s, down from 120 (max 600 still). Long work is
+  meant for `bg_run`, where the chat goes on and the result comes back on its own:
+  - the `shell` and `bg_run` descriptions say that anything that may run past a minute and a half
+    (backtests, scans over many files, builds, downloads) goes to `bg_run`;
+  - a command that times out comes back with the advice to run it again under `bg_run`, and a
+    larger `timeout_secs` only for something just over the limit.
+- `bg_run`, `bg_status` and `bg_cancel` are no longer deferred by default (`[tools] deferred` is
+  now `["subagent", "research"]`). The model sees their full definitions instead of only a name in
+  `tool_info`. The prompt grows by about their size, and the server's cache rebuilds once after the
+  update.
+
+### Fixed
+
+- An MCP progress report sent just before the call's result could be lost: chatus might take the
+  result first. Reports now come first, and any already read with the result are still passed on.
+
 ## [0.5.71] - 2026-12-24
 
 ### Added

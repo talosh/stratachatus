@@ -237,13 +237,23 @@ terminal defaults in every preset.
 
 | Tool | Notes |
 |---|---|
-| `shell` | `sh -c` in the project dir, stdin closed, `timeout_secs` (default 120, max 600); output streams live and the full output (also of failing commands) goes to the model, with hints for timeouts, prompts for input and a bare `cd` |
+| `shell` | `sh -c` in the project dir, stdin closed, `timeout_secs` (default 96, max 600; longer work belongs under `bg_run`); output streams live and the full output (also of failing commands) goes to the model, with hints for timeouts, prompts for input and a bare `cd` |
 | `read_file` | numbered lines, `offset`/`limit` (2000 lines by default), refuses binary files |
 | `write_file`, `edit_file` | `edit_file` needs a unique match or `replace_all`; on a miss it says why (line-number prefixes, whitespace) |
 | `list_files`, `grep` | glob patterns incl. `**`; `grep` uses `rg` if installed, else `grep -rnIE`; `.git`, `target`, `node_modules` skipped; results capped |
 | `web_search`, `web_fetch`, `research` | see Web tools |
 | `todo` | Updates the task list. The bottom row shows progress, and `/tasks` shows the full list. |
 | `subagent`, `bg_run`, `bg_status`, `bg_cancel` | parallel agents, background jobs |
+
+**Long commands go to the background.** A plain `shell` call is killed after
+96 s unless it passes a `timeout_secs` (up to 600). That is short on purpose:
+while it runs, the chat waits and the model can do nothing else. Anything
+that may take longer, such as a backtest, a scan over many files, a build or a
+download, belongs under `bg_run` with `shell` (6 hours by default, up to 12):
+the model keeps working and the result comes back on its own. The `shell`
+and `bg_run` descriptions say so, and a command that times out comes back
+with the advice to run it again under `bg_run`. `bg_run`, `bg_status` and
+`bg_cancel` are always offered in full, not deferred.
 
 **Permissions** (the same rules for the main conversation, subagents and
 background jobs):
@@ -276,7 +286,7 @@ answered as `tool_info`:
 
 ```toml
 [tools]
-deferred = ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
+deferred = ["subagent", "research"]
 defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": true
 subagents = "auto"    # "on", "off"; auto: off on a server that runs one request at a time
 delegate_background = true  # Claude Code / Codex tasks (agents-mcp) run in the background
@@ -389,6 +399,8 @@ the result starts a turn. The header lists running tasks with their age
   take an optional `handover`: why the model started the task and what to do
   with the result. It is not sent to the tool. It comes back with the result,
   which may be after the chat was compacted.
+- **Tags.** They also take `tags`, short words to find the task by later
+  (`["s077", "btc-gbp"]`), likewise not sent to the tool.
 - **Record.** Each task has a file `.chatus/handover/<date>_<time>_<label>.md`
   in the project: tool, arguments (the prompt), the note, start and end,
   status, the last 40 progress reports, and the whole result (with Claude's
@@ -401,6 +413,33 @@ the result starts a turn. The header lists running tasks with their age
   the note, the record's path, and the result, shortened to fit the context.
   When it is shortened, the agent's `## Handover` section is given in full
   first.
+- **Output.** Everything the task prints or reports goes to a log next to
+  its record (`<date>_<time>_<label>.log`, up to 10 MiB), not into the
+  context.
+
+**Looking tasks up.** Each task's start and end also go to
+`.chatus/handover/tasks.jsonl` (the newest 1000 tasks), so `bg_status` knows
+this project's tasks from earlier sessions too, not only the running ones:
+
+| `bg_status` | shows |
+|---|---|
+| `{}` | running tasks with their latest step, then the newest finished (15) |
+| `{"tag": "s077"}`, `{"query": "spread btc"}` | tasks with that tag; with all these words in the label, command, tags, note or result |
+| `{"status": "failed", "since": "24h"}` | `running`, `completed`, `failed`, `cancelled`, `finished`, `questions` (agents that stopped with some); started in the last `90s`, `30m`, `6h`, `3d`, `2w` |
+| `{"label": "claude-7"}` | one task: what it ran, status, start (and loop cycle), tags, note, record, the last 40 lines of its log, the start of its result |
+| `{"label": "claude-7", "grep": "error"}` | the log's lines containing the text, numbered; `tail: N` the last N; `offset: N` a page from line N (`limit` lines) |
+
+```
+2 of 37 tasks that match:
+[claude-9] running · 12-24 04:12 · 4m 10s · mcp_agents_claude_task: Scan book_uk for… #s077 · now: Bash: python3 scripts/s077.py
+[claude-7] completed, asks questions · 12-23 22:53 · 25m 03s · mcp_agents_claude_task: Contingent spread… #s077 #btc-gbp
+```
+
+A task left at running by a chatus that quit shows as `not running here
+(chatus quit while it ran?)`. Claude and Codex tasks are numbered after the
+project's history (`claude-8` follows `claude-7` from yesterday), so a label
+names one task; with `bg_run`'s own labels, the newest task with that label
+is shown, and its id (the record's name) picks an older one.
 
 ## Usage
 

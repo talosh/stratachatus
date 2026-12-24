@@ -33,6 +33,12 @@ pub struct TaskMeta {
     pub started: Option<DateTime<Local>>,
     /// When the record was last written while the task ran.
     pub recorded: Option<std::time::Instant>,
+    /// bg_run's `tags`, for finding it again with bg_status.
+    pub tags: Vec<String>,
+    /// Its output as it came, next to the record.
+    pub log: Option<PathBuf>,
+    /// The continuous-operation cycle that started it.
+    pub cycle: Option<u64>,
 }
 
 /// Progress lines a record keeps (the newest).
@@ -75,6 +81,12 @@ impl Record<'_> {
         let mut out = format!("# Background task {}\n\n", self.label);
         let _ = writeln!(out, "- tool: {}", self.tool);
         let _ = writeln!(out, "- status: {}", self.status);
+        if !self.meta.tags.is_empty() {
+            let _ = writeln!(out, "- tags: {}", self.meta.tags.join(", "));
+        }
+        if let Some(c) = self.meta.cycle {
+            let _ = writeln!(out, "- cycle: {c}");
+        }
         if let Some(s) = self.meta.started {
             let _ = writeln!(out, "- started: {}", s.format("%Y-%m-%d %H:%M:%S"));
         }
@@ -93,6 +105,9 @@ impl Record<'_> {
                 "\n## Note from the model when it started the task\n\n{}\n",
                 h.trim()
             );
+        }
+        if let Some(l) = &self.meta.log {
+            let _ = writeln!(out, "- output: {}", l.display());
         }
         let args = serde_json::from_str::<serde_json::Value>(self.arguments)
             .ok()
@@ -226,6 +241,15 @@ impl Done<'_> {
                 p.display()
             );
         }
+        if let Some(p) = &self.meta.log
+            && p.exists()
+        {
+            let _ = writeln!(
+                out,
+                "Its output as it came: {} (bg_status with label and grep, tail or offset)",
+                p.display()
+            );
+        }
         let _ = write!(out, "Result:\n{}", self.fitted);
         out
     }
@@ -259,6 +283,7 @@ mod tests {
             record: Some("/p/.chatus/handover/x.md".into()),
             started: None,
             recorded: None,
+            ..Default::default()
         };
         let done = Done {
             label: "claude-1",
@@ -328,6 +353,7 @@ mod tests {
             record: Some(path.clone()),
             started: Some(started),
             recorded: None,
+            ..Default::default()
         };
         let steps: Vec<String> = (0..50).map(|i| format!("Bash: step {i}")).collect();
         let mut rec = Record {

@@ -66,6 +66,15 @@ impl App {
                                     with the result, what to check"
                             }),
                         );
+                        props.insert(
+                            "tags".into(),
+                            serde_json::json!({
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Short words to find it by later with bg_status \
+                                    (not sent to the agent): the strategy, the market, the question"
+                            }),
+                        );
                     }
                 }
             }
@@ -145,9 +154,16 @@ impl App {
             .map(|(_, t)| t.as_str())
             .unwrap_or("agent");
         let who = tool.split('_').next().unwrap_or("agent");
+        // Numbered after every earlier task of this project too, so a label
+        // names one task in bg_status's history.
+        let used: std::collections::HashSet<String> =
+            crate::tools::tasklog::load(&self.project_dir)
+                .into_iter()
+                .map(|e| e.label)
+                .collect();
         let label = (1..)
             .map(|n| format!("{who}-{n}"))
-            .find(|l| !self.bg_tasks.has(l))
+            .find(|l| !self.bg_tasks.has(l) && !used.contains(l))
             .unwrap_or_default();
         let mut arguments: serde_json::Value =
             serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
@@ -156,11 +172,17 @@ impl App {
             .as_object_mut()
             .and_then(|o| o.remove("handover"))
             .unwrap_or(serde_json::Value::Null);
+        let tags = arguments
+            .as_object_mut()
+            .and_then(|o| o.remove("tags"))
+            .filter(|t| t.is_array())
+            .unwrap_or_else(|| serde_json::json!([]));
         tc.function.arguments = serde_json::json!({
             "label": label,
             "tool": tc.function.name,
             "arguments": arguments,
             "handover": handover,
+            "tags": tags,
         })
         .to_string();
         tc.function.name = "bg_run".into();
@@ -317,21 +339,11 @@ impl App {
                 self.handle_next_cycle(arguments)
             }
             "bg_status" if scope == Scope::Main => {
-                let label =
+                let args =
                     serde_json::from_str::<crate::tools::background::BgStatusArgs>(arguments)
-                        .ok()
-                        .and_then(|a| a.label);
-                let result = match label {
-                    Some(l) => self.bg_tasks.status_one(&l).unwrap_or_else(|e| e),
-                    None => {
-                        let s = self.bg_tasks.summary();
-                        if s.is_empty() {
-                            "No background tasks.".into()
-                        } else {
-                            format!("Background tasks:\n{s}")
-                        }
-                    }
-                };
+                        .unwrap_or_default();
+                let project = self.project_dir.clone();
+                let result = self.bg_tasks.query(&project, &args);
                 self.bg_tasks.clear_acknowledged();
                 (result, true)
             }

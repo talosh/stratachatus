@@ -8,6 +8,7 @@ pub mod handover;
 pub mod permissions;
 pub mod policy;
 pub mod shell;
+pub mod tasklog;
 
 use anyhow::Result;
 use std::collections::HashMap;

@@ -109,16 +109,28 @@ impl ToolCaller {
         let cap = start + CALL_MAX.max(wait);
         let mut deadline = start + wait;
         let mut heard = None;
+        let pass_on = |p: Progress, live: &Option<tokio::sync::mpsc::UnboundedSender<String>>| {
+            if let (Some(live), Some(m)) = (live, p.message.filter(|m| !m.trim().is_empty())) {
+                let _ = live.send(m);
+            }
+        };
         loop {
             tokio::select! {
-                r = &mut call => return types::render_call_result(r?),
+                // Progress first: a report sent just before the result must
+                // not be lost to it.
+                biased;
                 Some(p) = prx.recv() => {
                     let now = tokio::time::Instant::now();
                     heard = Some(now);
                     deadline = deadline.max(now + self.timeout).min(cap);
-                    if let (Some(live), Some(m)) = (&live, p.message.filter(|m| !m.trim().is_empty())) {
-                        let _ = live.send(m);
+                    pass_on(p, &live);
+                }
+                r = &mut call => {
+                    // Reports already read with the reply are still passed on.
+                    while let Ok(p) = prx.try_recv() {
+                        pass_on(p, &live);
                     }
+                    return types::render_call_result(r?);
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     let quiet = heard.map_or(String::new(), |h| {

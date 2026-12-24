@@ -1830,6 +1830,18 @@ impl App {
     /// and the header, and in its record, written again at most once a
     /// minute while it runs (so `cat` shows where an agent is).
     pub fn background_output(&mut self, label: &str, chunk: String) {
+        if let Some(log) = self.bg_tasks.get(label).and_then(|t| t.meta.log.clone())
+            && let Err(e) = crate::tools::tasklog::append_log(&log, &chunk)
+        {
+            // Once: the task goes on without a log.
+            self.messages.push(ChatEntry::System(format!(
+                "Could not write {}: {e}",
+                log.display()
+            )));
+            if let Some(t) = self.bg_tasks.tasks_mut().get_mut(label) {
+                t.meta.log = None;
+            }
+        }
         self.bg_tasks.append_output(label, chunk);
         let due = self.bg_tasks.get(label).is_some_and(|t| {
             t.meta.record.is_some()
@@ -1859,6 +1871,17 @@ impl App {
         let Some(path) = t.meta.record.clone() else {
             return String::new();
         };
+        // The index: when it starts and when it ends, not at each
+        // progress rewrite (those set `recorded` first).
+        if status != "running" || t.meta.recorded.is_none() {
+            let e = crate::tools::background::entry_of(t, status, elapsed, result);
+            if let Err(err) = crate::tools::tasklog::save(&self.project_dir, &e) {
+                self.messages.push(ChatEntry::System(format!(
+                    "Could not add {label} to {}: {err}",
+                    crate::tools::tasklog::index_path(&self.project_dir).display()
+                )));
+            }
+        }
         let written = crate::tools::handover::Record {
             label,
             tool: &t.tool_name,
@@ -2451,15 +2474,23 @@ impl App {
                 let inner_args_str = args.arguments.to_string();
                 let label = args.label.clone();
                 let started = chrono::Local::now();
+                let record =
+                    crate::tools::handover::record_path(&self.project_dir, &label, started);
+                let mut tags: Vec<String> = Vec::new();
+                for t in &args.tags {
+                    let t = t.trim().trim_start_matches('#').to_string();
+                    if !t.is_empty() && !tags.contains(&t) && tags.len() < 8 {
+                        tags.push(t);
+                    }
+                }
                 let meta = crate::tools::background::TaskMeta {
                     handover: args.handover.clone().filter(|h| !h.trim().is_empty()),
-                    record: Some(crate::tools::handover::record_path(
-                        &self.project_dir,
-                        &label,
-                        started,
-                    )),
+                    log: Some(crate::tools::tasklog::log_path(&record)),
+                    record: Some(record),
                     started: Some(started),
                     recorded: None,
+                    tags,
+                    cycle: (self.auto.cycle > 0).then_some(self.auto.cycle),
                 };
                 let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
                 let task = crate::tools::background::BackgroundTask {
@@ -3509,6 +3540,92 @@ mod app_tests {
         app.config.tools.delegate_background = false;
         assert!(!app.runs_in_background("mcp_agents_claude_task"));
         assert_eq!(desc(&app, Scope::Main), "Hand a task over.");
+    }
+
+    /// A task's tags, output and outcome are kept in the project's task
+    /// index and log, so bg_status finds them in a later session too.
+    #[tokio::test]
+    async fn bg_status_finds_tasks_by_tag_and_words_across_sessions() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        app.project_dir = project.path().to_path_buf();
+        app.mcp_tool_map.insert(
+            "mcp_agents_claude_task".into(),
+            ("agents".into(), "claude_task".into()),
+        );
+        app.mcp_tool_defs.push(crate::api::types::ToolDefinition {
+            tool_type: "function".into(),
+            function: crate::api::types::FunctionDefinition {
+                name: "mcp_agents_claude_task".into(),
+                description: "Hand a task over.".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"prompt": {}}}),
+            },
+        });
+        let (said, ok) = call_outcome(
+            &mut app,
+            &mut rx,
+            "mcp_agents_claude_task",
+            r##"{"prompt":"scan the spread","handover":"compare with S076","tags":["s077","#btc-gbp"]}"##,
+        );
+        assert!(ok, "{said}");
+        let t = app.bg_tasks.get("claude-1").unwrap();
+        assert_eq!(
+            t.arguments, r#"{"prompt":"scan the spread"}"#,
+            "tags are not sent on"
+        );
+        assert_eq!(t.meta.tags, ["s077", "btc-gbp"]);
+        app.bg_tasks.tasks_mut().get_mut("claude-1").unwrap().status =
+            crate::tools::background::BackgroundTaskStatus::Running;
+        let _ = app.bg_tasks.drain_completed();
+        for i in 1..=50 {
+            app.background_output(
+                "claude-1",
+                format!("Bash: day {i}{}", if i == 33 { " NaN found" } else { "" }),
+            );
+        }
+        app.background_done(
+            "claude-1",
+            "Spread 4.1 bp.\n\n## Questions\n- which fee tier?\n\n[claude_task] {}".into(),
+            true,
+        );
+
+        let ask = |app: &mut App, args: &str| {
+            let a: crate::tools::background::BgStatusArgs = serde_json::from_str(args).unwrap();
+            let p = app.project_dir.clone();
+            app.bg_tasks.query(&p, &a)
+        };
+        let list = ask(&mut app, r#"{"tag":"S077"}"#);
+        assert!(
+            list.contains("[claude-1] completed, asks questions"),
+            "{list}"
+        );
+        assert!(list.contains("#s077 #btc-gbp"), "{list}");
+        assert!(ask(&mut app, r#"{"tag":"s078"}"#).starts_with("No task matches"));
+
+        // A later session: nothing in memory, the index and log remain.
+        app.bg_tasks = crate::tools::background::BackgroundTaskManager::new();
+        let list = ask(&mut app, r#"{"query":"spread S076","status":"questions"}"#);
+        assert!(list.contains("[claude-1]"), "{list}");
+        let one = ask(&mut app, r#"{"label":"claude-1","grep":"nan"}"#);
+        assert!(one.contains("Your note: compare with S076"), "{one}");
+        assert!(one.contains("Status: completed after"), "{one}");
+        assert!(one.contains("    33: Bash: day 33 NaN found"), "{one}");
+        assert!(one.contains("Result (start): Spread 4.1 bp."), "{one}");
+        let tail = ask(&mut app, r#"{"label":"claude-1","tail":2}"#);
+        assert!(
+            tail.contains("    49: Bash: day 49\n    50: Bash: day 50\n"),
+            "{tail}"
+        );
+
+        // The next delegate is numbered after the history.
+        let (said, _) = call_outcome(
+            &mut app,
+            &mut rx,
+            "mcp_agents_claude_task",
+            r#"{"prompt":"more"}"#,
+        );
+        assert!(said.contains("'claude-2'"), "{said}");
     }
 
     #[tokio::test]

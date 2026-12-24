@@ -11,7 +11,9 @@ use tokio::sync::mpsc;
 
 use crate::tools::Tool;
 
-pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Short on purpose: anything longer belongs under bg_run, where the chat
+/// goes on and the result comes back on its own.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 96;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// Under bg_run nobody waits for the command, so long jobs (a codex run, a
 /// backtest) fit: 6 hours unless timeout_secs says otherwise, 12 at most.
@@ -34,7 +36,10 @@ impl Tool for ShellTool {
 
     fn description(&self) -> &str {
         "Run a command with sh -c in the project directory. Each call is a new shell (cd \
-         does not persist; chain with &&); stdin is closed, so use non-interactive flags."
+         does not persist; chain with &&); stdin is closed, so use non-interactive flags. \
+         Killed after 96 s unless timeout_secs says otherwise. Anything that may take longer \
+         (a backtest, a scan over many files, a build, a download) goes to bg_run with shell: \
+         you keep working and its result comes back on its own."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -44,7 +49,7 @@ impl Tool for ShellTool {
                 "command": {"type": "string"},
                 "timeout_secs": {
                     "type": "integer",
-                    "description": "Default 120, max 600; under bg_run default 21600 (6h), max 43200 (12h)"
+                    "description": "Default 96, max 600; under bg_run default 21600 (6h), max 43200 (12h)"
                 }
             },
             "required": ["command"]
@@ -374,8 +379,9 @@ pub fn hints(command: &str, output: &str, timed_out: bool) -> Vec<String> {
     let mut h = Vec::new();
     if timed_out {
         h.push(format!(
-            "Pass a larger timeout_secs (max {MAX_TIMEOUT_SECS}), or start long jobs with \
-             bg_run (up to 12h): you get a turn when they finish."
+            "Run it again with bg_run and shell (up to 12h): you keep working and its result \
+             comes back on its own. A larger timeout_secs (max {MAX_TIMEOUT_SECS}) only for \
+             something just over the limit."
         ));
     }
     if detaches(command) {
@@ -446,7 +452,7 @@ mod tests {
         );
         assert_eq!(extract_command("not json"), None);
         assert_eq!(extract_command(r#"{"other": "value"}"#), None);
-        assert_eq!(extract_timeout(r#"{"command":"x"}"#).as_secs(), 120);
+        assert_eq!(extract_timeout(r#"{"command":"x"}"#).as_secs(), 96);
         assert_eq!(
             extract_timeout(r#"{"command":"x","timeout_secs":9999}"#).as_secs(),
             600
