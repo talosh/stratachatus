@@ -17,6 +17,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.73] - 2026-12-24
+
+### Changed
+
+- Continuous operation no longer backs off after turns without a tool call, unless
+  `[schedule] idle_backoff` in `config.toml` asks for it. The backoff doubled the wait after each
+  text-only turn, up to 30 minutes (`next cycle 11:32:27 (6 turns without a tool call)`), which left
+  gaps in a loop meant to keep watching. `idle_backoff = "2m"` (or any span) brings it back with
+  that cap; `"off"` is the default. A value that is neither is reported at startup and treated as
+  off.
+
 ## [0.5.72] - 2026-12-24
 
 ### Added

@@ -1106,12 +1106,26 @@ starts when all of these are true:
 
 - the model is idle, the input line is empty and no key was pressed for a
   minute;
-- the pause has passed. It doubles after each turn that called no tool (up
-  to 30 minutes, from at least 10 seconds) and grows after a failed request
-  (1, 2, 4… minutes). A turn that answered a message of yours is followed by
-  the same pause as any other;
+- the pause has passed. It grows after a failed request (1, 2, 4…
+  minutes). A turn that answered a message of yours is followed by the same
+  pause as any other. With `[schedule] idle_backoff` set (below), it also
+  doubles after each turn that called no tool;
 - fewer than `max` cycles started in the last hour;
 - no context compression is running (it gets up to 3 minutes to finish).
+
+**Idle backoff** (`config.toml`, off by default):
+
+```toml
+[schedule]
+idle_backoff = "2m"   # "off" (default), or the longest wait, e.g. "2m", "30m"
+```
+
+When it is set, the second turn in a row without a tool call waits twice the
+pause (at least 20 s), the next four times, and so on, up to `idle_backoff`.
+A tool call, a `next_cycle` wait or a message of yours resets it. It saves
+engine time when a model only answers in text, but it also leaves gaps in a
+loop meant to keep watching, so it is off unless asked for. The header then
+says `next cycle 11:32:27 (6 turns without a tool call)`.
 
 The model sees `[Continuous operation "NAME" · cycle N]`, the message, any
 running background tasks ("do not start them again") and how the last cycle

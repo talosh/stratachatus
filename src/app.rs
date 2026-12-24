@@ -468,8 +468,15 @@ impl App {
         let thinking_budget = config.defaults.reasoning_budget_tokens;
         crate::api::client::set_keep_thoughts(config.context.keep_thoughts);
         let checkpoint_every = config.memory.extract_every_minutes;
+        let mut startup_notes = Vec::new();
+        let idle_backoff = config.schedule.idle_backoff().unwrap_or_else(|e| {
+            startup_notes.push(ChatEntry::System(format!(
+                "[schedule] idle_backoff {e}: no backoff (\"off\", or a span such as \"2m\")"
+            )));
+            None
+        });
         Ok(Self {
-            messages: Vec::new(),
+            messages: startup_notes,
             conversation: conversation.into(),
             input_buffer: String::new(),
             input_cursor: 0,
@@ -513,7 +520,7 @@ impl App {
             schedule_queue: Vec::new(),
             schedule_inject: Vec::new(),
             events: Default::default(),
-            auto: Default::default(),
+            auto: crate::autonomy::Autonomy::with_idle_backoff(idle_backoff),
             warming: false,
             live: None,
             warm_live: None,

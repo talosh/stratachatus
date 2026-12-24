@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub history: HistoryConfig,
     #[serde(default)]
     pub thinking: ThinkingConfig,
+    #[serde(default)]
+    pub schedule: ScheduleConfig,
     /// Streams of events from other programs (`[[events]]`): a market monitor
     /// that tells the chat when a coin moves, for example.
     #[serde(default)]
@@ -656,6 +658,27 @@ impl ContextConfig {
     }
 }
 
+/// `[schedule]`: continuous operation (the loop in SCHEDULE.md).
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct ScheduleConfig {
+    /// After turns without a tool call, wait longer before the next cycle
+    /// (doubling, up to this): "off" (the default) or a span such as "2m"
+    /// or "30m".
+    pub idle_backoff: String,
+}
+
+impl ScheduleConfig {
+    /// The backoff's cap, None when off; an error for a value that is
+    /// neither.
+    pub fn idle_backoff(&self) -> Result<Option<std::time::Duration>, String> {
+        match self.idle_backoff.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "no" | "false" | "0" | "0s" | "0m" => Ok(None),
+            s => crate::schedule::parse_span(s).map(Some),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct BackgroundConfig {
     /// No longer used: running tasks are shown in the header instead of a
@@ -712,6 +735,7 @@ impl Default for AppConfig {
             tools: ToolsConfig::default(),
             history: HistoryConfig::default(),
             thinking: ThinkingConfig::default(),
+            schedule: ScheduleConfig::default(),
             events: Vec::new(),
         }
     }
@@ -720,6 +744,31 @@ impl Default for AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_backoff_is_off_unless_given_a_span() {
+        let cap = |v: &str| {
+            ScheduleConfig {
+                idle_backoff: v.into(),
+            }
+            .idle_backoff()
+        };
+        assert_eq!(cap(""), Ok(None));
+        assert_eq!(cap("off"), Ok(None));
+        assert_eq!(cap("2m"), Ok(Some(std::time::Duration::from_secs(120))));
+        assert_eq!(
+            cap("30 minutes"),
+            Ok(Some(std::time::Duration::from_secs(1800)))
+        );
+        assert!(cap("soon").is_err());
+        let c: AppConfig = toml::from_str("[schedule]\nidle_backoff = \"5m\"\n").unwrap();
+        assert_eq!(
+            c.schedule.idle_backoff(),
+            Ok(Some(std::time::Duration::from_secs(300)))
+        );
+        let c: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(c.schedule.idle_backoff(), Ok(None));
+    }
 
     #[test]
     fn parse_full_config() {

@@ -157,6 +157,9 @@ struct Turn {
 
 #[derive(Debug)]
 pub struct Autonomy {
+    /// `[schedule] idle_backoff`: the longest wait after turns without a
+    /// tool call; None (the default) for no backoff.
+    pub idle_backoff: Option<Duration>,
     pub lock: Lock,
     pub cycle: u64,
     /// When the next cycle may start, and why not sooner. None while a
@@ -188,6 +191,7 @@ impl Default for Autonomy {
     fn default() -> Self {
         let now = Instant::now();
         Self {
+            idle_backoff: None,
             lock: Lock::None,
             cycle: 0,
             due: None,
@@ -215,6 +219,13 @@ fn scale(d: Duration, doublings: u32) -> Duration {
 }
 
 impl Autonomy {
+    pub fn with_idle_backoff(cap: Option<Duration>) -> Self {
+        Self {
+            idle_backoff: cap,
+            ..Default::default()
+        }
+    }
+
     pub fn mine(&self) -> bool {
         self.lock == Lock::Mine
     }
@@ -351,9 +362,14 @@ impl Autonomy {
             self.quiet += 1;
         }
         let mut next = (pause, Why::Pause);
-        if self.quiet > 1 {
+        if self.quiet > 1
+            && let Some(cap) = self.idle_backoff
+        {
             let base = pause.max(MIN_BACKOFF_BASE);
-            next = (scale(base, self.quiet - 1), Why::Backoff(self.quiet));
+            let d = scale(base, self.quiet - 1).min(cap);
+            if d > pause {
+                next = (d, Why::Backoff(self.quiet));
+            }
         }
         if self.errors > 0 {
             let d = scale(Duration::from_secs(60), self.errors - 1).max(pause);
@@ -560,7 +576,10 @@ mod tests {
     #[test]
     fn without_a_pause_work_goes_on_at_once_and_idle_turns_still_back_off() {
         let now = Instant::now();
-        let mut a = Autonomy::default();
+        let mut a = Autonomy {
+            idle_backoff: Some(MAX_BACKOFF),
+            ..Default::default()
+        };
         let mut turn = |tools: usize| {
             a.count_tools(tools);
             a.observe(true, now, Duration::ZERO);
@@ -580,6 +599,29 @@ mod tests {
     }
 
     #[test]
+    fn idle_turns_do_not_back_off_unless_configured_and_then_up_to_the_cap() {
+        let now = Instant::now();
+        let mut a = Autonomy::default();
+        for _ in 0..6 {
+            a.turn_started(Origin::Continuation);
+            ended(&mut a, now);
+        }
+        assert_eq!(
+            a.next(now, 0),
+            Some((now + PAUSE, Why::Pause)),
+            "off by default"
+        );
+        a.idle_backoff = Some(Duration::from_secs(120));
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            a.turn_started(Origin::Continuation);
+            ended(&mut a, now);
+            waits.push(wait_of(&a, now).as_secs());
+        }
+        assert_eq!(waits, [120, 120, 120, 120], "capped at 2 minutes");
+    }
+
+    #[test]
     fn a_turn_ending_plans_the_next_cycle_after_the_pause() {
         let mut a = Autonomy::default();
         let now = Instant::now();
@@ -595,7 +637,10 @@ mod tests {
 
     #[test]
     fn turns_without_tools_back_off_up_to_half_an_hour() {
-        let mut a = Autonomy::default();
+        let mut a = Autonomy {
+            idle_backoff: Some(MAX_BACKOFF),
+            ..Default::default()
+        };
         let now = Instant::now();
         let mut waits = Vec::new();
         for _ in 0..10 {
