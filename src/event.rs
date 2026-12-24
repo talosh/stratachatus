@@ -72,6 +72,9 @@ pub enum AppEvent {
         slots: Option<u32>,
     },
     HealthCheck(bool),
+    /// The server's `GET /v1/seamless` (background compaction); None when
+    /// it did not answer.
+    SeamlessStatus(Option<crate::seamless_view::Status>),
     /// Summary request for a compaction finished.
     CompactDone {
         id: u64,

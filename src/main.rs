@@ -33,6 +33,7 @@ mod memory;
 mod migrate;
 mod resume;
 mod schedule;
+mod seamless_view;
 mod skills;
 mod subagent;
 mod system_prompt;
@@ -474,6 +475,43 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Background compaction on a seamless server: its status every 2 s. A
+    // GET that never reaches the engine; nothing is asked of other servers.
+    let seamless_tx = event_tx.clone();
+    let mut seamless_server = health_watch.subscribe();
+    tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        let mut asked = false;
+        loop {
+            if !crate::api::client::seamless_on() {
+                if asked {
+                    asked = false;
+                    let _ = seamless_tx.send(AppEvent::SeamlessStatus(None));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
+            let server = seamless_server.borrow_and_update().clone();
+            let mut req = client.get(format!("{}/seamless", server.url));
+            if let Some(ref key) = server.api_key {
+                req = req.bearer_auth(key);
+            }
+            let got = match req.timeout(std::time::Duration::from_secs(3)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    r.json::<crate::seamless_view::Status>().await.ok()
+                }
+                _ => None,
+            };
+            asked = true;
+            if seamless_tx.send(AppEvent::SeamlessStatus(got)).is_err() {
+                break;
+            }
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), seamless_server.changed())
+                    .await;
+        }
+    });
+
     let idle_tx = event_tx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -803,6 +841,10 @@ async fn main() -> Result<()> {
                 AppEvent::HealthCheck(healthy) => {
                     app.server_healthy = Some(healthy);
                 }
+                AppEvent::SeamlessStatus(status) => match status {
+                    Some(s) => app.seamless.update(s),
+                    None => app.seamless.clear(),
+                },
                 AppEvent::Error(e) => {
                     app.messages
                         .push(app::ChatEntry::System(format!("Error: {e}")));

@@ -129,6 +129,8 @@ pub struct App {
     pub warm_live: Option<crate::live::Live>,
     /// The last finished request or warm-up: where its time went.
     pub last_live: Option<crate::live::Summary>,
+    /// The server's background compaction (`GET /v1/seamless`).
+    pub seamless: crate::seamless_view::SeamlessView,
     /// The prefix changed while a warm-up was in flight.
     pub warm_again: bool,
     /// MCP tools from servers with `alwaysLoadTools: true` (never deferred).
@@ -516,6 +518,7 @@ impl App {
             live: None,
             warm_live: None,
             last_live: None,
+            seamless: Default::default(),
             warm_again: false,
             mcp_always_loaded: Default::default(),
             event_tx,

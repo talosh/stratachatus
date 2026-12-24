@@ -33,8 +33,6 @@ pub const NEXT_CYCLE: &str = "next_cycle";
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// The loop waits while the user is at the keyboard.
 pub const HUMAN_QUIET: Duration = Duration::from_secs(60);
-/// Time to read an answer before the loop goes on.
-pub const AFTER_HUMAN_TURN: Duration = Duration::from_secs(120);
 pub const STARTUP_GRACE: Duration = Duration::from_secs(60);
 /// How long a due cycle waits for compression in progress.
 pub const MAINTENANCE_GRACE: Duration = Duration::from_secs(180);
@@ -109,7 +107,6 @@ pub enum Why {
     Backoff(u32),
     /// Failed turns in a row.
     Error(u32),
-    AfterYou,
     /// next_cycle: the model's reason.
     Asked(String),
     /// `max` cycles in the last hour.
@@ -124,7 +121,6 @@ impl std::fmt::Display for Why {
             Why::Backoff(n) => write!(f, "{n} turns without a tool call"),
             Why::Error(1) => write!(f, "retry after an error"),
             Why::Error(n) => write!(f, "retry after {n} errors"),
-            Why::AfterYou => write!(f, "after your message"),
             Why::Asked(r) if r.is_empty() => write!(f, "asked to wait"),
             Why::Asked(r) => write!(f, "{r}"),
             Why::Cap => write!(f, "hourly limit"),
@@ -364,9 +360,6 @@ impl Autonomy {
             if d > next.0 {
                 next = (d, Why::Error(self.errors));
             }
-        }
-        if turn.origin == Origin::Human && next.0 < AFTER_HUMAN_TURN {
-            next = (AFTER_HUMAN_TURN, Why::AfterYou);
         }
         self.due = Some((now + next.0, next.1));
     }
@@ -631,12 +624,11 @@ mod tests {
         }
         assert_eq!(a.last_error.as_deref(), Some("connection refused"));
         assert_eq!(a.next(now, 0).unwrap().1, Why::Error(3));
+        // A turn of the user's own goes on after the pause like any other
+        // (it used to hold the loop for two minutes).
         a.turn_started(Origin::Human);
         ended(&mut a, now);
-        assert_eq!(
-            a.next(now, 0),
-            Some((now + AFTER_HUMAN_TURN, Why::AfterYou))
-        );
+        assert_eq!(a.next(now, 0), Some((now + PAUSE, Why::Pause)));
         assert_eq!(a.last_error, None);
     }
 

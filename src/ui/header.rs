@@ -167,10 +167,13 @@ fn context_and_compression(app: &App) -> Vec<Vec<(String, Tint)>> {
         }
     };
     let mut groups = vec![context];
-    for (i, mut g) in compression_parts(&app.compression_status())
-        .into_iter()
-        .enumerate()
-    {
+    // On a seamless server the server compacts, and its job is what goes
+    // on: chatus's own thresholds do not apply there.
+    let server = crate::api::client::seamless_on()
+        .then(|| app.seamless.parts(app.anim_frame))
+        .flatten();
+    let rest = server.unwrap_or_else(|| compression_parts(&app.compression_status()));
+    for (i, mut g) in rest.into_iter().enumerate() {
         if i == 0 {
             g.insert(0, (" · ".to_string(), Tint::Muted));
         }

@@ -17,6 +17,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.71] - 2026-12-24
+
+### Added
+
+- The header shows a seamless server's background compaction as it goes, read from its
+  `GET /v1/seamless` every 2 s (both the Python and the Rust server answer it; no server
+  change). While a job runs, the line shows:
+  - the job's number and stage (writing the memory, reading the compacted conversation,
+    catching up) with a timer;
+  - the memory tokens written so far, and how fast they come over the last 8 s;
+  - the size of the conversation being compacted, and the engine's share for background work.
+
+  Between jobs it shows where compaction starts and when it gets urgent, and how the last job
+  went: `last #5 66.6k → 3.2k memory in 2m 05s, 12m ago`, or that it failed. It also counts
+  completed and failed jobs. This replaces chatus's own thresholds on that line, which do not
+  apply when the server compacts.
+
+### Changed
+
+- Continuous operation no longer waits 2 minutes after a turn that answered your message
+  (`↻ cycle 394 · waiting · next cycle … (after your message)`). That turn is followed by the
+  loop's pause like any other, so with `pause: 0` the loop goes on at once. It still waits while
+  the input line has text, and for a minute after your last key press.
+
 ## [0.5.70] - 2026-12-23
 
 ### Fixed

@@ -436,6 +436,19 @@ four times a second, each stage with its own timer:
 - `Reading prompt`: progress bar, the speed over the last 3 s, time left.
 - `Thinking`, `Answering`, `Writing a call to <tool>`: tokens and speed.
 
+On a seamless strata server, the third line shows the server's background
+compaction instead of chatus's own thresholds, read from its `GET
+/v1/seamless` every 2 s (the Python and the Rust server both answer it):
+
+```
+Context: 50.1k / 147k (34.0%) · ◐ Compaction #5 writing memory 1m 32s · memory 3.0k tokens · 33 t/s · from a 66.6k view · engine 25% · 4 done
+Context: 50.1k / 147k (34.0%) · Compaction: idle · starts at 65.5k · urgent at 110k · last #5 66.6k → 3.2k memory in 2m 05s, 12m ago · 5 done
+```
+
+While a job writes its memory, the speed is taken over its last 8 s on the
+server's clock; then it reads the compacted conversation, and the next
+request switches over. A failed job is shown in red.
+
 `last heard 8s ago` appears when the server has been quiet for 3 s. When
 the request is over, the line says where its time went:
 
@@ -1055,8 +1068,9 @@ starts when all of these are true:
 - the model is idle, the input line is empty and no key was pressed for a
   minute;
 - the pause has passed. It doubles after each turn that called no tool (up
-  to 30 minutes, from at least 10 seconds), grows after a failed request (1, 2, 4… minutes) and is 2
-  minutes after a message of yours;
+  to 30 minutes, from at least 10 seconds) and grows after a failed request
+  (1, 2, 4… minutes). A turn that answered a message of yours is followed by
+  the same pause as any other;
 - fewer than `max` cycles started in the last hour;
 - no context compression is running (it gets up to 3 minutes to finish).
 
