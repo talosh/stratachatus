@@ -584,6 +584,12 @@ pub struct ThinkingConfig {
     pub max_chars: usize,
     /// Cuts in one turn before it is stopped instead.
     pub max_cuts: u32,
+    /// The levels the model thinks at, e.g. ["low", "medium", "high"], for a
+    /// server that does not report them in /v1/models (`reasoning_efforts`,
+    /// `thinking_off`). Empty: as the server says, else every level. A level
+    /// the model lacks is sent as the nearest one it has; side jobs that want
+    /// no thinking get the lowest when "off" is not listed.
+    pub levels: Vec<String>,
 }
 
 impl Default for ThinkingConfig {
@@ -592,6 +598,7 @@ impl Default for ThinkingConfig {
             loop_guard: true,
             max_chars: 50_000,
             max_cuts: 2,
+            levels: Vec::new(),
         }
     }
 }

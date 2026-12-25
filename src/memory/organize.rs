@@ -206,7 +206,7 @@ async fn ask(api: &ApiClient, model: String, user: String) -> Result<String, Mem
         think: false,
         max_tokens: Some(MAX_TOKENS),
         chat_template_kwargs: None,
-        reasoning_effort: Some("none".into()),
+        reasoning_effort: crate::thinking::quiet_word(),
         reasoning_budget_tokens: None,
         wire: None,
     };

@@ -140,12 +140,73 @@ pub struct CompactOutcome {
 
 impl App {
     /// Level for the next request: `ultrathink` turns win over the setting.
+    /// A level the model lacks goes as the nearest one it has.
     pub fn effective_thinking(&self) -> crate::thinking::Level {
-        if self.turn_ultrathink {
+        let level = if self.turn_ultrathink {
             crate::thinking::Level::Max
         } else {
             self.thinking_level
+        };
+        crate::thinking::clamp_in(crate::thinking::available().as_ref(), level)
+    }
+
+    /// What /v1/models says of the model: the name it runs under and the
+    /// levels it thinks at (`[thinking] levels` wins over the server).
+    pub fn apply_model_info(&mut self, info: crate::api::context::ModelInfo) {
+        use crate::thinking::{Levels, available, set_available};
+        if let Some(id) = info.served {
+            let was = std::mem::replace(&mut self.active_model, id.clone());
+            self.messages.push(ChatEntry::System(format!(
+                "The server runs {id}; shown under that name instead of {was} \
+                 (the server serves one model and ignores the name it is sent)."
+            )));
         }
+        let own = &self.config.thinking.levels;
+        let levels = if !own.is_empty() {
+            Levels::from_words(own, None)
+        } else {
+            match (info.efforts.as_deref(), info.thinking_off) {
+                (Some(words), off) => Levels::from_words(words, off),
+                (None, Some(false)) => {
+                    Levels::from_words(&["low", "medium", "high", "xhigh"], Some(false))
+                }
+                (None, _) => None,
+            }
+        };
+        if levels == available() {
+            return;
+        }
+        set_available(levels.clone());
+        let Some(l) = levels else { return };
+        let mut text = format!("This model thinks at {}", l.names());
+        if !l.has(crate::thinking::Level::Off) {
+            text.push_str(" (it cannot think not at all)");
+        }
+        let sent = l.clamp(self.thinking_level);
+        if sent != self.thinking_level {
+            text.push_str(&format!(
+                ". Your level {} is sent as {}",
+                self.thinking_level.name(),
+                sent.name()
+            ));
+        }
+        text.push('.');
+        self.messages.push(ChatEntry::System(text));
+    }
+
+    /// A server that refused the thinking level: what to do about it.
+    pub(crate) fn effort_refused_hint(&self, error: &str) -> Option<String> {
+        let e = error.to_ascii_lowercase();
+        if !(e.contains("reasoning effort") || e.contains("reasoning_effort")) {
+            return None;
+        }
+        Some(format!(
+            "The server refused the thinking level ({} sent). /think lists the levels; \
+             /think default sends none. If the server does not report its levels in \
+             /v1/models, name them in config.toml: [thinking] levels = [\"low\", \
+             \"medium\", \"high\"].",
+            self.effective_thinking().wire().unwrap_or("nothing")
+        ))
     }
 
     /// End an open reasoning block in the streaming buffer.
@@ -161,10 +222,19 @@ impl App {
             format!("budget {} tokens", grouped(b.into()))
         });
         let default_note = if self.thinking_level == crate::thinking::Level::Default {
-            " (server/model decides)"
+            " (server/model decides)".to_string()
         } else {
-            ""
+            String::new()
         };
+        let model_note = crate::thinking::available().map_or(String::new(), |l| {
+            let sent = l.clamp(self.thinking_level);
+            let sent = if sent == self.thinking_level {
+                String::new()
+            } else {
+                format!(", sent as {}", sent.name())
+            };
+            format!(" · this model: {}{sent}", l.names())
+        });
         let t = &self.config.thinking;
         let guard = match (t.loop_guard, t.max_chars) {
             (false, 0) => "no loop guard".to_string(),
@@ -180,12 +250,24 @@ impl App {
             ),
         };
         format!(
-            "Thinking: {}{default_note} · {budget} · {guard}",
+            "Thinking: {}{default_note}{model_note} · {budget} · {guard}",
             self.thinking_level.name()
         )
     }
 
     pub fn set_thinking_level(&mut self, level: crate::thinking::Level) {
+        if let Some(l) = crate::thinking::available()
+            && !l.has(level)
+        {
+            let near = l.clamp(level);
+            self.messages.push(ChatEntry::System(format!(
+                "This model has no {} level ({}): {} instead.",
+                level.name(),
+                l.names(),
+                near.name()
+            )));
+            return self.set_thinking_level(near);
+        }
         if level == self.thinking_level {
             self.messages
                 .push(ChatEntry::System(self.thinking_status()));
@@ -206,13 +288,16 @@ impl App {
     }
 
     pub fn cycle_thinking_level(&mut self) {
-        let next = self.thinking_level.next();
+        let levels = crate::thinking::available();
+        let next = crate::thinking::next_in(levels.as_ref(), self.thinking_level);
         self.set_thinking_level(next);
     }
 
     /// Shift+→ / Shift+←.
     pub fn step_thinking_level(&mut self, up: bool) {
-        self.set_thinking_level(self.thinking_level.step(up));
+        let levels = crate::thinking::available();
+        let next = crate::thinking::step_in(levels.as_ref(), self.thinking_level, up);
+        self.set_thinking_level(next);
     }
 
     pub fn handle_think_command(&mut self, arg: Option<&str>) {
@@ -224,8 +309,12 @@ impl App {
                 } else {
                     ""
                 };
+                let choices = crate::thinking::available().map_or(
+                    "default|off|low|medium|high|max".to_string(),
+                    |l| format!("default|{}", l.names().replace(", ", "|")),
+                );
                 self.messages.push(ChatEntry::System(format!(
-                    "{}{ultra}\n  /think <default|off|low|medium|high|max> — set the level \
+                    "{}{ultra}\n  /think <{choices}> — set the level \
                      (sent as reasoning_effort)\n  /think budget <tokens|off> — hard cap on \
                      thinking tokens\n  Shift+→/← raise or lower the level, Alt+T cycles it · put \"ultrathink\" in a \
                      message for one max-effort turn\n  Start-up default: [defaults] \
@@ -1060,9 +1149,14 @@ impl App {
             ),
         };
         let mut request = self.build_request(messages, Some(cap));
-        if !cfg.summary_thinking {
+        let can_off = crate::thinking::can_turn_off_in(crate::thinking::available().as_ref());
+        if !cfg.summary_thinking && can_off {
             request.chat_template_kwargs = Some(serde_json::json!({ "enable_thinking": false }));
         } else {
+            if !cfg.summary_thinking {
+                // A model that always thinks: its lowest level, budgeted below.
+                request.reasoning_effort = crate::thinking::quiet_word();
+            }
             // The turns' thinking level, not "off": templates that render it
             // into the prompt (Qwen4: the first system line) would otherwise
             // be read again from the start. A budget leaves room to answer.
@@ -2293,6 +2387,28 @@ mod tests {
         config.context.keep_thoughts = 0; // the tests of `keep_thoughts` turn it on
         cfg(&mut config);
         App::new(config, McpConfig::default(), tx, None).unwrap()
+    }
+
+    #[test]
+    fn a_single_model_server_names_the_model_shown() {
+        // No levels in the answer, so the shared level list is left alone.
+        let mut app = app_with(|_| {});
+        app.active_model = "strata-q5-2x".into();
+        app.apply_model_info(crate::api::context::ModelInfo {
+            served: Some("nemochonk-nano".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.active_model, "nemochonk-nano");
+        assert!(matches!(app.messages.last(), Some(ChatEntry::System(t)) if t.contains("strata-q5-2x")));
+    }
+
+    #[test]
+    fn a_refused_level_points_at_the_setting() {
+        let app = app_with(|_| {});
+        let e = r#"400 {"error":{"message":"unknown reasoning effort \"xhigh\": use low, medium or high"}}"#;
+        let hint = app.effort_refused_hint(e).unwrap();
+        assert!(hint.contains("[thinking] levels"));
+        assert_eq!(app.effort_refused_hint("400 context too long"), None);
     }
 
     fn push(app: &mut App, role: &str, chars: usize) {

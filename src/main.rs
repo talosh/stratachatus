@@ -820,11 +820,13 @@ async fn main() -> Result<()> {
                     model,
                     limit,
                     slots,
+                    info,
                 } => {
                     // Ignore a lookup that finished after a /model or /server switch.
                     if server == app.active_server_name && model == app.active_model {
                         app.context_limit = limit;
                         app.server_slots = slots;
+                        app.apply_model_info(info);
                     }
                 }
                 AppEvent::ModelsLoaded(models) => {

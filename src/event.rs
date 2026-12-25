@@ -70,6 +70,8 @@ pub enum AppEvent {
         limit: Option<(u64, &'static str)>,
         /// Requests the server runs at once (/props total_slots).
         slots: Option<u32>,
+        /// The model's levels and own name, from /models.
+        info: crate::api::context::ModelInfo,
     },
     HealthCheck(bool),
     /// The server's `GET /v1/seamless` (background compaction); None when

@@ -565,7 +565,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
 | `/history` | What is kept: entries on screen, the saved chat, the compression ledger, the transcript log |
 | `/btw <question>` | Side question about the conversation, answered in a panel below the chat while the model keeps working; not added to the conversation (Esc closes it) |
-| `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
+| `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`; only the model's own levels when the server reports them) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
 | `/schedule [run NAME\|pause\|resume\|stop\|start\|reload]` | Scheduled messages and continuous operation from `SCHEDULE.md` |
@@ -934,6 +934,41 @@ Start-up defaults: `[defaults] reasoning_effort = "medium"` and
 `reasoning_budget_tokens = 4096`. On Qwen-style templates the level is written
 into the prompt, so changing it makes the next request re-read the context once
 (the prompt cache cannot be reused); the budget does not affect the prompt.
+
+**Models with fewer levels.** Not every model has every level. Some always
+think and have no off, and some top out at high. A server can say which levels
+its model has in its `/v1/models` entry:
+
+```json
+{"id": "nemochonk-nano", "context_length": 131072,
+ "reasoning_efforts": ["low", "medium", "high"], "thinking_off": false}
+```
+
+chatus then:
+
+- **Sends the nearest level the model has.** That is the next level up, else
+  the next one down. `max` and `ultrathink` go as the highest level and `off`
+  as the lowest. The header and `/think` show what is sent.
+- **Limits the controls.** `/think`, Alt+T and Shift+arrows offer only the
+  model's levels. Asking for a missing level says so and sets the nearest one.
+- **Uses the lowest level for quiet side jobs.** Memory notes, filing and a
+  summary with `summary_thinking = false` would otherwise ask for no thinking.
+
+For a server that does not report levels, name them yourself. This setting
+also wins over what the server says:
+
+```toml
+[thinking]
+levels = ["low", "medium", "high"]
+```
+
+If neither the server nor the setting names any levels, every level is
+offered and sent as it is. When a server refuses a level, the error is
+followed by a note pointing to `/think` and this setting.
+
+When the server lists exactly one model and its name is not the configured
+one, chatus shows the server's name. Such a server serves its one model
+whatever name it is sent.
 
 ### Large tool outputs
 

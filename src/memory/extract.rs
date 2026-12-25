@@ -270,7 +270,7 @@ pub async fn run(
         // the server's default, strata thought for up to ~190k tokens.
         max_tokens: Some(EXTRACTION_MAX_TOKENS),
         chat_template_kwargs: None,
-        reasoning_effort: Some("none".into()),
+        reasoning_effort: crate::thinking::quiet_word(),
         reasoning_budget_tokens: None,
         wire: None,
     };

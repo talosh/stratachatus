@@ -72,22 +72,28 @@ impl ApiClient {
 
     /// Context window for `model`, with the endpoint it came from:
     /// `/models` first, then llama.cpp's `/props`. None if neither says.
+    /// Also what `/models` says of the model (its levels, its own name).
     #[cfg(not(tarpaulin_include))]
-    pub async fn context_limit(&self, model: &str) -> Option<(u64, &'static str)> {
+    pub async fn context_limit(
+        &self,
+        model: &str,
+    ) -> (Option<(u64, &'static str)>, crate::api::context::ModelInfo) {
         use crate::api::context;
         let url = self.server.url.trim_end_matches('/');
-        if let Ok(v) = self.get_json(&format!("{url}/models")).await
-            && let Some(n) = context::limit_from_models(&v, model)
-        {
-            return Some((n, "/models"));
+        let mut info = context::ModelInfo::default();
+        if let Ok(v) = self.get_json(&format!("{url}/models")).await {
+            info = context::info_from_models(&v, model);
+            if let Some(n) = context::limit_from_models(&v, model) {
+                return (Some((n, "/models")), info);
+            }
         }
         let root = context::server_root(url);
         if let Ok(v) = self.get_json(&format!("{root}/props")).await
             && let Some(n) = context::limit_from_props(&v)
         {
-            return Some((n, "/props"));
+            return (Some((n, "/props")), info);
         }
-        None
+        (None, info)
     }
 
     #[cfg(not(tarpaulin_include))]

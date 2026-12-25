@@ -17,6 +17,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.77] - 2026-12-25
+
+### Added
+
+- Thinking levels follow the model. chatus reads `reasoning_efforts` and `thinking_off` from the
+  server's `/v1/models` entry, or `[thinking] levels` in config.toml, which wins. This is for
+  models such as Mistral NemoChonk nano, which has three levels and no off.
+  - A level the model lacks is sent as the nearest one it has: the next level up, else the next
+    one down. So `max` (and `ultrathink`) goes as the highest level and `off` as the lowest.
+  - `/think`, Alt+T and Shift+arrows offer only the model's levels. The header and `/think` show
+    the level that is sent.
+  - Memory notes, filing and a summary with `summary_thinking = false` used to send
+    `reasoning_effort: "none"` or `enable_thinking: false`. When the model cannot turn thinking
+    off, they now send its lowest level.
+  - When a server refuses a thinking level, a note after the error points to `/think` and
+    `[thinking] levels`.
+  - With no levels reported or set, nothing changes.
+- When the server lists exactly one model under another name than the configured one, chatus
+  shows the server's name in the header and in replies, and says so once.
+
 ## [0.5.76] - 2026-12-25
 
 ### Fixed

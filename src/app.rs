@@ -467,6 +467,10 @@ impl App {
             .and_then(crate::thinking::Level::parse)
             .unwrap_or(crate::thinking::Level::Default);
         let thinking_budget = config.defaults.reasoning_budget_tokens;
+        crate::thinking::set_available(crate::thinking::Levels::from_words(
+            &config.thinking.levels,
+            None,
+        ));
         crate::api::client::set_keep_thoughts(config.context.keep_thoughts);
         let checkpoint_every = config.memory.extract_every_minutes;
         let mut startup_notes = Vec::new();
@@ -710,7 +714,7 @@ impl App {
         };
         rt.spawn(async move {
             crate::api::client::set_server_seamless(false);
-            let (limit, slots, seamless) = tokio::join!(
+            let ((limit, info), slots, seamless) = tokio::join!(
                 client.context_limit(&model),
                 client.total_slots(),
                 crate::api::client::probe_seamless(&client)
@@ -721,6 +725,7 @@ impl App {
                 model,
                 limit,
                 slots,
+                info,
             });
         });
     }
@@ -1653,6 +1658,9 @@ impl App {
         self.unqueue_input();
         self.messages
             .push(ChatEntry::System(format!("Error: {error}")));
+        if let Some(hint) = self.effort_refused_hint(&error) {
+            self.messages.push(ChatEntry::System(hint));
+        }
     }
 
     /// Alt+Enter: while the model works, the message goes into its very next
