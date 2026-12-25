@@ -488,6 +488,28 @@ While a job writes its memory, the speed is taken over its last 8 s on the
 server's clock; then it reads the compacted conversation, and the next
 request switches over. A failed job is shown in red.
 
+A failed job, and one the server had to make without the model (its
+`emergencies` counter, where it has one), is also said in the chat once,
+with the reason when the server gives one (`last_failure`).
+
+**The server owns the history.** A server that compacts a conversation of
+any size knows the chat by a hash of its messages (role, content, tool
+calls; not thinking), and its compactions apply only while the history it
+is sent starts with the messages it compacted. On such a server chatus
+never changes a message it has sent: no summary of its own, no dropped or
+shortened tool outputs, whatever the size (only old thinking may be left
+out). On 25 Dec 2026 a strata compaction failed, chatus shortened one old
+tool output to make room, every compaction stopped matching, and the next
+request was the whole 9.65M-token history.
+
+When the server refuses the conversation, chatus sends the same history
+again after 30 s, 2 min and 10 min (its compaction may finish meanwhile),
+and says so. After the last try, continuous operation and scheduled
+messages are held, nothing in the history has changed, and `/schedule
+start` goes on once the server can compact again; a new chat is the other
+way out. `/system reload` warns that a new system prompt makes the server
+compact the whole history again.
+
 `last heard 8s ago` appears when the server has been quiet for 3 s. When
 the request is over, the line says where its time went:
 

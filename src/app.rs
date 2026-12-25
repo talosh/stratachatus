@@ -213,8 +213,9 @@ pub struct App {
     pub(crate) overflow_retried: bool,
     /// The request in flight does not fit the window: it was left to the server to compact.
     pub(crate) oversize_sent: bool,
-    /// ... and the server could not: until a reply arrives, we make room ourselves.
-    pub(crate) oversize_refused: bool,
+    /// The server that compacts the conversation refused it: when it is
+    /// sent again, unchanged (see `app_seamless`).
+    pub(crate) seamless_retry: Option<crate::app_seamless::Retry>,
     /// Estimated size right after the last compaction.
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
@@ -574,7 +575,7 @@ impl App {
             compacted_since_reply: false,
             overflow_retried: false,
             oversize_sent: false,
-            oversize_refused: false,
+            seamless_retry: None,
             last_compact_after: None,
             last_summary: None,
             thinking_level,
@@ -1553,6 +1554,7 @@ impl App {
         self.events.quick = None;
         self.turn_busy = false;
         self.pending_tool_calls.clear();
+        self.seamless_retry = None;
         self.pending_permission = None;
         self.permission_queue.clear();
         self.running_tool = None;
@@ -1615,25 +1617,17 @@ impl App {
 
     pub fn handle_stream_failed(&mut self, error: String) {
         self.end_live(crate::live::Outcome::Failed);
-        if std::mem::take(&mut self.oversize_sent) {
-            // A lost connection says nothing about the server. Any other
-            // failure does: asking again would most likely fail the same way.
-            let lost = [
-                "failed to connect to server",
-                "stream read error",
-                "the connection closed before the reply was complete",
-            ];
-            self.oversize_refused = !lost.iter().any(|e| error.starts_with(e));
-            if crate::compact::is_context_overflow(&error) && self.streaming_buffer.is_empty() {
-                self.waiting_for_response = false;
-                self.prompt_progress = None;
-                self.server_wait = None;
-                self.messages.push(ChatEntry::System(
-                    "The server could not compact the conversation: compacting here.".into(),
-                ));
-                self.request_next();
-                return;
+        // A server that compacts the conversation itself knows it by its
+        // messages: whatever went wrong, it gets the same history again.
+        let oversize = std::mem::take(&mut self.oversize_sent);
+        let refused = crate::api::client::server_takes_oversize()
+            && crate::compact::is_context_overflow(&error);
+        if (oversize || refused) && self.streaming_buffer.is_empty() {
+            if refused {
+                self.learn_request_overflow(&error);
             }
+            self.seamless_refused(&error);
+            return;
         }
         // Our estimate said it fits, the server says not: with its count the
         // next request compacts or drops older detail first. Once a reply.
@@ -2338,7 +2332,7 @@ impl App {
         self.usage_conv_len = self.conversation.len();
         self.compacted_since_reply = false;
         self.overflow_retried = false;
-        self.oversize_refused = false;
+        self.seamless_retry = None;
 
         self.turn_busy = !tool_calls.is_empty();
         let waits = |t: &&ToolCall| t.function.name == crate::autonomy::NEXT_CYCLE;

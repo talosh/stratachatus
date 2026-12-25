@@ -36,6 +36,11 @@ pub struct Status {
     pub compactions: u64,
     pub failed: u64,
     pub cancelled: u64,
+    /// Compactions made without the model (its memory failed): the oldest
+    /// part is kept roughly. Missing on servers that do not count them.
+    pub emergencies: u64,
+    /// Why the last compaction failed, when the server says.
+    pub last_failure: Option<String>,
     pub job: Option<Job>,
 }
 
@@ -57,6 +62,8 @@ pub enum Outcome {
     Done,
     Failed,
     Cancelled,
+    /// Made without the model, after its memory failed.
+    Emergency,
     /// Gone without a counter moving (a restart, a stale job).
     Ended,
 }
@@ -83,17 +90,22 @@ pub struct SeamlessView {
 }
 
 impl SeamlessView {
-    pub fn update(&mut self, st: Status) {
-        self.update_at(st, Instant::now());
+    /// Take the server's latest status. Returns a warning for the chat
+    /// when a compaction failed or had to be made without the model.
+    pub fn update(&mut self, st: Status) -> Option<String> {
+        self.update_at(st, Instant::now())
     }
 
-    fn update_at(&mut self, st: Status, now: Instant) {
+    fn update_at(&mut self, st: Status, now: Instant) -> Option<String> {
         let before = self.status.take();
+        let warning = before.as_ref().and_then(|prev| warning(prev, &st));
         if let Some(prev) = &before
             && let Some(pj) = &prev.job
             && st.job.as_ref().is_none_or(|j| j.n != pj.n)
         {
-            let outcome = if st.compactions > prev.compactions {
+            let outcome = if st.emergencies > prev.emergencies {
+                Outcome::Emergency
+            } else if st.compactions > prev.compactions {
                 Outcome::Done
             } else if st.failed > prev.failed {
                 Outcome::Failed
@@ -132,6 +144,7 @@ impl SeamlessView {
         }
         self.status = Some(st);
         self.seen = Some(now);
+        warning
     }
 
     /// The server stopped answering (or switched): nothing stale is shown.
@@ -242,11 +255,16 @@ impl SeamlessView {
                         Outcome::Cancelled => {
                             format!("last #{} cancelled after {}, {ago} ago", l.n, clock(l.took))
                         }
+                        Outcome::Emergency => format!(
+                            "last #{} made without the model after {}, {ago} ago",
+                            l.n,
+                            clock(l.took)
+                        ),
                         Outcome::Ended => {
                             format!("last #{} ended after {}, {ago} ago", l.n, clock(l.took))
                         }
                     };
-                    let tint = if l.outcome == Outcome::Failed {
+                    let tint = if matches!(l.outcome, Outcome::Failed | Outcome::Emergency) {
                         Tint::Denied
                     } else {
                         Tint::Muted
@@ -259,9 +277,38 @@ impl SeamlessView {
         if st.failed > 0 {
             counts += &format!(", {} failed", st.failed);
         }
+        if st.emergencies > 0 {
+            counts += &format!(", {} without the model", st.emergencies);
+        }
         groups.push(vec![sep(), (counts, Tint::Muted)]);
         Some(groups)
     }
+}
+
+/// What the chat is told when the server's counters show trouble.
+fn warning(prev: &Status, st: &Status) -> Option<String> {
+    let why = st
+        .last_failure
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(|w| format!(" ({w})"))
+        .unwrap_or_default();
+    if st.emergencies > prev.emergencies {
+        return Some(format!(
+            "The server's compaction failed{why}, so it compacted without the model: the oldest \
+             part of the conversation is kept only roughly ({} such compaction{} so far).",
+            st.emergencies,
+            if st.emergencies == 1 { "" } else { "s" }
+        ));
+    }
+    (st.failed > prev.failed).then(|| {
+        format!(
+            "The server's compaction failed{why} ({} failed so far). It keeps the conversation \
+             as it is and tries again; chatus does not change it.",
+            st.failed
+        )
+    })
 }
 
 #[cfg(test)]
@@ -283,6 +330,8 @@ mod tests {
             compactions: done,
             failed: 0,
             cancelled: 0,
+            emergencies: 0,
+            last_failure: None,
             job: job.map(|(state, s, mem)| Job {
                 n: 5,
                 state: state.into(),
@@ -362,5 +411,59 @@ mod tests {
             line.contains("last #5 failed after 12s") && line.ends_with("4 done, 1 failed"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn failures_and_compactions_without_the_model_are_told_in_the_chat() {
+        let t0 = Instant::now();
+        let mut v = SeamlessView::default();
+        assert_eq!(
+            v.update_at(status(Some(("COMPACTING", 10.0, 100)), 4), t0),
+            None
+        );
+        let mut s = status(Some(("COMPACTING", 1.0, 0)), 4);
+        s.n_job(6);
+        s.failed = 1;
+        s.last_failure = Some("the memory lacks its sections (2 of 5, 26108 chars)".into());
+        let w = v.update_at(s.clone(), t0 + Duration::from_secs(2)).unwrap();
+        assert!(
+            w.contains(
+                "failed (the memory lacks its sections (2 of 5, 26108 chars)) (1 failed so far)"
+            ),
+            "{w}"
+        );
+        assert_eq!(
+            v.update_at(s.clone(), t0 + Duration::from_secs(4)),
+            None,
+            "said once"
+        );
+
+        let mut e = status(None, 4);
+        e.failed = 1;
+        e.emergencies = 1;
+        let w = v.update_at(e, t0 + Duration::from_secs(6)).unwrap();
+        assert!(w.contains("compacted without the model"), "{w}");
+        assert_eq!(v.last.as_ref().unwrap().outcome, Outcome::Emergency);
+        let line = text(&v.parts_at(0, t0 + Duration::from_secs(6)).unwrap());
+        assert!(
+            line.contains("made without the model")
+                && line.ends_with("1 failed, 1 without the model"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_server_without_the_new_counters_still_parses() {
+        let s: Status =
+            serde_json::from_str(r#"{"mode":"opt-in","compactions":3,"failed":1}"#).unwrap();
+        assert_eq!((s.emergencies, s.last_failure), (0, None));
+    }
+
+    impl Status {
+        fn n_job(&mut self, n: u64) {
+            if let Some(j) = self.job.as_mut() {
+                j.n = n;
+            }
+        }
     }
 }

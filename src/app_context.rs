@@ -305,9 +305,17 @@ impl App {
                 if !changed {
                     format!("System prompt unchanged {state}.")
                 } else if compact::head_len(&self.conversation) < self.conversation.len() {
+                    let seamless = if crate::api::client::seamless_on() {
+                        " The server's compactions of this conversation no longer match either: \
+                         it compacts the whole history again, which on a long chat takes a long \
+                         time. A new chat avoids that."
+                    } else {
+                        ""
+                    };
                     format!(
                         "System prompt reloaded {state}. The next request re-reads the whole \
-                         conversation (the server's prompt cache starts at the system prompt)."
+                         conversation (the server's prompt cache starts at the system prompt).\
+                         {seamless}"
                     )
                 } else {
                     self.warm_prefix();
@@ -482,16 +490,20 @@ impl App {
         }
     }
 
-    /// A conversation larger than the window, on a server that summarises
-    /// such a history in parts: it goes out whole, before anything is
-    /// summarised or dropped here. Returns whether it was sent.
-    fn hand_to_server(&mut self, takes_oversize: bool) -> bool {
-        if !takes_oversize
-            || self.oversize_refused
-            || !self.config.context.auto_compact
-            || self.fits_window()
-        {
+    /// A server that compacts a conversation of any size (strata's seamless
+    /// compaction) owns the history: it knows the conversation by a hash of
+    /// its messages, and its compactions apply only while they match. So the
+    /// history goes out as it is, whatever its size: nothing is summarised,
+    /// dropped or shortened here (thinking, which the hash leaves out, is the
+    /// exception). When the server refuses it, the same history is sent again
+    /// later (`seamless_refused`). Returns whether it was sent.
+    pub(crate) fn hand_to_server(&mut self, takes_oversize: bool) -> bool {
+        if !takes_oversize {
             return false;
+        }
+        if self.fits_window() {
+            self.start_streaming();
+            return true;
         }
         // Only when the server's own count says so. Without one, all there
         // is is an estimate of the whole local history, which on a seamless
@@ -827,6 +839,9 @@ impl App {
     /// valuable first, until it does. Returns whether it fits.
     fn make_room(&mut self) -> bool {
         let keep = self.config.context.keep_thoughts;
+        // Never on a server that owns the history (see `hand_to_server`):
+        // only thinking may go there.
+        let owned = crate::api::client::server_takes_oversize();
         if keep > 0 {
             let before = self.estimate_prompt_tokens();
             let n = self.strip_thoughts(keep);
@@ -840,9 +855,11 @@ impl App {
                 return true;
             }
         }
-        self.drop_old_detail();
-        if self.fits_window() {
-            return true;
+        if !owned {
+            self.drop_old_detail();
+            if self.fits_window() {
+                return true;
+            }
         }
         let before = self.estimate_prompt_tokens();
         if self.strip_thoughts(0) > 0 {
@@ -851,7 +868,9 @@ impl App {
                 return true;
             }
         }
-        self.shorten_tool_outputs();
+        if !owned {
+            self.shorten_tool_outputs();
+        }
         self.fits_window()
     }
 
@@ -1011,6 +1030,7 @@ impl App {
         self.unqueue_input();
         self.messages.push(ChatEntry::System(text));
         self.auto_hold("the conversation does not fit the context");
+        self.pause_scheduled();
     }
 
     /// The summary request for a compaction job. Both kinds extend the
@@ -3059,19 +3079,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_conversation_that_fits_is_not_handed_over() {
+    async fn a_conversation_that_fits_goes_as_it_is() {
         let mut app = oversized();
         app.context_limit = Some((1_000_000, "test"));
-        assert!(!app.hand_to_server(true));
+        assert!(app.hand_to_server(true));
+        assert!(!app.oversize_sent && app.waiting_for_response);
     }
 
     #[tokio::test]
-    async fn a_server_that_could_not_is_not_asked_twice() {
+    async fn a_server_that_could_not_gets_the_same_history_later() {
         let mut app = oversized();
+        let before = app.conversation.to_vec();
         assert!(app.hand_to_server(true));
         app.handle_stream_failed("server error: request exceeds the context window".into());
-        assert!(app.oversize_refused);
-        assert!(!app.hand_to_server(true));
+        assert!(app.seamless_retry.is_some());
+        assert_eq!(app.conversation.to_vec(), before);
+        assert!(app.hand_to_server(true), "asked again");
     }
 
     #[tokio::test]
@@ -3102,30 +3125,6 @@ mod tests {
             );
         }
         assert!(!app.waiting_for_response, "the reply must have ended");
-    }
-
-    #[tokio::test]
-    async fn a_dropped_connection_is_not_a_server_that_could_not_compact() {
-        let mut app = oversized();
-        assert!(app.hand_to_server(true));
-        app.handle_stream_failed("stream read error: connection reset by peer".into());
-        assert!(!app.oversize_refused);
-        assert!(app.hand_to_server(true));
-    }
-
-    #[tokio::test]
-    async fn a_server_that_fails_an_oversized_request_is_not_asked_again() {
-        for error in [
-            "API error 500 Internal Server Error: compaction failed",
-            "API error 413 Payload Too Large: ",
-            "API error 504 Gateway Timeout: ",
-            "server error: out of memory",
-        ] {
-            let mut app = oversized();
-            assert!(app.hand_to_server(true));
-            app.handle_stream_failed(error.into());
-            assert!(!app.hand_to_server(true), "{error}");
-        }
     }
 
     #[test]

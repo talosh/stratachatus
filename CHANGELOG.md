@@ -17,6 +17,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.76] - 2026-12-25
+
+### Fixed
+
+- On a seamless strata server chatus no longer changes messages it has already sent. On 25 Dec at
+  about 04:00 the server's compaction failed: the model wrote a memory with 2 of its 5 sections, and
+  strata had nothing to fall back on. chatus then started a summary of its own (refused: 3.65M
+  tokens) and shortened old tool outputs to make room. strata knows a conversation by a hash of its
+  messages, so all its compactions stopped matching. The next request was the whole 9.65M-token
+  history, and the trading chat stayed stuck.
+  - A server that compacts any size of conversation always gets the history as it is: no summary
+    of our own, no dropped or shortened tool outputs (old thinking, which the hash leaves out, may
+    still go).
+  - When it refuses, the same history goes out again after 30 s, 2 min and 10 min. After that,
+    continuous operation and scheduled messages are held, with the history unchanged.
+  - When the conversation does not fit on any server, scheduled messages are now paused with
+    continuous operation. Before, each one was sent and refused again.
+
+### Added
+
+- The seamless status reads two new fields, both optional: `emergencies` (compactions made
+  without the model) and `last_failure` (why the last one failed). The header counts them. The
+  chat is told once when `failed` or `emergencies` rises, with the reason when given.
+- `/system reload` on a seamless server warns that the server compacts the whole history again.
+
 ## [0.5.75] - 2026-12-24
 
 ### Fixed

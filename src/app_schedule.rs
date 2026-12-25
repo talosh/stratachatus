@@ -95,6 +95,7 @@ impl App {
     /// collect due entries, send what can be sent now, then the next
     /// continuous cycle if it is time. Writes the heartbeat.
     pub fn schedule_tick(&mut self) {
+        self.seamless_retry_tick();
         self.schedule_send();
         self.events_pump(); // after a compaction, or when the loop was started again
         self.auto_tick();

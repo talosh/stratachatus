@@ -8,6 +8,7 @@ mod app_history;
 mod app_loop_guard;
 mod app_prompt_view;
 mod app_schedule;
+mod app_seamless;
 mod app_skills;
 mod app_tools;
 mod autonomy;
@@ -843,7 +844,11 @@ async fn main() -> Result<()> {
                     app.server_healthy = Some(healthy);
                 }
                 AppEvent::SeamlessStatus(status) => match status {
-                    Some(s) => app.seamless.update(s),
+                    Some(s) => {
+                        if let Some(w) = app.seamless.update(s) {
+                            app.messages.push(app::ChatEntry::System(w));
+                        }
+                    }
                     None => app.seamless.clear(),
                 },
                 AppEvent::Error(e) => {
