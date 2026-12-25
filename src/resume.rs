@@ -316,6 +316,11 @@ impl ChatStore {
         Ok(None)
     }
 
+    /// The project's folder of chats (checkpoints live here too).
+    pub fn project_dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// This chat's name: its folder's, without the extension.
     pub fn chat_id(&self) -> Option<String> {
         let (path, _) = self.open.as_ref()?;

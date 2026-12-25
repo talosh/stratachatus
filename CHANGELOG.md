@@ -17,6 +17,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.79] - 2026-12-25
+
+### Added
+
+- Checkpoints: each compaction the server makes of the chat is saved as a file. Files go in the
+  project's chat folder (`checkpoints/<time>-n<N>-<key>.json` with a `.md` for reading), mode
+  0600, and the newest `[seamless] keep_checkpoints` (200) are kept.
+  - The record comes from `GET /v1/seamless/base/<key>`, which strata is asked to add. A 404
+    means not asked again that session.
+  - Until then, `[seamless] records_file` can name strata's `records.json` on the same machine.
+  - A record not in the file yet is tried again after the next reply. A failure is reported once.
+- `/checkpoint`:
+  - `/checkpoint` lists the newest ten, marking this chat's and any that lost sections the one
+    before had.
+  - `/checkpoint save` asks again now.
+  - `/checkpoint start [N]` begins a new chat from a checkpoint: the current system prompt, the
+    checkpoint's memory and, when it is this chat's newest compaction, the messages that
+    followed it (the server's view). The old chat stays saved. Not allowed during a turn.
+- `[seamless]` config section: `checkpoints`, `keep_checkpoints`, `records_file`.
+
 ## [0.5.78] - 2026-12-25
 
 ### Added

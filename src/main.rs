@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod app_btw;
+mod app_checkpoint;
 mod app_commands;
 mod app_context;
 mod app_events;
@@ -16,6 +17,7 @@ mod background_extract;
 #[cfg(test)]
 mod bench_context;
 mod chat_log;
+mod checkpoint;
 #[allow(
     dead_code,
     reason = "shared with the library, which also exposes legacy compaction helpers"
@@ -590,6 +592,7 @@ async fn main() -> Result<()> {
                 | AppEvent::McpConnected { .. }
                 | AppEvent::McpError { .. }
                 | AppEvent::Error(_)
+                | AppEvent::Checkpoint { .. }
                 | AppEvent::Notice(_) => {}
                 // Stream, tool, subagent, compression and background events:
                 // the work is moving (see the heartbeat's "stalled").
@@ -845,6 +848,7 @@ async fn main() -> Result<()> {
                 AppEvent::HealthCheck(healthy) => {
                     app.server_healthy = Some(healthy);
                 }
+                AppEvent::Checkpoint { key, outcome } => app.checkpoint_done(key, outcome),
                 AppEvent::SeamlessStatus(status) => match status {
                     Some(s) => {
                         if let Some(w) = app.seamless.update(s) {

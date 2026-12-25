@@ -216,6 +216,12 @@ pub struct App {
     /// The server that compacts the conversation refused it: when it is
     /// sent again, unchanged (see `app_seamless`).
     pub(crate) seamless_retry: Option<crate::app_seamless::Retry>,
+    /// The compaction last saved or being saved as a checkpoint.
+    pub(crate) checkpoint_key: Option<String>,
+    /// Why checkpoints cannot be had from this server (not asked again).
+    pub(crate) checkpoint_off: Option<String>,
+    /// A failed checkpoint was told already this session.
+    pub(crate) checkpoint_warned: bool,
     /// Estimated size right after the last compaction.
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
@@ -580,6 +586,9 @@ impl App {
             overflow_retried: false,
             oversize_sent: false,
             seamless_retry: None,
+            checkpoint_key: None,
+            checkpoint_off: None,
+            checkpoint_warned: false,
             last_compact_after: None,
             last_summary: None,
             thinking_level,
@@ -969,7 +978,7 @@ impl App {
         self.request_next();
     }
 
-    fn handle_slash_command(&mut self, input: &str) {
+    pub(crate) fn handle_slash_command(&mut self, input: &str) {
         // Try memory commands first. None means "not ours, fall through".
         if let Some(parsed) = crate::memory::parse_command(input) {
             match parsed {
@@ -1156,6 +1165,9 @@ impl App {
             }
             "/think" | "/effort" => {
                 self.handle_think_command(arg);
+            }
+            "/checkpoint" | "/checkpoints" => {
+                self.handle_checkpoint_command(arg);
             }
             "/usage" => {
                 let text = self.usage_report();
@@ -2310,6 +2322,7 @@ impl App {
 
     /// The rest of a reply: into the conversation, then its tool calls.
     fn finish_reply(&mut self, reply_content: Option<String>, reply_reasoning: Option<String>) {
+        self.maybe_checkpoint();
         // One assistant message per reply: text, reasoning and tool calls.
         let mut reply_content = reply_content;
         let mut tool_calls: Vec<ToolCall> = if self.assembling_tool_calls.is_empty() {

@@ -58,6 +58,33 @@ impl ApiClient {
         Ok(req.send().await?.error_for_status()?.json().await?)
     }
 
+    /// The server's record of one compaction (`GET {url}/seamless/base/KEY`):
+    /// the messages that stand for the first `k`, and its numbers. None when
+    /// the server does not hand them out (404) or no longer holds that one.
+    #[cfg(not(tarpaulin_include))]
+    pub async fn seamless_record(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        let url = format!(
+            "{}/seamless/base/{key}",
+            self.server.url.trim_end_matches('/')
+        );
+        let mut req = self
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some(ref k) = self.server.api_key {
+            req = req.bearer_auth(k);
+        }
+        let response = req.send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            let text = response.text().await.unwrap_or_default();
+            if text.contains("strata_base_unknown") {
+                anyhow::bail!("the server no longer holds that compaction");
+            }
+            return Ok(None);
+        }
+        Ok(Some(response.error_for_status()?.json().await?))
+    }
+
     /// How many requests the server runs at once, from /props `total_slots`
     /// (llama.cpp, strata). None: not reported, or no answer within 3 s.
     pub async fn total_slots(&self) -> Option<u32> {

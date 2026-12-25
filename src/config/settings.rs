@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub thinking: ThinkingConfig,
     #[serde(default)]
     pub schedule: ScheduleConfig,
+    #[serde(default)]
+    pub seamless: SeamlessConfig,
     /// Streams of events from other programs (`[[events]]`): a market monitor
     /// that tells the chat when a coin moves, for example.
     #[serde(default)]
@@ -571,6 +573,31 @@ pub struct HistoryConfig {
     pub chats_max_mb: u64,
 }
 
+/// `[seamless]`: a server that compacts the conversation itself (strata).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct SeamlessConfig {
+    /// Save each of the server's compactions (its memory of the chat) as a
+    /// checkpoint file; `/checkpoint` lists them and starts a chat from one.
+    pub checkpoints: bool,
+    /// Checkpoints kept per project folder; the oldest go first.
+    pub keep_checkpoints: usize,
+    /// The server's records file (strata `records.json`), read when the
+    /// server does not hand out its compactions (`GET /v1/seamless/base/KEY`).
+    /// Only for a server on this machine; empty = not read.
+    pub records_file: String,
+}
+
+impl Default for SeamlessConfig {
+    fn default() -> Self {
+        Self {
+            checkpoints: true,
+            keep_checkpoints: 200,
+            records_file: String::new(),
+        }
+    }
+}
+
 /// `[thinking]`: cutting thinking that goes in circles (see `loop_guard`).
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
@@ -743,6 +770,7 @@ impl Default for AppConfig {
             history: HistoryConfig::default(),
             thinking: ThinkingConfig::default(),
             schedule: ScheduleConfig::default(),
+            seamless: SeamlessConfig::default(),
             events: Vec::new(),
         }
     }

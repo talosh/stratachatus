@@ -105,6 +105,11 @@ pub enum AppEvent {
     /// A note for the chat from background work (never stderr: that would
     /// write over the screen).
     Notice(String),
+    /// A compaction fetched and saved as a checkpoint (or why not).
+    Checkpoint {
+        key: String,
+        outcome: crate::app_checkpoint::Outcome,
+    },
     MemoryStatus {
         disabled: bool,
         reason: String,

@@ -48,6 +48,11 @@ const COMMANDS: &[Command] = &[
     ),
     c("/clear", "", "start a new conversation"),
     c(
+        "/checkpoint",
+        "[list|save|start [N]]",
+        "the server's compactions, saved; a new chat from one",
+    ),
+    c(
         "/think",
         "[level]",
         "how much to think: off, low, medium, high, max",

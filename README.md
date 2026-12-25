@@ -530,6 +530,39 @@ the tail too. `/usage` shows "N of M messages sent". `CHATUS_SEAMLESS_BASE=0`
 turns it off. Summaries, `/btw`, memory and subagents always send their own
 whole requests.
 
+**Checkpoints.** Each compaction the server makes of the chat is saved as a
+file, after the reply that first names its base. Files go in the project's
+chat folder, `~/.local/state/chatus/chats/<project>/checkpoints/`, readable by
+you only:
+
+- `<time>-n<N>-<key>.json`: the server's record (its memory messages, `k`,
+  the compaction number, token counts);
+- a `.md` next to it, for reading.
+
+chatus gets the record from `GET /v1/seamless/base/<key>`. A server without
+that endpoint is asked once a session. For a strata server on this machine,
+the records file can be named instead:
+
+```toml
+[seamless]
+checkpoints = true        # save them (default)
+keep_checkpoints = 200    # per project folder; the oldest go first
+records_file = "/path/to/strata/home/seamless/records.json"   # when the server has no endpoint
+```
+
+`/checkpoint` lists the newest ten. It marks the ones from this chat, and a
+memory that lost sections the one before it had. `/checkpoint save` asks
+again now. `/checkpoint start [N]` begins a new chat from checkpoint N (the
+newest by default):
+
+- the new chat has the current system prompt and the checkpoint's memory;
+- when the checkpoint is this chat's newest compaction, the messages that
+  followed it come too, which is exactly what the server's model was reading;
+- the old chat is saved as it was.
+
+Nothing switches over by itself. A memory can come out short, so starting
+from one is your choice.
+
 `last heard 8s ago` appears when the server has been quiet for 3 s. When
 the request is over, the line says where its time went:
 
@@ -585,6 +618,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
 | `/history` | What is kept: entries on screen, the saved chat, the compression ledger, the transcript log |
 | `/btw <question>` | Side question about the conversation, answered in a panel below the chat while the model keeps working; not added to the conversation (Esc closes it) |
+| `/checkpoint [list\|save\|start [N]]` | The server's compactions, saved as checkpoints; start a new chat from one |
 | `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`; only the model's own levels when the server reports them) |
 | `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
