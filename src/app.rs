@@ -767,6 +767,16 @@ impl App {
                 "  Server compaction: on (the server compacts in the background; last reply: {})\n",
                 crate::api::client::last_seamless().unwrap_or_else(|| "none yet".into())
             ));
+            if let Some((sent, all)) = crate::api::client::last_sent() {
+                out.push_str(&format!(
+                    "  Last request:   {sent} of {all} messages sent{}\n",
+                    if sent < all {
+                        " (the server holds the rest compacted)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
         }
         if let Some(ref u) = self.last_token_usage {
             out.push_str(&format!(
@@ -1062,6 +1072,7 @@ impl App {
                 if let Some(s) = &mut self.chat_store {
                     s.new_chat();
                 }
+                self.wire_cache.forget();
                 self.bg_tasks.clear_all();
                 self.messages.clear();
                 // Back to the leading system messages; later ones (background

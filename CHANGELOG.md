@@ -17,6 +17,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.78] - 2026-12-25
+
+### Added
+
+- Only what follows the server's compacted part is sent (`strata_base`). This uses the patch the
+  strata side wrote for 0.5.68, reviewed and applied on 0.5.77.
+  - After a compaction the reply's `X-Strata-Seamless` header names `base=<key>` and `replaced=K`.
+    Main-chat requests (turns and warm-ups) then send only messages K onwards, plus
+    `"strata_base": {"key", "k"}`. The server's `/health` must say `"seamless_base": true`.
+  - The full chat is still kept locally. A base is used only while its K messages are unchanged,
+    checked by a signature of each message without thinking.
+  - When the server no longer holds the base (409 `strata_base_unknown`), or a reply does not
+    show that the base was taken, the whole chat is sent once.
+  - The base is saved with the chat (`seamless_base` in `state.json`). After a restart,
+    `chatus -c` sends only the tail if the restored messages still match. Signatures use FNV-1a,
+    which gives the same value in every build. `/clear` forgets the base.
+  - `/usage` shows "N of M messages sent". `CHATUS_SEAMLESS_BASE=0` turns the feature off.
+
 ## [0.5.77] - 2026-12-25
 
 ### Added

@@ -101,7 +101,11 @@ impl Levels {
             return None;
         }
         Some(Levels(
-            CYCLE.iter().copied().filter(|l| found.contains(l)).collect(),
+            CYCLE
+                .iter()
+                .copied()
+                .filter(|l| found.contains(l))
+                .collect(),
         ))
     }
 
@@ -126,7 +130,11 @@ impl Levels {
 
     /// "low, medium, high".
     pub fn names(&self) -> String {
-        self.0.iter().map(|l| l.name()).collect::<Vec<_>>().join(", ")
+        self.0
+            .iter()
+            .map(|l| l.name())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn cycle(&self) -> Vec<Level> {

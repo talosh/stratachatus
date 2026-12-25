@@ -70,6 +70,10 @@ pub struct SavedChat {
     /// Entries moved to the transcript log so far.
     #[serde(default)]
     scrollback_dropped: u64,
+    /// The server's compacted form of the first messages (`strata_base`):
+    /// after a restart only what follows is sent.
+    #[serde(default)]
+    seamless_base: Option<crate::api::wire::SavedBase>,
 }
 
 /// What a save is for; unchanged = nothing to save.
@@ -544,6 +548,7 @@ impl App {
             compacted_since_reply: self.compacted_since_reply,
             last_compact_after: self.last_compact_after,
             scrollback_dropped: self.scrollback_dropped,
+            seamless_base: self.wire_cache.base().map(|b| b.saved()),
         }
     }
 
@@ -577,6 +582,7 @@ impl App {
             compacted_since_reply: self.compacted_since_reply,
             last_compact_after: self.last_compact_after,
             scrollback_dropped: self.scrollback_dropped,
+            seamless_base: self.wire_cache.base().map(|b| b.saved()),
         }
     }
 
@@ -738,6 +744,17 @@ impl App {
         self.legacy_staged = chat.staged;
         self.compacted_since_reply = chat.compacted_since_reply;
         self.last_compact_after = chat.last_compact_after;
+        self.wire_cache.forget();
+        if let Some(base) = chat.seamless_base {
+            let ids = self.conversation.ids().to_vec();
+            if self.wire_cache.restore(base, &ids, &self.conversation) {
+                notes.push(
+                    "The server's compacted form of this chat is known: only what follows it \
+                     is sent (the whole chat if the server no longer holds it)."
+                        .into(),
+                );
+            }
+        }
         self.scrollback_dropped = chat.scrollback_dropped;
 
         // Whatever was going on when it closed (crash, closed terminal).
@@ -882,6 +899,33 @@ mod tests {
             let mut s = ChatStore::new(d.path(), Path::new(p));
             assert!(s.load_last().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn the_servers_compacted_part_is_still_left_out_after_a_restart() {
+        let key = "ab".repeat(32);
+        let mut a = app();
+        a.conversation.push(msg("user", "hi"));
+        a.conversation.push(msg("assistant", "hello"));
+        let ids = a.conversation.ids().to_vec();
+        let wire = a.wire_cache.build(&ids, &a.conversation);
+        wire.learn(
+            "http://s/v1",
+            &format!("compacted; replaced=2; prompt=9; base={key}"),
+        );
+        let saved = a.saved_chat("/p".into());
+        let mut b = app();
+        b.restore_chat(saved);
+        assert_eq!(
+            b.wire_cache.base().map(|x| (x.k, x.key)),
+            Some((2, key.clone()))
+        );
+        // the messages it stood for changed on disk: the base is not taken
+        let mut saved = a.saved_chat("/p".into());
+        saved.conversation[1].content = Some("edited".into());
+        let mut c = app();
+        c.restore_chat(saved);
+        assert!(c.wire_cache.base().is_none());
     }
 
     #[test]

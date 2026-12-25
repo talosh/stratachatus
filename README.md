@@ -510,6 +510,26 @@ start` goes on once the server can compact again; a new chat is the other
 way out. `/system reload` warns that a new system prompt makes the server
 compact the whole history again.
 
+**Only what follows the compacted part is sent.** After a compaction the
+server answers `X-Strata-Seamless: compacted; replaced=K; …; base=<key>`.
+When its `/health` says `"seamless_base": true`, the next requests send only
+the messages from K on, plus `"strata_base": {"key", "k"}`. That makes the
+request the size of the server's view instead of the whole chat (75 MB and
+28k messages in the trading chat).
+
+chatus still keeps the whole chat. A base is used only while the K messages
+it stands for are unchanged, checked by a signature of each message that
+leaves thinking out. These cases fall back to the whole chat once:
+
+- the server no longer holds the base: it answers 409 `strata_base_unknown`;
+- the reply does not show the base was taken: no `base=` and no
+  `job=waiting`.
+
+The base is saved with the chat, so `chatus -c` after a restart sends only
+the tail too. `/usage` shows "N of M messages sent". `CHATUS_SEAMLESS_BASE=0`
+turns it off. Summaries, `/btw`, memory and subagents always send their own
+whole requests.
+
 `last heard 8s ago` appears when the server has been quiet for 3 s. When
 the request is over, the line says where its time went:
 

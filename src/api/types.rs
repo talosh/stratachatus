@@ -24,7 +24,7 @@ pub struct ChatRequest {
     /// The main conversation already in wire form (`crate::api::wire`):
     /// sent as `messages` instead of `messages` above, which is then empty.
     #[serde(skip)]
-    pub wire: Option<std::sync::Arc<[crate::api::wire::Wire]>>,
+    pub wire: Option<crate::api::wire::WireHistory>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]

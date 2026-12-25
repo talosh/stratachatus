@@ -309,10 +309,10 @@ impl App {
                 } else {
                     ""
                 };
-                let choices = crate::thinking::available().map_or(
-                    "default|off|low|medium|high|max".to_string(),
-                    |l| format!("default|{}", l.names().replace(", ", "|")),
-                );
+                let choices = crate::thinking::available()
+                    .map_or("default|off|low|medium|high|max".to_string(), |l| {
+                        format!("default|{}", l.names().replace(", ", "|"))
+                    });
                 self.messages.push(ChatEntry::System(format!(
                     "{}{ultra}\n  /think <{choices}> — set the level \
                      (sent as reasoning_effort)\n  /think budget <tokens|off> — hard cap on \
@@ -2399,7 +2399,9 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(app.active_model, "nemochonk-nano");
-        assert!(matches!(app.messages.last(), Some(ChatEntry::System(t)) if t.contains("strata-q5-2x")));
+        assert!(
+            matches!(app.messages.last(), Some(ChatEntry::System(t)) if t.contains("strata-q5-2x"))
+        );
     }
 
     #[test]
