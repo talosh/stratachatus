@@ -419,13 +419,41 @@ impl App {
     /// and tail are kept and the full text is saved under `tool_output_dir`
     /// with instructions for reading the rest.
     pub fn fit_tool_output(&self, text: String, label: &str) -> String {
-        let (max_tokens, dir) = self.tool_output_limits();
+        self.fit_tool_output_for(text, label, None)
+    }
+
+    /// `fit_tool_output` for the output of `tool` (its limit in
+    /// `[context.tool_output]`, if any). Each output is cut once, before it
+    /// is first sent: one that was sent is never shortened, or the server
+    /// would read everything after it again.
+    pub fn fit_tool_output_for(&self, text: String, label: &str, tool: Option<&str>) -> String {
+        let (max_tokens, dir) = self.tool_output_limits_for(tool);
         fit_output(text, label, max_tokens, dir.as_deref())
     }
 
     /// (token budget, save directory) for tool outputs; 0 = no cap.
     pub fn tool_output_limits(&self) -> (u64, Option<std::path::PathBuf>) {
-        let mut max_tokens = self.config.context.max_tool_output_tokens;
+        self.tool_output_limits_for(None)
+    }
+
+    /// The limit of `tool`: its own (`[context.tool_output]`, by its name or
+    /// an MCP tool's own name: `watch_list` for `mcp_dzambala_revolutx_watch_list`),
+    /// else `max_tool_output_tokens`.
+    fn tool_output_limits_for(&self, tool: Option<&str>) -> (u64, Option<std::path::PathBuf>) {
+        let own = tool.and_then(|name| {
+            let per = &self.config.context.tool_output;
+            per.get(name).copied().or_else(|| {
+                name.starts_with("mcp_")
+                    .then(|| {
+                        per.iter()
+                            .filter(|(k, _)| name.ends_with(&format!("_{k}")))
+                            .max_by_key(|(k, _)| k.len())
+                            .map(|(_, v)| *v)
+                    })
+                    .flatten()
+            })
+        });
+        let mut max_tokens = own.unwrap_or(self.config.context.max_tool_output_tokens);
         if max_tokens > 0
             && let Some(t) = self.compact_threshold_for(false)
         {
@@ -464,7 +492,7 @@ impl App {
     /// `server_waits`: the server compacts this conversation and holds a
     /// request until it has. Our own summary then waits until the prompt no
     /// longer fits, whatever threshold is configured.
-    fn compact_threshold_for(&self, server_waits: bool) -> Option<u64> {
+    pub(crate) fn compact_threshold_for(&self, server_waits: bool) -> Option<u64> {
         let window = self.context_limit.map(|(n, _)| n);
         let t = self.config.context.threshold_tokens(window)?;
         if server_waits && let Some(w) = window {
@@ -2205,11 +2233,10 @@ pub fn fit_output(
     if max_tokens == 0 {
         return text;
     }
-    let budget = compact::char_budget(&text, max_tokens);
-    let (out, info) = compact::cap_output(&text, budget);
-    let Some((lines, chars, total)) = info else {
+    let budget = compact::tool_char_budget(&text, max_tokens);
+    if text.len() <= budget {
         return text;
-    };
+    }
     let saved = dir.and_then(|dir| {
         let safe: String = label
             .chars()
@@ -2231,6 +2258,37 @@ pub fn fit_output(
         prune_dir(dir, 200);
         Some(path)
     });
+    // A JSON list loses whole entries, not parts of them.
+    if let Some(cut) = compact::cap_json_list(&text, budget) {
+        let (from, to, path) = (cut.from, cut.to, &cut.path);
+        let how = match &saved {
+            Some(p) => {
+                let p = p.display();
+                let jq = if path == "." {
+                    format!(".[{from}:{to}]")
+                } else {
+                    format!("{path}[{from}:{to}]")
+                };
+                format!(
+                    "The full output is saved to {p}: read the entries left out with e.g. \
+                     `jq '{jq}' {p}`, or grep it; prefer filtering over printing it whole."
+                )
+            }
+            None => "The full output was not saved; ask for fewer entries (a filter or a \
+                     limit) to see the others."
+                .to_string(),
+        };
+        return format!(
+            "{}\n[... chatus: {} of {} entries of {path} left out here to save context. {how}]",
+            cut.text,
+            to - from,
+            cut.total
+        );
+    }
+    let (out, info) = compact::cap_output(&text, budget);
+    let Some((lines, chars, total)) = info else {
+        return text;
+    };
     let how = match saved {
         Some(p) => {
             let p = p.display();
@@ -2348,6 +2406,7 @@ async fn summary_attempt(
                 | StreamEvent::Sent { .. }
                 | StreamEvent::Accepted
                 | StreamEvent::Beat
+                | StreamEvent::ServerContext(_)
                 | StreamEvent::Done => {}
             }
         }
@@ -2488,6 +2547,49 @@ mod tests {
         assert_eq!(app.fit_tool_output("ok".into(), "c"), "ok");
         app.tool_output_dir = None;
         assert!(app.fit_tool_output(big, "c").contains("not saved"));
+    }
+
+    #[test]
+    fn a_tool_with_its_own_limit_and_a_json_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(|c| {
+            c.context.max_tool_output_tokens = 4000;
+            c.context.tool_output.insert("watch_list".into(), 500);
+            c.context.tool_output.insert("read_file".into(), 8000);
+        });
+        app.tool_output_dir = Some(dir.path().join("out"));
+        let rows: Vec<String> = (0..300)
+            .map(|i| {
+                format!("    {{\"id\": \"w-{i}\", \"symbol\": \"LTC/USD\", \"active\": true}}")
+            })
+            .collect();
+        let text = format!(
+            "{{\n  \"ok\": true,\n  \"result\": [\n{}\n  ]\n}}",
+            rows.join(",\n")
+        );
+        let out =
+            app.fit_tool_output_for(text.clone(), "c1", Some("mcp_dzambala_revolutx_watch_list"));
+        assert!(out.len() < 500 * 3 + 600, "its own limit: {}", out.len());
+        assert!(
+            out.contains("entries of .result left out") && out.contains("jq '.result["),
+            "{out}"
+        );
+        let json_part = out.rsplit_once("\n[... chatus:").unwrap().0;
+        assert!(serde_json::from_str::<serde_json::Value>(json_part).is_ok());
+        // another tool: the default (4000 tokens: about 12,000 bytes)
+        let small = format!("{{\n  \"result\": [\n{}\n  ]\n}}", rows[..100].join(",\n"));
+        assert!(small.len() < 12_000);
+        let other = app.fit_tool_output_for(
+            small.clone(),
+            "c2",
+            Some("mcp_dzambala_revolutx_get_orders"),
+        );
+        assert_eq!(other, small, "under the default: uncut");
+        let big =
+            app.fit_tool_output_for(text.clone(), "c3", Some("mcp_dzambala_revolutx_get_orders"));
+        assert!(big.len() < 12_000 + 600 && big.contains("entries of .result left out"));
+        assert_eq!(app.tool_output_limits_for(Some("read_file")).0, 8000);
+        assert_eq!(app.tool_output_limits_for(None).0, 4000);
     }
 
     #[test]

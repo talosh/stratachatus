@@ -224,6 +224,12 @@ pub struct App {
     pub(crate) checkpoint_warned: bool,
     /// The lost base a checkpoint was looked for (`carry_over`): not again.
     pub(crate) carry_tried: Option<String>,
+    /// Waits for the server to answer again after it went away
+    /// (`relearn_when_back`).
+    pub(crate) backend_watch: Option<tokio::task::JoinHandle<()>>,
+    /// Ends the running tool early when it only waits (`only_waits`) and an
+    /// urgent event comes.
+    pub(crate) wait_cancel: Option<tokio::sync::oneshot::Sender<()>>,
     /// Estimated size right after the last compaction.
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
@@ -592,6 +598,8 @@ impl App {
             checkpoint_off: None,
             checkpoint_warned: false,
             carry_tried: None,
+            backend_watch: None,
+            wait_cancel: None,
             last_compact_after: None,
             last_summary: None,
             thinking_level,
@@ -1276,12 +1284,7 @@ impl App {
                         deferred.join(", ")
                     ));
                 }
-                let tokens = serde_json::to_string(&self.all_tool_definitions())
-                    .map_or(0, |j| crate::compact::est_text_tokens(&j));
-                lines.push(format!(
-                    "Tool definitions: ≈{} tokens per request (cached by the server)",
-                    crate::api::context::short(tokens)
-                ));
+                lines.extend(self.tools_size_report(&deferred));
                 self.messages.push(ChatEntry::System(lines.join("\n")));
             }
             "/skills" => {
@@ -1589,6 +1592,7 @@ impl App {
         self.pending_permission = None;
         self.permission_queue.clear();
         self.running_tool = None;
+        self.wait_cancel = None;
         self.tool_output_buffer.clear();
         self.tool_output_lines = 0;
         self.subagent_states.clear();
@@ -1648,6 +1652,9 @@ impl App {
 
     pub fn handle_stream_failed(&mut self, error: String) {
         self.end_live(crate::live::Outcome::Failed);
+        if crate::api::client::backend_gone(&error) {
+            self.relearn_when_back();
+        }
         if error.contains(crate::api::wire::CARRY_OVER) && self.streaming_buffer.is_empty() {
             self.waiting_for_response = false;
             self.prompt_progress = None;
@@ -1834,7 +1841,7 @@ impl App {
         let any = !completed.is_empty();
         for r in completed {
             let status = if r.success { "completed" } else { "failed" };
-            let fitted = self.fit_tool_output(r.result.clone(), &r.label);
+            let fitted = self.fit_tool_output_for(r.result.clone(), &r.label, Some(&r.tool_name));
             let content = crate::tools::handover::Done {
                 label: &r.label,
                 tool: &r.tool_name,
@@ -2093,7 +2100,9 @@ impl App {
             StreamEvent::ToolCallDelta(d) => {
                 Signal::Calling(d.function.as_ref().and_then(|f| f.name.clone()))
             }
-            StreamEvent::Usage(_) | StreamEvent::Done => return None,
+            StreamEvent::Usage(_) | StreamEvent::ServerContext(_) | StreamEvent::Done => {
+                return None;
+            }
         })
     }
 
@@ -2173,6 +2182,7 @@ impl App {
             }
             // only the header's line (above)
             StreamEvent::Sent { .. } | StreamEvent::Accepted | StreamEvent::Beat => {}
+            StreamEvent::ServerContext(n) => self.learn_server_context(n),
             StreamEvent::PromptProgress(pp) => {
                 if self.waiting_for_response {
                     self.server_wait = None;
@@ -2651,6 +2661,14 @@ impl App {
     fn spawn_tool_runner(&mut self, tc: ToolCall, agent: Option<usize>) {
         let env = self.exec_env();
         let tx = self.turn_tx();
+        // A call that only waits may be ended by an urgent event.
+        let cancel = (agent.is_none()
+            && crate::app_events::only_waits(&tc.function.name, &tc.function.arguments))
+        .then(|| {
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            self.wait_cancel = Some(cancel_tx);
+            cancel_rx
+        });
         self.turn_tasks.spawn(async move {
             let name = &tc.function.name;
             let (output_tx, mut output_rx) = mpsc::unbounded_channel();
@@ -2665,7 +2683,15 @@ impl App {
                     tx.send(AppEvent::ToolOutputChunk { agent, chunk });
                 }
             };
-            let ((result, success), ()) = tokio::join!(run, forward);
+            let work = async { tokio::join!(run, forward) };
+            // Ending it drops the run: its processes are killed with it.
+            let ((result, success), ()) = match cancel {
+                Some(cancel_rx) => tokio::select! {
+                    r = work => r,
+                    Ok(()) = cancel_rx => ((crate::app_events::WAIT_ENDED.to_string(), true), ()),
+                },
+                None => work.await,
+            };
             let event = match agent {
                 Some(index) => AppEvent::SubagentToolResult {
                     index,
@@ -2760,8 +2786,25 @@ impl App {
         });
     }
 
+    /// The name of the tool call `id` of the conversation's last replies.
+    fn tool_name_of(&self, id: &str) -> Option<String> {
+        self.conversation
+            .iter()
+            .rev()
+            .take(64)
+            .filter_map(|m| m.tool_calls.as_ref())
+            .flatten()
+            .find(|c| c.id == id)
+            .map(|c| c.function.name.clone())
+    }
+
     pub fn handle_tool_result(&mut self, tool_call_id: String, result: String, success: bool) {
-        self.running_tool = None;
+        let tool_name = self
+            .running_tool
+            .take()
+            .map(|(name, _)| name)
+            .or_else(|| self.tool_name_of(&tool_call_id));
+        self.wait_cancel = None;
         // The live shell view is done; the result carries the full output.
         self.tool_output_buffer.clear();
         self.tool_output_lines = 0;
@@ -2790,7 +2833,7 @@ impl App {
             format!("Error: {full_output}")
         };
 
-        let mut content = self.fit_tool_output(content, &tool_call_id);
+        let mut content = self.fit_tool_output_for(content, &tool_call_id, tool_name.as_deref());
 
         // After repeated failures, nudge the model to change strategy
         if self.consecutive_errors >= 3 {
@@ -2900,7 +2943,8 @@ impl App {
             StreamEvent::ServerWait(_)
             | StreamEvent::Sent { .. }
             | StreamEvent::Accepted
-            | StreamEvent::Beat => {}
+            | StreamEvent::Beat
+            | StreamEvent::ServerContext(_) => {}
             StreamEvent::PromptProgress(pp) => {
                 let state = &mut self.subagent_states[index];
                 if matches!(state.phase, Phase::Waiting | Phase::Reading(_)) {

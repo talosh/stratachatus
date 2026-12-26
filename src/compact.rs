@@ -43,6 +43,244 @@ pub fn char_budget(sample: &str, max_tokens: u64) -> usize {
     (max_tokens as f64 * bytes_per_token) as usize
 }
 
+/// Byte budget for `max_tokens` of a tool's output: as `char_budget`, but
+/// never more than 3 bytes a token. Tool output is mostly JSON and numbers,
+/// which the model's tokenizer splits finer than prose.
+pub fn tool_char_budget(sample: &str, max_tokens: u64) -> usize {
+    let tokens = est_text_tokens(sample).max(1);
+    let bytes_per_token = (sample.len() as f64 / tokens as f64).min(3.0);
+    (max_tokens as f64 * bytes_per_token) as usize
+}
+
+/// A JSON output whose longest list was cut between its entries.
+#[derive(Debug, PartialEq)]
+pub struct JsonCut {
+    pub text: String,
+    /// Entries `from..to` of the list were left out (0-based).
+    pub from: usize,
+    pub to: usize,
+    pub total: usize,
+    /// Where the list is, as jq writes it (`.result`, `.` for the whole).
+    pub path: String,
+}
+
+/// One list in a JSON text: where it is and where each entry is.
+struct ListSpan {
+    path: String,
+    elems: Vec<(usize, usize)>,
+}
+
+/// Positions of the lists in a JSON text (a small scanner: the text keeps
+/// its own order and formatting, which a parse and re-encode would not).
+struct Scan<'a> {
+    b: &'a [u8],
+    i: usize,
+    lists: Vec<ListSpan>,
+}
+
+impl Scan<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+
+    /// A string; the text between its quotes.
+    fn string(&mut self) -> Option<(usize, usize)> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        let start = self.i + 1;
+        self.i += 1;
+        while self.i < self.b.len() {
+            match self.b[self.i] {
+                b'\\' => self.i += 2,
+                b'"' => {
+                    self.i += 1;
+                    return Some((start, self.i - 1));
+                }
+                _ => self.i += 1,
+            }
+        }
+        None
+    }
+
+    fn value(&mut self, path: &str, depth: usize) -> Option<()> {
+        if depth > 64 {
+            return None;
+        }
+        self.ws();
+        match *self.b.get(self.i)? {
+            b'{' => {
+                self.i += 1;
+                loop {
+                    self.ws();
+                    if self.b.get(self.i) == Some(&b'}') {
+                        self.i += 1;
+                        return Some(());
+                    }
+                    let (ks, ke) = self.string()?;
+                    let key = std::str::from_utf8(&self.b[ks..ke]).ok()?;
+                    let plain = !key.is_empty()
+                        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        && !key.as_bytes()[0].is_ascii_digit();
+                    let sub = if plain {
+                        format!("{path}.{key}")
+                    } else {
+                        format!("{path}[\"{key}\"]")
+                    };
+                    self.ws();
+                    if self.b.get(self.i) != Some(&b':') {
+                        return None;
+                    }
+                    self.i += 1;
+                    self.value(&sub, depth + 1)?;
+                    self.ws();
+                    match self.b.get(self.i)? {
+                        b',' => self.i += 1,
+                        b'}' => {
+                            self.i += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                let mut elems = Vec::new();
+                loop {
+                    self.ws();
+                    if self.b.get(self.i) == Some(&b']') {
+                        self.i += 1;
+                        break;
+                    }
+                    let start = self.i;
+                    self.value(&format!("{path}[{}]", elems.len()), depth + 1)?;
+                    elems.push((start, self.i));
+                    self.ws();
+                    match self.b.get(self.i)? {
+                        b',' => self.i += 1,
+                        b']' => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+                self.lists.push(ListSpan {
+                    path: path.to_string(),
+                    elems,
+                });
+                Some(())
+            }
+            b'"' => self.string().map(|_| ()),
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len() && !b",]} \t\r\n".contains(&self.b[self.i]) {
+                    self.i += 1;
+                }
+                (self.i > start).then_some(())
+            }
+        }
+    }
+}
+
+/// Cut the longest list of a JSON output between its entries so the whole
+/// fits `budget` bytes: the first entries and the last stay, and a string
+/// entry in their place says which were left out. None when the text is
+/// not JSON or no list cut makes it fit (then lines are cut instead).
+pub fn cap_json_list(text: &str, budget: usize) -> Option<JsonCut> {
+    let head = text.trim_start();
+    if !(head.starts_with('{') || head.starts_with('[')) {
+        return None;
+    }
+    let mut scan = Scan {
+        b: text.as_bytes(),
+        i: 0,
+        lists: Vec::new(),
+    };
+    scan.value("", 0)?;
+    scan.ws();
+    if scan.i != text.len() {
+        return None;
+    }
+    let list = scan
+        .lists
+        .into_iter()
+        .filter(|l| l.elems.len() >= 2)
+        .max_by_key(|l| l.elems.last().map_or(0, |e| e.1) - l.elems[0].0)?;
+    let n = list.elems.len();
+    let path = if list.path.is_empty() {
+        ".".to_string()
+    } else {
+        list.path.clone()
+    };
+    // the space before an entry (a line break and its indent)
+    let ws_before = |e: usize| {
+        let start = list.elems[e].0;
+        let mut j = start;
+        while j > 0 && text.as_bytes()[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        &text[j..start]
+    };
+    let size = |e: usize| list.elems[e].1 - list.elems[e].0 + ws_before(e).len() + 1;
+    let listed: usize = (0..n).map(size).sum();
+    let room = budget.saturating_sub(text.len() - listed + 120);
+    let (mut h, mut used) = (0, 0);
+    while h < n && used + size(h) <= room * 6 / 10 {
+        used += size(h);
+        h += 1;
+    }
+    let mut t = 0;
+    while h + t < n && used + size(n - 1 - t) <= room {
+        used += size(n - 1 - t);
+        t += 1;
+    }
+    loop {
+        if h + t >= n || h + t == 0 {
+            return None;
+        }
+        let ws = ws_before(h);
+        let note = format!(
+            "\"... {} entries left out here (chatus): [{h}:{}] of {n}\"",
+            n - h - t,
+            n - t
+        );
+        let mut out = String::with_capacity(budget + 200);
+        if h > 0 {
+            out.push_str(&text[..list.elems[h - 1].1]);
+            out.push(',');
+        } else {
+            out.push_str(&text[..list.elems[0].0 - ws.len()]);
+        }
+        out.push_str(ws);
+        out.push_str(&note);
+        if t > 0 {
+            out.push(',');
+            out.push_str(ws);
+            out.push_str(&text[list.elems[n - t].0..]);
+        } else {
+            out.push_str(&text[list.elems[n - 1].1..]);
+        }
+        if out.len() <= budget {
+            return Some(JsonCut {
+                text: out,
+                from: h,
+                to: n - t,
+                total: n,
+                path,
+            });
+        }
+        if t > 0 {
+            t -= 1;
+        } else {
+            h -= 1;
+        }
+    }
+}
+
 pub fn est_tokens_all(msgs: &[Message]) -> u64 {
     msgs.iter().map(est_tokens).sum()
 }
@@ -713,6 +951,69 @@ pub fn compacted(conv: &[Message], cut: usize, summary: &str, extra: Option<&str
 mod tests {
     use super::*;
     use crate::api::types::{FunctionCall, ToolCall};
+
+    /// A result as the exchange servers write it: pretty JSON, a list inside.
+    fn fills(n: usize) -> String {
+        let rows: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    "    {{\n      \"fill_id\": \"revx-live-001-o{i:06}\",\n      \"symbol\": \"LTC/USD\",\n      \"price\": 61.{i:02},\n      \"note\": \"a, b ] {{ c\"\n    }}"
+                )
+            })
+            .collect();
+        format!(
+            "{{\n  \"mode\": \"LIVE\",\n  \"ok\": true,\n  \"result\": [\n{}\n  ]\n}}",
+            rows.join(",\n")
+        )
+    }
+
+    #[test]
+    fn a_json_list_is_cut_between_entries_and_stays_json() {
+        let text = fills(200);
+        let cut = cap_json_list(&text, 4000).expect("cut");
+        assert!(cut.text.len() <= 4000, "{}", cut.text.len());
+        let v: serde_json::Value = serde_json::from_str(&cut.text).expect("still JSON");
+        let list = v["result"].as_array().unwrap();
+        assert_eq!(cut.path, ".result");
+        assert_eq!(cut.total, 200);
+        assert!(cut.from > 0 && cut.to < 200 && cut.from < cut.to);
+        // whole entries: the first, a note, the last
+        assert_eq!(list[0]["fill_id"], "revx-live-001-o000000");
+        assert_eq!(list.last().unwrap()["fill_id"], "revx-live-001-o000199");
+        let note = list[cut.from].as_str().unwrap();
+        assert!(
+            note.contains(&format!("{} entries left out", cut.to - cut.from)),
+            "{note}"
+        );
+        assert_eq!(list.len(), cut.from + 1 + (200 - cut.to));
+        // order and formatting of what stays are the server's own
+        assert!(
+            cut.text
+                .starts_with("{\n  \"mode\": \"LIVE\",\n  \"ok\": true,")
+        );
+        // a list at the top, and text that is no JSON
+        let top = format!(
+            "[{}]",
+            (0..500)
+                .map(|i| format!("{{\"i\":{i}}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let cut = cap_json_list(&top, 600).unwrap();
+        assert_eq!(cut.path, ".");
+        assert!(serde_json::from_str::<serde_json::Value>(&cut.text).is_ok());
+        assert!(cap_json_list("row 1\nrow 2\n", 5).is_none());
+        assert!(cap_json_list("{\"a\": [1, 2", 5).is_none(), "broken JSON");
+    }
+
+    #[test]
+    fn tool_output_counts_three_bytes_a_token_at_most() {
+        let prose = "word ".repeat(1000);
+        assert_eq!(tool_char_budget(&prose, 1000), 3000);
+        // digits are a token each: a budget that is already lower stays
+        let digits = "1234567890".repeat(100);
+        assert!(tool_char_budget(&digits, 1000) <= 1000);
+    }
 
     fn msg(role: &str, text: &str) -> Message {
         Message {

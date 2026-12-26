@@ -22,6 +22,99 @@ pub const BG_MAX_TIMEOUT_SECS: u64 = 12 * 3600;
 
 pub struct ShellTool;
 
+/// Where and how `shell` commands run (`[tools] shell_cpus`, `shell_nice`):
+/// the engine of a local server does part of its work on the CPU, and a
+/// dozen busy scripts of the agent took its replies from 27 to 4-11 tokens a
+/// second. Children inherit both.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Limits {
+    pub cpus: Vec<usize>,
+    pub nice: i32,
+}
+
+static LIMITS: std::sync::RwLock<Option<Limits>> = std::sync::RwLock::new(None);
+
+/// "0-3,12-15" -> [0, 1, 2, 3, 12, 13, 14, 15].
+pub fn parse_cpus(list: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let bad = || format!("shell_cpus: '{part}' is not a CPU number or range (0-3)");
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (part, part),
+        };
+        let (a, b): (usize, usize) = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?);
+        if a > b || b >= 1024 {
+            return Err(bad());
+        }
+        out.extend(a..=b);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Set the limits from the config (at startup). An error leaves none.
+pub fn set_limits(cpus: &str, nice: i32) -> Result<(), String> {
+    let cpus = parse_cpus(cpus);
+    let limits = match &cpus {
+        Ok(c) if c.is_empty() && nice == 0 => None,
+        Ok(c) => Some(Limits {
+            cpus: c.clone(),
+            nice: nice.clamp(0, 19),
+        }),
+        Err(_) => None,
+    };
+    *LIMITS.write().unwrap() = limits;
+    cpus.map(|_| ())
+}
+
+pub fn limits() -> Option<Limits> {
+    LIMITS.read().unwrap().clone()
+}
+
+/// What the model is told of them, in the tool's description: it starts as
+/// many workers as it has CPU threads.
+fn limits_note(l: &Limits) -> String {
+    let mut note = String::new();
+    if !l.cpus.is_empty() {
+        note.push_str(&format!(
+            " Commands run on {} CPU threads (the rest serve the model): start at most {} \
+             workers (processes, threads, -j {}).",
+            l.cpus.len(),
+            l.cpus.len(),
+            l.cpus.len()
+        ));
+    }
+    if l.nice > 0 {
+        note.push_str(" They run at low priority.");
+    }
+    note
+}
+
+const DESCRIPTION: &str = "Run a command with sh -c in the project directory. Each call is a new \
+     shell (cd does not persist; chain with &&); stdin is closed, so use non-interactive flags. \
+     Killed after 96 s unless timeout_secs says otherwise. Anything that may take longer (a \
+     backtest, a scan over many files, a build, a download) goes to bg_run with shell: you keep \
+     working and its result comes back on its own.";
+
+/// The description for the limits in force (made once for each).
+fn description() -> &'static str {
+    static MADE: std::sync::Mutex<Vec<(Option<Limits>, &'static str)>> =
+        std::sync::Mutex::new(Vec::new());
+    let now = limits();
+    let mut made = MADE.lock().unwrap();
+    if let Some((_, d)) = made.iter().find(|(l, _)| *l == now) {
+        return d;
+    }
+    let d: &'static str = match &now {
+        None => DESCRIPTION,
+        Some(l) => Box::leak(format!("{DESCRIPTION}{}", limits_note(l)).into_boxed_str()),
+    };
+    made.push((now, d));
+    d
+}
+
 #[derive(Deserialize)]
 struct ShellArgs {
     command: String,
@@ -35,11 +128,7 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &str {
-        "Run a command with sh -c in the project directory. Each call is a new shell (cd \
-         does not persist; chain with &&); stdin is closed, so use non-interactive flags. \
-         Killed after 96 s unless timeout_secs says otherwise. Anything that may take longer \
-         (a backtest, a scan over many files, a build, a download) goes to bg_run with shell: \
-         you keep working and its result comes back on its own."
+        description()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -180,6 +269,16 @@ pub async fn run(
     timeout: Duration,
     live: Option<mpsc::UnboundedSender<String>>,
 ) -> ShellOutput {
+    run_with(command, timeout, live, limits()).await
+}
+
+/// `run` within `limits` (CPU threads, nice value).
+pub async fn run_with(
+    command: &str,
+    timeout: Duration,
+    live: Option<mpsc::UnboundedSender<String>>,
+    limits: Option<Limits>,
+) -> ShellOutput {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         .arg(command)
@@ -191,12 +290,40 @@ pub async fn run(
         .env("npm_config_yes", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
+    // Within the limits: worker pools of numeric libraries size themselves
+    // by these, not by the CPUs allowed.
+    let nice = limits.as_ref().map_or(0, |l| l.nice);
+    let cpuset = limits.as_ref().filter(|l| !l.cpus.is_empty()).map(|l| {
+        for var in [
+            "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_MAX_THREADS",
+        ] {
+            if std::env::var_os(var).is_none() {
+                cmd.env(var, l.cpus.len().to_string());
+            }
+        }
+        // SAFETY: a zeroed cpu_set_t is the empty set; CPU_SET stays in it.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for &c in &l.cpus {
+            unsafe { libc::CPU_SET(c, &mut set) };
+        }
+        set
+    });
     // Its own session: everything it starts can be killed together, and a
     // password prompt cannot take over our terminal.
-    // SAFETY: setsid is async-signal-safe.
+    // SAFETY: setsid, setpriority and sched_setaffinity are system calls,
+    // safe between fork and exec; nothing is allocated.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             libc::setsid();
+            if nice > 0 {
+                libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+            }
+            if let Some(set) = &cpuset {
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set);
+            }
             Ok(())
         });
     }
@@ -430,6 +557,47 @@ pub fn hints(command: &str, output: &str, timed_out: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_lists_are_read_as_taskset_writes_them() {
+        assert_eq!(
+            parse_cpus("0-3,12-15").unwrap(),
+            [0, 1, 2, 3, 12, 13, 14, 15]
+        );
+        assert_eq!(parse_cpus(" 5 , 1-2 ,5").unwrap(), [1, 2, 5]);
+        assert_eq!(parse_cpus("").unwrap(), Vec::<usize>::new());
+        assert!(parse_cpus("3-1").is_err() && parse_cpus("a").is_err());
+        let note = limits_note(&Limits {
+            cpus: vec![0, 1, 12, 13],
+            nice: 19,
+        });
+        assert!(
+            note.contains("4 CPU threads")
+                && note.contains("-j 4")
+                && note.contains("low priority")
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_and_what_they_start_keep_to_the_limits() {
+        let limits = Limits {
+            cpus: vec![0],
+            nice: 7,
+        };
+        let out = run_with(
+            "grep Cpus_allowed_list /proc/self/status; sh -c 'nice; echo $OMP_NUM_THREADS'",
+            Duration::from_secs(10),
+            None,
+            Some(limits),
+        )
+        .await;
+        assert!(out.success, "{}", out.text);
+        let lines: Vec<&str> = out.text.lines().collect();
+        assert_eq!(lines, ["Cpus_allowed_list:\t0", "7", "1"], "{}", out.text);
+        // without limits: as chatus
+        let free = run_with("nice", Duration::from_secs(10), None, None).await;
+        assert_eq!(free.text.trim(), "0", "{}", free.text);
+    }
 
     #[test]
     fn background_commands_may_run_for_hours() {

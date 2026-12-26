@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod app_backend;
 mod app_btw;
 mod app_checkpoint;
 mod app_commands;
@@ -204,7 +205,21 @@ async fn main() -> Result<()> {
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
 
+    // before the tools are listed: the shell tool's description names them
+    let shell_limits =
+        crate::tools::shell::set_limits(&config.tools.shell_cpus, config.tools.shell_nice);
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
+    match (shell_limits, crate::tools::shell::limits()) {
+        (Err(e), _) => app.messages.push(app::ChatEntry::System(format!(
+            "[tools] {e}: shell commands run without limits."
+        ))),
+        (Ok(()), Some(l)) => app.messages.push(app::ChatEntry::System(format!(
+            "Shell commands run on CPU threads {} at nice {} ([tools] shell_cpus, shell_nice).",
+            app.config.tools.shell_cpus.trim(),
+            l.nice
+        ))),
+        (Ok(()), None) => {}
+    }
     app.chat_store = chat_store;
     if app.config.history.log {
         app.transcript = transcript::Transcript::default_root()
@@ -593,6 +608,7 @@ async fn main() -> Result<()> {
                 | AppEvent::McpError { .. }
                 | AppEvent::Error(_)
                 | AppEvent::Checkpoint { .. }
+                | AppEvent::EventsDue
                 | AppEvent::Notice(_) => {}
                 // Stream, tool, subagent, compression and background events:
                 // the work is moving (see the heartbeat's "stalled").
@@ -807,6 +823,7 @@ async fn main() -> Result<()> {
                     app.schedule_tick();
                     app.skills_poll();
                 }
+                AppEvent::EventsDue => app.events_due(),
                 AppEvent::Paste(text) => {
                     ctrl_x_pending = false;
                     app.last_activity = std::time::Instant::now();
@@ -827,9 +844,7 @@ async fn main() -> Result<()> {
                 } => {
                     // Ignore a lookup that finished after a /model or /server switch.
                     if server == app.active_server_name && model == app.active_model {
-                        app.context_limit = limit;
-                        app.server_slots = slots;
-                        app.apply_model_info(info);
+                        app.apply_context_limit(limit, slots, info);
                     }
                 }
                 AppEvent::ModelsLoaded(models) => {
@@ -845,9 +860,7 @@ async fn main() -> Result<()> {
                         )));
                     }
                 }
-                AppEvent::HealthCheck(healthy) => {
-                    app.server_healthy = Some(healthy);
-                }
+                AppEvent::HealthCheck(healthy) => app.health_checked(healthy),
                 AppEvent::Checkpoint { key, outcome } => app.checkpoint_done(key, outcome),
                 AppEvent::SeamlessStatus(status) => match status {
                     Some(s) => {

@@ -9,7 +9,11 @@
 //! - an event at or above the source's `interrupt` severity does not wait for the end of the reply: while the model
 //!   is only writing (thinking, answering, writing a tool call) that reply is stopped and the event read at once. A
 //!   tool that runs is never stopped, and not more than one reply in `INTERRUPT_GAP`;
-//! - the first reply to an event thinks at most `react_thinking` tokens: react fast, think more when acting.
+//! - the first reply to an event thinks at most `react_thinking` tokens: react fast, think more when acting;
+//! - events that come together go out together: an idle chat waits until none has come for `GATHER` (at most
+//!   `GATHER_MAX` after the first), so a burst costs one request;
+//! - a tool that only waits (a shell command that only sleeps) is ended early by an event at or above `interrupt`,
+//!   with the result "ended early: an event is waiting". Tools that do work are never stopped.
 //!
 //! Nothing is delivered while continuous operation is held (Ctrl+C) or the schedule is paused: the user took over.
 //! What waits longer than the source's `max_age_minutes` is dropped. The id of the last event of each source is kept
@@ -27,6 +31,60 @@ use crate::events::{self, Event, Note, Source};
 
 /// Fewest seconds between two stopped replies: a flurry of events costs one.
 const INTERRUPT_GAP: Duration = Duration::from_secs(30);
+
+/// An idle chat starts its turn when no event has come for this long...
+pub const GATHER: Duration = Duration::from_millis(300);
+/// ...or this long after the first one waiting.
+const GATHER_MAX: Duration = Duration::from_secs(1);
+
+/// The result of a waiting tool an event ended.
+pub const WAIT_ENDED: &str = "ended early: an event is waiting";
+
+/// A tool call that only waits: `shell` with commands that only sleep (and
+/// echo, date, true). Ending it early loses nothing.
+pub fn only_waits(name: &str, arguments: &str) -> bool {
+    if name != "shell" {
+        return false;
+    }
+    let Some(command) = serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|v| {
+            v.get("command")
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+        })
+    else {
+        return false;
+    };
+    let mut slept = false;
+    for part in command
+        .split(['\n', ';'])
+        .flat_map(|p| p.split("&&"))
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let mut words = part.split_whitespace();
+        match words.next() {
+            Some("sleep") => {
+                let ok = words.next().is_some_and(|n| {
+                    let n = n.trim_end_matches(['s', 'm', 'h', 'd']);
+                    !n.is_empty() && n.parse::<f64>().is_ok()
+                }) && words.next().is_none();
+                if !ok {
+                    return false;
+                }
+                slept = true;
+            }
+            Some("echo" | "date" | "true" | "printf") => {
+                if part.contains(['|', '>', '<', '`', '$']) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    slept
+}
 
 pub struct SourceState {
     pub src: Source,
@@ -60,6 +118,10 @@ pub struct EventsState {
     /// The next reply is the first one to an event: its thinking cap.
     pub quick: Option<u32>,
     last_interrupt: Option<Instant>,
+    /// How long an idle chat waits for more events (`GATHER`; tests: zero).
+    pub gather: Option<Duration>,
+    /// A wake-up for the waiting events is on its way.
+    wake_armed: bool,
 }
 
 impl Drop for SourceState {
@@ -198,6 +260,17 @@ impl App {
 
     /// An event that may not wait stops the reply in progress (see the module).
     fn events_interrupt(&mut self) {
+        // a tool that only waits loses nothing: it ends, whatever the gap
+        if self.events.pending.iter().any(|p| p.interrupts)
+            && !self.events_held()
+            && let Some(cancel) = self.wait_cancel.take()
+        {
+            let _ = cancel.send(());
+            self.messages.push(ChatEntry::System(
+                "A wait was ended early to read an event.".into(),
+            ));
+            return;
+        }
         if !self.events.pending.iter().any(|p| p.interrupts)
             || self.events_held()
             || !self.writing_only()
@@ -272,6 +345,18 @@ impl App {
         {
             return;
         }
+        // more may be on the way: one request for a burst
+        let gather = self.events.gather.unwrap_or(GATHER);
+        let now = Instant::now();
+        let newest = self.events.pending.iter().map(|p| p.at).max();
+        let oldest = self.events.pending.iter().map(|p| p.at).min();
+        if let (Some(newest), Some(oldest)) = (newest, oldest)
+            && now.saturating_duration_since(newest) < gather
+            && now.saturating_duration_since(oldest) < GATHER_MAX
+        {
+            self.events_wake(gather.saturating_sub(now.saturating_duration_since(newest)));
+            return;
+        }
         let items = std::mem::take(&mut self.events.pending);
         self.events_react(&items);
         let shown = items.iter().map(|p| p.shown.as_str()).collect::<Vec<_>>();
@@ -283,6 +368,28 @@ impl App {
             .join("\n\n");
         self.auto.next_origin = Some(Origin::Scheduled);
         self.send_user_text(text, shown);
+    }
+
+    /// Come back to the waiting events in `after`.
+    fn events_wake(&mut self, after: Duration) {
+        if self.events.wake_armed {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.events.wake_armed = true;
+        let tx = self.event_tx.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(after + Duration::from_millis(10)).await;
+            let _ = tx.send(crate::event::AppEvent::EventsDue);
+        });
+    }
+
+    /// The wake-up came: send what has gathered (or wait a little more).
+    pub fn events_due(&mut self) {
+        self.events.wake_armed = false;
+        self.events_pump();
     }
 
     /// Before a request goes out (all tool results are in): add the waiting events as user turns.
@@ -368,6 +475,7 @@ mod tests {
         config.events = vec![c];
         let mut a = App::new(config, McpConfig::default(), tx, None).unwrap();
         a.events_start_with(&McpConfig::default(), None);
+        a.events.gather = Some(Duration::ZERO);
         a
     }
 
@@ -410,6 +518,62 @@ mod tests {
                     && !rows.iter().any(|r| r[0].0.contains("Sent by")))
         });
         assert!(shown, "the chat shows it without the closing line");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn events_that_come_together_go_out_in_one_request() {
+        let mut a = app("INFO");
+        a.events.gather = None; // the real window
+        arrive(&mut a, event(1, "WARNING", "XRP up"));
+        arrive(&mut a, event(2, "WARNING", "SOL up"));
+        assert!(said(&a).is_empty(), "waits for more");
+        assert_eq!(a.events.pending.len(), 2);
+        for p in &mut a.events.pending {
+            p.at -= GATHER;
+        }
+        a.events_due();
+        let t = said(&a);
+        assert_eq!(t.len(), 1, "one turn for both: {t:?}");
+        assert!(t[0].contains("XRP up") && t[0].contains("SOL up"));
+    }
+
+    #[test]
+    fn only_a_command_that_only_sleeps_is_a_wait() {
+        let shell = |c: &str| serde_json::json!({ "command": c }).to_string();
+        for c in [
+            "sleep 30",
+            "sleep 30 && echo \"30s elapsed\"",
+            "sleep 6 && echo ready",
+            "sleep 1.5; date",
+        ] {
+            assert!(only_waits("shell", &shell(c)), "{c}");
+        }
+        for c in [
+            "sleep 30 && python3 scan.py",
+            "echo hi",
+            "sleep $N",
+            "sleep 5 && echo x > f",
+            "python3 -c 'import time; time.sleep(9)'",
+        ] {
+            assert!(!only_waits("shell", &shell(c)), "{c}");
+        }
+        assert!(!only_waits("read_file", &shell("sleep 3")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_event_ends_a_wait_but_not_work() {
+        let mut a = app("INFO");
+        a.events.sources[0].src.interrupt_rank = Some(events::rank("WARNING"));
+        a.turn_busy = true;
+        a.running_tool = Some(("shell".into(), Instant::now()));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        a.wait_cancel = Some(tx);
+        arrive(&mut a, event(1, "WARNING", "XRP up"));
+        assert!(rx.try_recv().is_ok(), "the wait was told to end");
+        assert!(a.wait_cancel.is_none());
+        // a tool that works has no wait to end, and is not stopped
+        arrive(&mut a, event(2, "CRITICAL", "SOL down"));
+        assert!(a.turn_busy && a.running_tool.is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -551,6 +715,7 @@ mod react_tests {
         };
         let mut a = App::new(config, McpConfig::default(), tx, None).unwrap();
         a.events_start_with(&McpConfig::default(), None);
+        a.events.gather = Some(Duration::ZERO);
         a
     }
 

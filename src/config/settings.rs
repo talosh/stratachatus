@@ -341,6 +341,12 @@ pub struct ToolsConfig {
     /// calls them directly, as if through bg_run: the chat goes on and the
     /// result starts a turn of its own.
     pub delegate_background: bool,
+    /// CPU threads `shell` commands (and all they start, in the background
+    /// too) may run on, as taskset writes them: "0-3,12-15". Empty: all.
+    pub shell_cpus: String,
+    /// Their nice value (1-19: lower weight than the engine's threads). 0:
+    /// as chatus itself.
+    pub shell_nice: i32,
 }
 
 impl Default for ToolsConfig {
@@ -352,6 +358,8 @@ impl Default for ToolsConfig {
             defer_mcp: true,
             subagents: "auto".into(),
             delegate_background: true,
+            shell_cpus: String::new(),
+            shell_nice: 0,
         }
     }
 }
@@ -495,6 +503,9 @@ pub struct ContextConfig {
     /// can page through. Also capped to a quarter of the compaction
     /// threshold. 0 = no cap.
     pub max_tool_output_tokens: u64,
+    /// `[context.tool_output]`: the same limit for single tools, by name
+    /// (`read_file`, or an MCP tool's own name such as `watch_list`).
+    pub tool_output: HashMap<String, u64>,
     /// Automatic (threshold/idle) compaction only runs if the part to be
     /// summarised is at least this large; smaller gains are not worth a
     /// summary request. /compact ignores it. Idle work also activates staged
@@ -660,7 +671,8 @@ impl Default for ContextConfig {
             warm_after_idle_compact: true,
             warm_on_start: true,
             compact_min_tokens: 4000,
-            max_tool_output_tokens: 12000,
+            max_tool_output_tokens: 4000,
+            tool_output: HashMap::new(),
             summary_max_tokens: 8192,
             summary_thinking: true,
             keep_thinking: "all".into(),

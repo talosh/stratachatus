@@ -96,6 +96,8 @@ pub enum AppEvent {
     },
     /// Periodic tick for schedules and skill updates.
     IdleTick,
+    /// Events gathered for a moment: send them now (`App::events_due`).
+    EventsDue,
     /// Bracketed paste from the terminal.
     Paste(String),
     /// Mouse wheel over the terminal: lines, negative = up (older).

@@ -215,6 +215,9 @@ impl ApiClient {
             let sent = std::time::Instant::now();
             let response = req.send().await.context("failed to connect to server")?;
             let status = response.status();
+            if let Some(n) = context_from_headers(response.headers()) {
+                let _ = tx.send(StreamEvent::ServerContext(n));
+            }
             let header = response
                 .headers()
                 .get(SEAMLESS_HEADER)
@@ -502,6 +505,21 @@ impl SseReader {
 /// background when the request carries this header, and sends the compacted form to the model; other servers ignore
 /// it. `CHATUS_SEAMLESS=0` leaves it out. Summary requests never carry it.
 pub const SEAMLESS_HEADER: &str = "X-Strata-Seamless";
+/// The server's context window, on every chat reply (strata): it changes
+/// with a restart, and chatus learns it from the next reply.
+pub const CONTEXT_HEADER: &str = "X-Strata-Context";
+
+/// The context window a reply's headers name.
+pub fn context_from_headers(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTEXT_HEADER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+}
 
 /// `[context] keep_thoughts`, told to the server with each opted-in request: it leaves out older thinking the same way.
 pub const KEEP_THOUGHTS_HEADER: &str = "X-Strata-Keep-Thoughts";
@@ -614,9 +632,59 @@ pub fn last_seamless() -> Option<String> {
     LAST_SEAMLESS.lock().unwrap().clone()
 }
 
+/// What a server says about itself, asked again while chatus runs: a
+/// restart may bring another context size or model on the same port.
+#[derive(Debug, Clone, Default)]
+pub struct Backend {
+    pub limit: Option<(u64, &'static str)>,
+    pub info: crate::api::context::ModelInfo,
+    pub slots: Option<u32>,
+}
+
+/// Look the server up (context window, model, slots, compaction) without
+/// forgetting anything first: what does not answer stays as it was.
+#[cfg(not(tarpaulin_include))]
+pub async fn lookup_backend(client: &ApiClient, model: &str) -> Backend {
+    let ((limit, info), slots, seamless) = tokio::join!(
+        client.context_limit(model),
+        client.total_slots(),
+        probe_seamless_answer(client)
+    );
+    // what /health says of compaction; nothing when it did not answer
+    if let Some(on) = seamless {
+        set_server_seamless(on);
+    }
+    Backend { limit, info, slots }
+}
+
+/// Whether the server's `/health` answers (2xx).
+pub async fn health_answers(client: &ApiClient) -> bool {
+    let root =
+        crate::api::context::server_root(client.server().url.trim_end_matches('/')).to_string();
+    client.get_json(&format!("{root}/health")).await.is_ok()
+}
+
+/// An error of a main request that may mean the server went away (a
+/// restart, another model on the same port): no connection, 502/503, or a
+/// stream that broke off.
+pub fn backend_gone(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("failed to connect")
+        || e.contains("api error 502")
+        || e.contains("api error 503")
+        || e.contains("connection")
+        || e.contains("error decoding response body")
+        || e.contains("stream ended")
+}
+
 /// Does the server at `url` (an OpenAI base URL) compact opted-in conversations in the background?
 #[cfg(not(tarpaulin_include))]
 pub async fn probe_seamless(client: &ApiClient) -> bool {
+    probe_seamless_answer(client).await.unwrap_or(false)
+}
+
+/// `probe_seamless`; None when /health does not answer.
+async fn probe_seamless_answer(client: &ApiClient) -> Option<bool> {
     let root =
         crate::api::context::server_root(client.server().url.trim_end_matches('/')).to_string();
     match client.get_json(&format!("{root}/health")).await {
@@ -631,9 +699,9 @@ pub async fn probe_seamless(client: &ApiClient) -> bool {
             SERVER_BASE.store(takes, std::sync::atomic::Ordering::Relaxed);
             let oversize = v.get("seamless_oversize").and_then(|w| w.as_bool()) == Some(true);
             SERVER_OVERSIZE.store(waits && oversize, std::sync::atomic::Ordering::Relaxed);
-            on
+            Some(on)
         }
-        Err(_) => false,
+        Err(_) => None,
     }
 }
 
@@ -697,6 +765,8 @@ pub enum StreamEvent {
     Accepted,
     /// A keep-alive comment: the server is there.
     Beat,
+    /// The server's context window (`X-Strata-Context`), before the reply.
+    ServerContext(u64),
     Done,
 }
 

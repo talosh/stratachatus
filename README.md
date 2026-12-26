@@ -290,9 +290,24 @@ deferred = ["subagent", "research"]
 defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": true
 subagents = "auto"    # "on", "off"; auto: off on a server that runs one request at a time
 delegate_background = true  # Claude Code / Codex tasks (agents-mcp) run in the background
+shell_cpus = ""       # CPU threads shell commands may use, as taskset writes them: "0-3,12-15" (empty: all)
+shell_nice = 0        # their nice value, 1-19 (0: as chatus)
 ```
 
-`/tools` lists everything, what is deferred, and the token cost.
+`/tools` lists everything and what is deferred. It also shows what stands in
+front of every request: the system messages, the tool definitions, and each
+MCP server's tools in tokens. That part is cached, but the server reads it
+again after a restart or for a new chat, and a change to it in the middle of a
+chat makes it read the whole conversation again. So a change to the tool list
+(`alwaysLoadTools`, `defer_mcp`) takes effect when chatus starts.
+
+**Shell commands and a local model.** An engine that does part of its work on
+the CPU slows down when the agent's scripts take every core: on 26 Dec 2026
+eleven Python jobs took replies from 27 to 4–11 tokens a second. `shell_cpus`
+keeps `shell` commands (in the background too, and all they start) on the CPU
+threads named; `shell_nice` gives them a lower weight. With `shell_cpus` set,
+the shell tool's description tells the model how many workers to start, and
+`OMP_NUM_THREADS` and its kin are set to that number.
 
 ### MCP Servers
 
@@ -575,6 +590,15 @@ memory is saved with it, so `chatus -c` keeps sending it. A checkpoint is
 used only when the messages it stands for are still the ones the chat sent:
 each checkpoint keeps their signature. With no such checkpoint, the whole
 chat goes out once, and chatus says that this can take hours.
+
+**Another context size or model on the same port.** strata names its context
+window on every reply (`X-Strata-Context`). A new value is taken at once, for
+the next threshold check already, and the model's name and thinking levels
+are looked up again. The running turn goes on. With a server that does not
+send the header, chatus looks it up again once its `/health` answers after a
+request that found no server (or a 502/503), and when the periodic health
+check sees it come back. Nothing known is forgotten while a lookup runs: until
+it answers, the old size stands, not `compact_at_tokens`.
 
 `last heard 8s ago` appears when the server has been quiet for 3 s. When
 the request is over, the line says where its time went:
@@ -1039,10 +1063,30 @@ whatever name it is sent.
 
 ### Large tool outputs
 
-A tool output larger than `[context] max_tool_output_tokens` (default 12000,
-and at most a quarter of the compaction threshold) keeps its head and tail in the
-conversation; the full output is saved to `~/.cache/chatus/tool-output/`
-(newest 200 kept) and the model is told how to read the rest with `sed`/`grep`.
+A tool output larger than `[context] max_tool_output_tokens` (default 4000,
+and at most a quarter of the compaction threshold) is cut before it is first
+sent. It is never shortened after that: the server would have to read
+everything behind it again. The full output is saved to
+`~/.cache/chatus/tool-output/` (newest 200 kept), and the model is told how to
+read the rest.
+
+- Tool output is counted at 3 bytes a token at most (digits at 1 each). It is
+  mostly JSON and numbers, which the tokenizer splits finer than prose.
+- A JSON output loses whole entries of its longest list, not parts of them:
+  the first entries and the last stay, a string in their place says which were
+  left out, the rest stays as the server wrote it, and the note gives a `jq`
+  command for the others.
+- Other output keeps its first and last lines.
+- Single tools can have their own limit, by name, or by an MCP tool's own name:
+
+```toml
+[context.tool_output]
+watch_list = 2000
+read_file = 8000
+```
+
+The better fix is in the MCP server: a short form of its answers (only what is
+active, a `limit`, chosen fields).
 
 ### Web tools
 
@@ -1143,6 +1187,11 @@ instruction from you:
   the event read at once, so a long reply does not make it wait. A tool that
   runs, such as an order being placed, is never stopped, and a stopped reply
   happens at most once in 30 seconds;
+- a tool that only waits (a shell command that only sleeps) is ended at once
+  by an event at `interrupt` severity, with the result "ended early: an event
+  is waiting". Tools that do work are never stopped;
+- events that come together go out together: an idle chat waits until none has
+  come for 0.3 s (at most 1 s after the first), so a burst costs one request;
 - the first reply to an event thinks at most `react_thinking` tokens (1500 by
   default): react fast, and think more only when acting;
 - Ctrl+C on continuous operation or `/schedule pause` holds events too: they

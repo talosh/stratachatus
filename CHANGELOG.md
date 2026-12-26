@@ -17,6 +17,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.81] - 2026-12-26
+
+The goal: an agent that never stops for the server, and reacts quickly to events. Figures are from the
+trading chat of 26 Dec 2026, 02:47–05:00 UTC (119 requests).
+
+### Fixed
+
+- A running chatus follows the server's context size and model. Before, they were looked up only at the
+  start and on `/model` or `/server`. At 147,456 tokens, the last resort started a summary of its own
+  at 135,291, while the 196,608-token server compacts at 118,784 and lets the prompt grow to 178,913.
+  - strata names its window on every reply (`X-Strata-Context`, `StreamEvent::ServerContext`). A new
+    value is taken at once, for the next threshold check already, and the model's name and thinking
+    levels are looked up again. The running turn goes on (`change_context_backend` is not used).
+  - After a main request that found no server, got a 502/503 or broke off, `/health` is asked every
+    2 s, for up to 30 minutes, and the server is looked up again once it answers. The periodic
+    health check does the same when it sees the server come back.
+  - A lookup forgets nothing while it runs, and one that got no answer changes nothing. Before, the
+    window was unknown meanwhile, the threshold fell back to `compact_at_tokens` (92,000), and the
+    seamless flags read as off.
+
+### Changed
+
+- Shorter tool results. 411 results held 1.19M characters, and the 17 over 12,000 characters each held
+  39 % of that. A result of 34,000 characters was 12–18 s of reading before the first word.
+  - `max_tool_output_tokens` is now 4,000 (was 12,000). Before, it never applied: the estimate allowed
+    about 42,000 characters, and the largest result had 38,633.
+  - `[context.tool_output]` gives single tools their own limit, by name or by an MCP tool's own name
+    (`watch_list = 2000`).
+  - Tool output is counted at 3 bytes a token at most (`compact::tool_char_budget`).
+  - A JSON output loses whole entries of its longest list (`compact::cap_json_list`). The first
+    entries and the last stay, a string in their place says which were left out, the rest keeps the
+    server's own order and formatting, and the note gives a `jq` command for the entries left out.
+  - A result is still cut once, before it is first sent, and never shortened after.
+- `/tools` shows what stands in front of every request in tokens: the system messages, the tool
+  definitions, and each MCP server's tools. Measured on 26 Dec: the three exchange servers' tools are
+  about 22,900 tokens (RevolutX 32 tools ≈6,700, Kraken 38 ≈8,050, Coinbase 38 ≈8,130).
+- Events that come together go out together: an idle chat waits until none has come for 0.3 s, at
+  most 1 s after the first (`AppEvent::EventsDue`).
+- A tool that only waits (a shell command of `sleep`, `echo`, `date`) is ended at once by an event at
+  `interrupt` severity, with the result "ended early: an event is waiting". Tools that do work are
+  never stopped.
+
+### Added
+
+- `[tools] shell_cpus` and `shell_nice`, off by default. `shell` commands (in the background too,
+  and all they start) run on the CPU threads named and at the nice value given. That leaves the CPU
+  to a local engine: on 26 Dec, eleven Python jobs took replies from 27 to 4–11 tokens a second. With
+  `shell_cpus` set, the shell tool's description tells the model how many workers to start, and
+  `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` and `NUMEXPR_MAX_THREADS` are set to
+  that number when not set already.
+
 ## [0.5.80] - 2026-12-26
 
 ### Fixed

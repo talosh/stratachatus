@@ -405,6 +405,64 @@ impl App {
 }
 
 impl App {
+    /// What stands in front of every request, by part: the system messages,
+    /// each MCP server's tools, the rest. Lines for /tools.
+    pub(crate) fn tools_size_report(&self, deferred: &[String]) -> Vec<String> {
+        use crate::api::context::short;
+        use crate::compact::est_text_tokens;
+        let size = |d: &ToolDefinition| serde_json::to_string(d).map_or(0, |j| est_text_tokens(&j));
+        let mut per: std::collections::BTreeMap<&str, (usize, usize, u64)> = Default::default();
+        for d in &self.mcp_tool_defs {
+            let server = self
+                .mcp_tool_map
+                .get(&d.function.name)
+                .map_or("?", |(s, _)| s.as_str());
+            let e = per.entry(server).or_default();
+            e.0 += 1;
+            if deferred.contains(&d.function.name) {
+                e.1 += 1;
+            } else {
+                e.2 += size(d);
+            }
+        }
+        let mut lines = Vec::new();
+        for (server, (n, held, tokens)) in &per {
+            lines.push(if held == n {
+                format!("  MCP {server}: {n} tools, deferred (by name only)")
+            } else {
+                format!(
+                    "  MCP {server}: {n} tools, ≈{} tokens in every request{}",
+                    short(*tokens),
+                    if *held > 0 {
+                        format!(" ({held} deferred)")
+                    } else {
+                        String::new()
+                    }
+                )
+            });
+        }
+        let tools: u64 = self.all_tool_definitions().iter().map(size).sum();
+        let system: u64 = self
+            .conversation
+            .iter()
+            .take_while(|m| m.role == "system")
+            .map(crate::compact::est_tokens)
+            .sum();
+        let mut out = vec![format!(
+            "In front of every request: ≈{} tokens (system messages ≈{}, tool definitions ≈{}). \
+             The server keeps it cached, but reads it again after a restart or for a new chat; \
+             a change to it mid-chat makes it read the whole conversation again.",
+            short(tools + system),
+            short(system),
+            short(tools)
+        )];
+        if !lines.is_empty() {
+            out.push("Tool definitions by MCP server:".into());
+            out.extend(lines);
+        }
+        out
+    }
+
     /// Register a connected MCP server (or report its failure). `late`: the
     /// first request has already gone out, so the tool list changes.
     pub async fn handle_mcp_event(&mut self, ev: crate::event::AppEvent, late: bool) {
