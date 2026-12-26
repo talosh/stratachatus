@@ -17,6 +17,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.82] - 2026-12-26
+
+### Fixed
+
+- The CPU limits reach local (stdio) MCP servers and all they start: Claude Code and Codex through
+  agents-mcp, and the scripts those run. Before, `shell_cpus` and `shell_nice` held only for the
+  `shell` tool, and two Codex scripts ran at normal priority on all 24 CPU threads. The thread counts
+  (`OMP_NUM_THREADS` and its kin) are set for them too; a server's own `env` in mcp.json wins.
+
+### Added
+
+- `[tools] mcp_nice`: a nice value of their own for these servers and what they start. Unset, they
+  get `shell_nice`. The line at the start of chatus names both.
+
+### Documentation
+
+- A nice value does not hold these programs back against an engine that systemd runs as a service: it
+  only counts within one control group. `shell_cpus` is what keeps CPU threads free for the engine.
+
 ## [0.5.81] - 2026-12-26
 
 The goal: an agent that never stops for the server, and reacts quickly to events. Figures are from the

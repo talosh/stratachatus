@@ -241,8 +241,18 @@ impl Drop for StdioTransport {
 }
 
 impl StdioTransport {
-    /// Start the server process. stderr goes to `log` (appended).
+    /// Start the server process. stderr goes to `log` (appended). It and all
+    /// it starts run within `[tools] shell_cpus` and `mcp_nice`: a script that
+    /// Codex runs takes the engine's CPUs as well as one of our own.
     pub fn spawn(entry: &McpServerEntry, log: Option<&Path>) -> Result<Self> {
+        Self::spawn_within(entry, log, crate::tools::shell::mcp_limits())
+    }
+
+    fn spawn_within(
+        entry: &McpServerEntry,
+        log: Option<&Path>,
+        limits: Option<crate::tools::shell::Limits>,
+    ) -> Result<Self> {
         let cmd = entry.command.as_deref().context("no command")?;
         let open_log = || -> Option<std::fs::File> {
             let p = log?;
@@ -258,6 +268,9 @@ impl StdioTransport {
             None => std::process::Stdio::null(),
         };
         let mut command = Command::new(cmd);
+        if let Some(l) = &limits {
+            l.apply(&mut command); // before the entry's own environment
+        }
         command
             .args(entry.args.clone().unwrap_or_default())
             .envs(&entry.env)
@@ -351,6 +364,41 @@ done
             timeout: Some(5000),
             ..Default::default()
         }
+    }
+
+    /// As agents-mcp starts codex: a session of its own, and a script in it.
+    #[tokio::test]
+    async fn a_server_and_what_it_starts_keep_to_the_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let script = format!(
+            "setsid sh -c 'sh -c \"grep Cpus_allowed_list /proc/self/status; nice; \
+             echo \\$OMP_NUM_THREADS \\$MKL_NUM_THREADS\"' > {0}.tmp; mv {0}.tmp {0}; cat",
+            out.display()
+        );
+        let entry = McpServerEntry {
+            command: Some("sh".into()),
+            args: Some(vec!["-c".into(), script]),
+            env: [("MKL_NUM_THREADS".to_string(), "3".to_string())].into(),
+            ..Default::default()
+        };
+        let limits = crate::tools::shell::Limits {
+            cpus: vec![0],
+            nice: 8,
+        };
+        let _server = StdioTransport::spawn_within(&entry, None, Some(limits)).unwrap();
+        for _ in 0..200 {
+            if out.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let text = std::fs::read_to_string(&out).unwrap();
+        // the entry's own environment wins
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            ["Cpus_allowed_list:\t0", "8", "1 3"]
+        );
     }
 
     #[tokio::test]

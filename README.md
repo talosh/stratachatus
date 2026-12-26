@@ -290,8 +290,9 @@ deferred = ["subagent", "research"]
 defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": true
 subagents = "auto"    # "on", "off"; auto: off on a server that runs one request at a time
 delegate_background = true  # Claude Code / Codex tasks (agents-mcp) run in the background
-shell_cpus = ""       # CPU threads shell commands may use, as taskset writes them: "0-3,12-15" (empty: all)
-shell_nice = 0        # their nice value, 1-19 (0: as chatus)
+shell_cpus = ""       # CPU threads for shell commands and local MCP servers, as taskset writes them: "0-3,12-15" (empty: all)
+shell_nice = 0        # nice value of shell commands, 1-19 (0: as chatus)
+# mcp_nice = 8        # nice value of local MCP servers and what they start (unset: as shell_nice)
 ```
 
 `/tools` lists everything and what is deferred. It also shows what stands in
@@ -305,9 +306,19 @@ chat makes it read the whole conversation again. So a change to the tool list
 the CPU slows down when the agent's scripts take every core: on 26 Dec 2026
 eleven Python jobs took replies from 27 to 4–11 tokens a second. `shell_cpus`
 keeps `shell` commands (in the background too, and all they start) on the CPU
-threads named; `shell_nice` gives them a lower weight. With `shell_cpus` set,
-the shell tool's description tells the model how many workers to start, and
-`OMP_NUM_THREADS` and its kin are set to that number.
+threads named. With it set, the shell tool's description tells the model how
+many workers to start, and `OMP_NUM_THREADS` and its kin are set to that
+number.
+
+Local (stdio) MCP servers get the same CPU threads, and so does all they
+start: Claude Code and Codex through agents-mcp, and the scripts those run.
+`mcp_nice` is their own nice value, so that a delegated job gives way to the
+chat's own commands. MCP servers reached over HTTP are not affected.
+
+The nice values only count among programs of one login session. An engine
+that systemd runs as a service is in another control group, and shares a CPU
+equally with them whatever their nice value: `shell_cpus` is what keeps the
+other CPU threads free for it.
 
 ### MCP Servers
 

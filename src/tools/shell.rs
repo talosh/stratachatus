@@ -26,6 +26,11 @@ pub struct ShellTool;
 /// the engine of a local server does part of its work on the CPU, and a
 /// dozen busy scripts of the agent took its replies from 27 to 4-11 tokens a
 /// second. Children inherit both.
+///
+/// The CPU list is what keeps them away from the engine. The nice value only
+/// counts among programs of the same cgroup: an engine that systemd runs
+/// (system.slice) and a chatus in a terminal (user.slice) share a CPU equally
+/// whatever it is.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Limits {
     pub cpus: Vec<usize>,
@@ -33,6 +38,51 @@ pub struct Limits {
 }
 
 static LIMITS: std::sync::RwLock<Option<Limits>> = std::sync::RwLock::new(None);
+/// The same for stdio MCP servers and all they start (Claude Code and Codex
+/// through agents-mcp, and the scripts those run).
+static MCP_LIMITS: std::sync::RwLock<Option<Limits>> = std::sync::RwLock::new(None);
+
+impl Limits {
+    /// Start `cmd` within the limits. Sets environment variables too: call it
+    /// before setting any that must win.
+    pub fn apply(&self, cmd: &mut tokio::process::Command) {
+        let nice = self.nice;
+        let cpuset = (!self.cpus.is_empty()).then(|| {
+            // Worker pools of numeric libraries size themselves by these, not
+            // by the CPUs allowed.
+            for var in [
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_MAX_THREADS",
+            ] {
+                if std::env::var_os(var).is_none() {
+                    cmd.env(var, self.cpus.len().to_string());
+                }
+            }
+            // SAFETY: a zeroed cpu_set_t is the empty set; CPU_SET stays in it
+            // (parse_cpus: below 1024).
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            for &c in &self.cpus {
+                unsafe { libc::CPU_SET(c, &mut set) };
+            }
+            set
+        });
+        // SAFETY: setpriority and sched_setaffinity are system calls, safe
+        // between fork and exec; nothing is allocated.
+        unsafe {
+            cmd.pre_exec(move || {
+                if nice > 0 {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                }
+                if let Some(set) = &cpuset {
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set);
+                }
+                Ok(())
+            });
+        }
+    }
+}
 
 /// "0-3,12-15" -> [0, 1, 2, 3, 12, 13, 14, 15].
 pub fn parse_cpus(list: &str) -> Result<Vec<usize>, String> {
@@ -54,23 +104,58 @@ pub fn parse_cpus(list: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
-/// Set the limits from the config (at startup). An error leaves none.
-pub fn set_limits(cpus: &str, nice: i32) -> Result<(), String> {
-    let cpus = parse_cpus(cpus);
-    let limits = match &cpus {
-        Ok(c) if c.is_empty() && nice == 0 => None,
-        Ok(c) => Some(Limits {
-            cpus: c.clone(),
+/// The limits of (shell commands, stdio MCP servers). `mcp_nice` None: as the
+/// shell.
+fn make_limits(
+    cpus: &str,
+    nice: i32,
+    mcp_nice: Option<i32>,
+) -> Result<(Option<Limits>, Option<Limits>), String> {
+    let cpus = parse_cpus(cpus)?;
+    let of = |nice: i32| {
+        (!cpus.is_empty() || nice > 0).then(|| Limits {
+            cpus: cpus.clone(),
             nice: nice.clamp(0, 19),
-        }),
-        Err(_) => None,
+        })
     };
-    *LIMITS.write().unwrap() = limits;
-    cpus.map(|_| ())
+    Ok((of(nice), of(mcp_nice.unwrap_or(nice))))
+}
+
+/// Set the limits from the config (at startup, before MCP servers start). An
+/// error leaves none.
+pub fn set_limits(cpus: &str, nice: i32, mcp_nice: Option<i32>) -> Result<(), String> {
+    let made = make_limits(cpus, nice, mcp_nice);
+    let (shell, mcp) = made.clone().unwrap_or_default();
+    *LIMITS.write().unwrap() = shell;
+    *MCP_LIMITS.write().unwrap() = mcp;
+    made.map(|_| ())
 }
 
 pub fn limits() -> Option<Limits> {
     LIMITS.read().unwrap().clone()
+}
+
+pub fn mcp_limits() -> Option<Limits> {
+    MCP_LIMITS.read().unwrap().clone()
+}
+
+/// The limits in force, for the user.
+pub fn limits_report() -> Option<String> {
+    let (shell, mcp) = (limits(), mcp_limits());
+    let cpus = &shell.as_ref().or(mcp.as_ref())?.cpus;
+    let threads = if cpus.is_empty() {
+        "all CPU threads".to_string()
+    } else {
+        let list: Vec<String> = cpus.iter().map(usize::to_string).collect();
+        format!("CPU threads {}", list.join(","))
+    };
+    let nice = |l: &Option<Limits>| l.as_ref().map_or(0, |l| l.nice);
+    Some(format!(
+        "On {threads} ([tools] shell_cpus): shell commands at nice {}, local MCP servers and \
+         what they start (Claude Code, Codex) at nice {}.",
+        nice(&shell),
+        nice(&mcp)
+    ))
 }
 
 /// What the model is told of them, in the tool's description: it starts as
@@ -290,40 +375,15 @@ pub async fn run_with(
         .env("npm_config_yes", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
-    // Within the limits: worker pools of numeric libraries size themselves
-    // by these, not by the CPUs allowed.
-    let nice = limits.as_ref().map_or(0, |l| l.nice);
-    let cpuset = limits.as_ref().filter(|l| !l.cpus.is_empty()).map(|l| {
-        for var in [
-            "OMP_NUM_THREADS",
-            "OPENBLAS_NUM_THREADS",
-            "MKL_NUM_THREADS",
-            "NUMEXPR_MAX_THREADS",
-        ] {
-            if std::env::var_os(var).is_none() {
-                cmd.env(var, l.cpus.len().to_string());
-            }
-        }
-        // SAFETY: a zeroed cpu_set_t is the empty set; CPU_SET stays in it.
-        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        for &c in &l.cpus {
-            unsafe { libc::CPU_SET(c, &mut set) };
-        }
-        set
-    });
+    if let Some(l) = &limits {
+        l.apply(&mut cmd);
+    }
     // Its own session: everything it starts can be killed together, and a
     // password prompt cannot take over our terminal.
-    // SAFETY: setsid, setpriority and sched_setaffinity are system calls,
-    // safe between fork and exec; nothing is allocated.
+    // SAFETY: setsid is async-signal-safe.
     unsafe {
-        cmd.pre_exec(move || {
+        cmd.pre_exec(|| {
             libc::setsid();
-            if nice > 0 {
-                libc::setpriority(libc::PRIO_PROCESS, 0, nice);
-            }
-            if let Some(set) = &cpuset {
-                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set);
-            }
             Ok(())
         });
     }
@@ -576,6 +636,18 @@ mod tests {
                 && note.contains("-j 4")
                 && note.contains("low priority")
         );
+    }
+
+    #[test]
+    fn mcp_servers_get_the_same_cpus_and_their_own_nice() {
+        let (shell, mcp) = make_limits("8-9", 5, None).unwrap();
+        assert_eq!(shell, mcp, "unset: as the shell");
+        let (shell, mcp) = make_limits("8-9", 5, Some(8)).unwrap();
+        assert_eq!(shell.unwrap().nice, 5);
+        let mcp = mcp.unwrap();
+        assert_eq!((mcp.cpus, mcp.nice), (vec![8, 9], 8));
+        assert_eq!(make_limits("", 0, None).unwrap(), (None, None));
+        assert!(make_limits("x", 5, Some(8)).is_err());
     }
 
     #[tokio::test]

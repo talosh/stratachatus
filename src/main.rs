@@ -206,19 +206,19 @@ async fn main() -> Result<()> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
 
     // before the tools are listed: the shell tool's description names them
-    let shell_limits =
-        crate::tools::shell::set_limits(&config.tools.shell_cpus, config.tools.shell_nice);
+    // and before MCP servers start: they run within them too
+    let shell_limits = crate::tools::shell::set_limits(
+        &config.tools.shell_cpus,
+        config.tools.shell_nice,
+        config.tools.mcp_nice,
+    );
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
-    match (shell_limits, crate::tools::shell::limits()) {
-        (Err(e), _) => app.messages.push(app::ChatEntry::System(format!(
-            "[tools] {e}: shell commands run without limits."
-        ))),
-        (Ok(()), Some(l)) => app.messages.push(app::ChatEntry::System(format!(
-            "Shell commands run on CPU threads {} at nice {} ([tools] shell_cpus, shell_nice).",
-            app.config.tools.shell_cpus.trim(),
-            l.nice
-        ))),
-        (Ok(()), None) => {}
+    if let Err(e) = shell_limits {
+        app.messages.push(app::ChatEntry::System(format!(
+            "[tools] {e}: shell commands and MCP servers run without limits."
+        )));
+    } else if let Some(text) = crate::tools::shell::limits_report() {
+        app.messages.push(app::ChatEntry::System(text));
     }
     app.chat_store = chat_store;
     if app.config.history.log {

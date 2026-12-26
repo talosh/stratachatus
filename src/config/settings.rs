@@ -341,12 +341,17 @@ pub struct ToolsConfig {
     /// calls them directly, as if through bg_run: the chat goes on and the
     /// result starts a turn of its own.
     pub delegate_background: bool,
-    /// CPU threads `shell` commands (and all they start, in the background
-    /// too) may run on, as taskset writes them: "0-3,12-15". Empty: all.
+    /// CPU threads `shell` commands and stdio MCP servers may run on, with
+    /// all they start (background commands; Claude Code, Codex and their
+    /// scripts), as taskset writes them: "0-3,12-15". Empty: all.
     pub shell_cpus: String,
-    /// Their nice value (1-19: lower weight than the engine's threads). 0:
-    /// as chatus itself.
+    /// Nice value of `shell` commands, 1-19. 0: as chatus itself. It counts
+    /// among programs of the same cgroup, so not against an engine that runs
+    /// as a system service: `shell_cpus` is for that.
     pub shell_nice: i32,
+    /// Nice value of stdio MCP servers and all they start. Unset: as
+    /// `shell_nice`.
+    pub mcp_nice: Option<i32>,
 }
 
 impl Default for ToolsConfig {
@@ -360,6 +365,7 @@ impl Default for ToolsConfig {
             delegate_background: true,
             shell_cpus: String::new(),
             shell_nice: 0,
+            mcp_nice: None,
         }
     }
 }
