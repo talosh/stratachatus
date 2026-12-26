@@ -521,7 +521,8 @@ chatus still keeps the whole chat. A base is used only while the K messages
 it stands for are unchanged, checked by a signature of each message that
 leaves thinking out. These cases fall back to the whole chat once:
 
-- the server no longer holds the base: it answers 409 `strata_base_unknown`;
+- the server no longer holds the base: it answers 409 `strata_base_unknown`
+  (unless a checkpoint can stand in, see below);
 - the reply does not show the base was taken: no `base=` and no
   `job=waiting`.
 
@@ -560,8 +561,20 @@ newest by default):
   followed it come too, which is exactly what the server's model was reading;
 - the old chat is saved as it was.
 
-Nothing switches over by itself. A memory can come out short, so starting
-from one is your choice.
+`/checkpoint start` is never automatic: a memory can come out short, so
+starting a new chat from one is your choice.
+
+**A new or restarted server.** A server that does not hold the chat's
+compaction (another model, a restart that lost its records) would get the
+whole chat and summarise it from the start: on 26 Dec 2026 that was 9,800
+messages and 4.9M tokens, about three hours of engine time. Instead, chatus
+sends the newest checkpoint of this very chat in place of the messages it
+stands for, followed by the rest. That is the same thing the old server's
+model was reading. The chat itself is not changed, and the carried-over
+memory is saved with it, so `chatus -c` keeps sending it. A checkpoint is
+used only when the messages it stands for are still the ones the chat sent:
+each checkpoint keeps their signature. With no such checkpoint, the whole
+chat goes out once, and chatus says that this can take hours.
 
 `last heard 8s ago` appears when the server has been quiet for 3 s. When
 the request is over, the line says where its time went:

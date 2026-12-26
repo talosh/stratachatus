@@ -50,6 +50,12 @@ impl App {
             return;
         };
         self.checkpoint_key = Some(base.key.clone());
+        let mark = (
+            base.k,
+            base.prefix(),
+            self.wire_cache
+                .conversation_index(base.k, &self.conversation),
+        );
         let client = ApiClient::new(self.api_client.server().clone());
         let records = self.config.seamless.records_file.clone();
         let keep = self.config.seamless.keep_checkpoints;
@@ -57,7 +63,7 @@ impl App {
         let tx = self.event_tx.clone();
         rt.spawn(async move {
             let key = base.key.clone();
-            let outcome = fetch_and_save(&client, &key, &records, dir, keep, chat).await;
+            let outcome = fetch_and_save(&client, &key, &records, dir, keep, chat, mark).await;
             let _ = tx.send(AppEvent::Checkpoint { key, outcome });
         });
     }
@@ -186,10 +192,14 @@ impl App {
         }
         // The messages that followed it, while the server's newest
         // compaction of this very chat is this one: its view exactly.
-        let tail: Vec<crate::api::types::Message> = match self.wire_cache.base() {
-            Some(b) if b.key == cp.key && b.k <= self.conversation.len() => {
-                self.conversation[b.k..].to_vec()
+        let from = match self.wire_cache.base() {
+            Some(b) if b.key == cp.key => {
+                self.wire_cache.conversation_index(b.k, &self.conversation)
             }
+            _ => None,
+        };
+        let tail: Vec<crate::api::types::Message> = match from {
+            Some(f) if f <= self.conversation.len() => self.conversation[f..].to_vec(),
             _ => Vec::new(),
         };
         self.handle_checkpoint_clear();
@@ -214,6 +224,74 @@ impl App {
     fn handle_checkpoint_clear(&mut self) {
         self.handle_slash_command("/clear");
     }
+
+    /// Whether a request should stop when the server has lost its base, so
+    /// that [`Self::carry_over`] can put a checkpoint in its place (once a
+    /// base).
+    pub(crate) fn may_carry_over(&self) -> bool {
+        self.config.seamless.checkpoints
+            && self.chat_store.is_some()
+            && self
+                .wire_cache
+                .base()
+                .is_some_and(|b| self.carry_tried.as_deref() != Some(b.key.as_str()))
+    }
+
+    /// The server does not hold the compaction this chat's requests build on
+    /// (a new or restarted server, another model): instead of the whole
+    /// history, which it would summarise from the start (4.9M tokens, about
+    /// three hours, on 26 Dec 2026), send the newest checkpoint that stands
+    /// for the start of this very conversation, and what followed it. The
+    /// chat itself is not changed. Whether one was found.
+    pub(crate) fn carry_over(&mut self) -> bool {
+        let lost = self.wire_cache.base();
+        self.carry_tried = lost.as_ref().map(|b| b.key.clone());
+        let Some(dir) = self.checkpoint_dir() else {
+            return false;
+        };
+        let ids = self.conversation.ids().to_vec();
+        let wire = self.wire_cache.build(&ids, &self.conversation);
+        let len = self.conversation.len();
+        let picked = checkpoint::list(&dir).into_iter().find_map(|(_, cp)| {
+            let from = match (cp.prefix, cp.from) {
+                (Some(p), Some(f))
+                    if crate::api::wire::WireCache::prefix_of(&wire, cp.k) == Some(p) =>
+                {
+                    Some(f)
+                }
+                // saved before checkpoints were marked: the lost base itself
+                _ => lost
+                    .as_ref()
+                    .filter(|b| {
+                        b.key == cp.key
+                            && b.k == cp.k
+                            && crate::api::wire::WireCache::prefix_of(&wire, b.k)
+                                == Some(b.prefix())
+                    })
+                    .and_then(|b| self.wire_cache.conversation_index(b.k, &self.conversation)),
+            }?;
+            let memory = cp.messages();
+            (!memory.is_empty() && from >= 1 && from <= len).then_some((cp, from, memory))
+        });
+        let Some((cp, from, memory)) = picked else {
+            return false;
+        };
+        self.wire_cache.carry(crate::api::wire::SavedCarry {
+            key: cp.key.clone(),
+            from,
+            memory,
+        });
+        self.context_revision += 1;
+        self.messages.push(ChatEntry::System(format!(
+            "The server does not hold this chat's compaction (a new or restarted server). \
+             Sending checkpoint {} in its place, with the {} messages after it, instead of the \
+             whole history ({len} messages) for it to summarise from the start. The chat here \
+             is unchanged.",
+            cp.line(),
+            len - from
+        )));
+        true
+    }
 }
 
 /// Fetch the record of compaction `key` (the server, else its records file)
@@ -225,6 +303,7 @@ async fn fetch_and_save(
     dir: PathBuf,
     keep: usize,
     chat: Option<String>,
+    (k, prefix, from): (usize, u64, Option<usize>),
 ) -> Outcome {
     if checkpoint::saved(&dir, key) {
         return Outcome::Already;
@@ -267,9 +346,14 @@ async fn fetch_and_save(
             Outcome::Failed(why)
         };
     };
-    let Some(cp) = Checkpoint::from_record(record, chat) else {
+    let Some(mut cp) = Checkpoint::from_record(record, chat) else {
         return Outcome::Failed("the record has no key, k or messages".into());
     };
+    // what the record's `k` messages were as this chat sent them
+    if cp.k == k {
+        cp.prefix = Some(prefix);
+        cp.from = from;
+    }
     let saved = tokio::task::spawn_blocking(move || {
         let r = checkpoint::save(&dir, &cp, keep);
         let lost = checkpoint::list(&dir)
@@ -402,6 +486,7 @@ mod tests {
             dir.clone(),
             5,
             None,
+            (40, 7, Some(40)),
         )
         .await;
         assert!(
@@ -415,12 +500,128 @@ mod tests {
             dir.clone(),
             5,
             None,
+            (40, 7, Some(40)),
         )
         .await;
         assert!(matches!(again, Outcome::Already));
         let other = "c".repeat(64);
-        let missing =
-            fetch_and_save(&client, &other, records.to_str().unwrap(), dir, 5, None).await;
+        let missing = fetch_and_save(
+            &client,
+            &other,
+            records.to_str().unwrap(),
+            dir,
+            5,
+            None,
+            (40, 7, None),
+        )
+        .await;
         assert!(matches!(missing, Outcome::Failed(_)));
+    }
+
+    /// A chat the server compacted (all but the last `tail` messages), with a
+    /// checkpoint of that compaction saved the way `maybe_checkpoint` saves
+    /// it (`marked`) or as 0.5.79 did.
+    fn compacted_chat(d: &std::path::Path, tail: usize, marked: bool) -> (App, usize) {
+        let mut a = app_in(d);
+        for i in 0..10 {
+            a.conversation
+                .push(msg(["user", "assistant"][i % 2], &format!("m{i}")));
+        }
+        let k = a.conversation.len() - tail;
+        let ids = a.conversation.ids().to_vec();
+        let wire = a.wire_cache.build(&ids, &a.conversation);
+        wire.learn(
+            "u",
+            &format!("compacted; replaced={k}; prompt=9; base={KEY}"),
+        );
+        let mut cp = Checkpoint::from_record(record(k), None).unwrap();
+        if marked {
+            let b = a.wire_cache.base().unwrap();
+            cp.prefix = Some(b.prefix());
+            cp.from = a.wire_cache.conversation_index(b.k, &a.conversation);
+        }
+        checkpoint::save(&a.checkpoint_dir().unwrap(), &cp, 10).unwrap();
+        (a, k)
+    }
+
+    fn sent_texts(a: &mut App) -> Vec<String> {
+        a.conversation_request(None)
+            .wire
+            .unwrap()
+            .messages
+            .iter()
+            .map(|w| {
+                let v: serde_json::Value = serde_json::from_str(w).unwrap();
+                v["content"].as_str().unwrap_or("").to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_compaction_gets_the_checkpoint_not_the_whole_chat() {
+        for marked in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let (mut a, k) = compacted_chat(d.path(), 3, marked);
+            let before: Vec<_> = a.conversation.iter().cloned().collect();
+            assert!(a.conversation_request(None).wire.unwrap().carry_on_lost);
+            a.handle_stream_failed(crate::api::wire::CARRY_OVER.into());
+            let carried = a.wire_cache.carried().expect("carried over").clone();
+            assert_eq!(carried.from, k);
+            assert!(a.wire_cache.base().is_none());
+            let texts = sent_texts(&mut a);
+            let head = usize::from(a.conversation[0].role == "system");
+            assert_eq!(
+                texts[head..],
+                ["Working memory:\n## Facts\n- x", "m7", "m8", "m9"],
+                "marked: {marked}"
+            );
+            let after: Vec<_> = a.conversation.iter().cloned().collect();
+            assert_eq!(before.len(), after.len(), "the chat itself is not changed");
+            assert!(a.messages.iter().any(
+                |m| matches!(m, ChatEntry::System(s) if s.contains("instead of the whole history"))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_checkpoint_the_whole_chat_goes_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = app_in(d.path());
+        for i in 0..6 {
+            a.conversation
+                .push(msg(["user", "assistant"][i % 2], &format!("m{i}")));
+        }
+        let ids = a.conversation.ids().to_vec();
+        let wire = a.wire_cache.build(&ids, &a.conversation);
+        wire.learn("u", &format!("compacted; replaced=4; prompt=9; base={KEY}"));
+        a.handle_stream_failed(crate::api::wire::CARRY_OVER.into());
+        assert!(a.wire_cache.carried().is_none());
+        assert!(!a.may_carry_over(), "not asked again for this base");
+        assert!(a.messages.iter().any(
+            |m| matches!(m, ChatEntry::System(s) if s.contains("no checkpoint of this chat"))
+        ));
+    }
+
+    #[test]
+    fn a_checkpoint_of_other_messages_is_not_carried_over() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut a, _) = compacted_chat(d.path(), 3, true);
+        // another conversation under the same base key: its prefix differs
+        let n = a.conversation.len();
+        a.conversation.truncate(1);
+        for i in 0..n - 1 {
+            a.conversation
+                .push(msg(["user", "assistant"][i % 2], &format!("other {i}")));
+        }
+        assert!(!a.carry_over());
+        // nor one saved before checkpoints were marked
+        let d = tempfile::tempdir().unwrap();
+        let (mut a, _) = compacted_chat(d.path(), 3, false);
+        a.conversation.truncate(1);
+        for i in 0..n - 1 {
+            a.conversation
+                .push(msg(["user", "assistant"][i % 2], &format!("other {i}")));
+        }
+        assert!(!a.carry_over());
     }
 }

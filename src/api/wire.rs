@@ -47,7 +47,14 @@ pub struct Base {
 pub struct WireHistory {
     pub messages: Arc<[Wire]>,
     base: Arc<Mutex<Option<Base>>>,
+    /// When the server no longer holds the base: fail with [`CARRY_OVER`]
+    /// (the app carries a checkpoint over) instead of sending the whole.
+    pub carry_on_lost: bool,
 }
+
+/// The error a request ends with when its base is gone and a checkpoint may
+/// stand in for it (`WireHistory::carry_on_lost`).
+pub const CARRY_OVER: &str = "chatus: the server does not hold this chat's compaction";
 
 impl WireHistory {
     /// The base this request may use: from this server, and its first `k`
@@ -87,6 +94,11 @@ impl WireHistory {
 }
 
 impl Base {
+    /// `prefix_sig` of the messages it stands for.
+    pub fn prefix(&self) -> u64 {
+        prefix_sig(self.sigs.iter().copied())
+    }
+
     pub fn saved(&self) -> SavedBase {
         SavedBase {
             url: self.url.clone(),
@@ -113,6 +125,25 @@ pub fn parse_base(header: &str) -> Option<(usize, String)> {
 pub struct WireCache {
     map: HashMap<u64, Wire>,
     base: Arc<Mutex<Option<Base>>>,
+    carry: Option<Carry>,
+}
+
+/// A checkpoint's memory standing in for the first messages of the chat
+/// (all but the system message, up to `from`): what a server that does not
+/// hold the chat's compaction is sent, so it has a few thousand tokens to
+/// read instead of the whole history. Saved with the chat.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedCarry {
+    /// The compaction it came from.
+    pub key: String,
+    /// The first message of the conversation sent after the memory.
+    pub from: usize,
+    pub memory: Vec<Message>,
+}
+
+struct Carry {
+    saved: SavedCarry,
+    wires: Vec<Wire>,
 }
 
 impl WireCache {
@@ -120,18 +151,71 @@ impl WireCache {
     /// encoded before. Entries for messages no longer present are dropped.
     pub fn build(&mut self, ids: &[u64], messages: &[Message]) -> WireHistory {
         debug_assert_eq!(ids.len(), messages.len());
+        let head = head_len(messages);
+        let carry = self
+            .carry
+            .as_ref()
+            .filter(|c| c.saved.from >= head && c.saved.from <= messages.len());
         let mut next = HashMap::with_capacity(ids.len());
         let mut out = Vec::with_capacity(ids.len());
-        for (id, m) in ids.iter().zip(messages) {
+        for (i, (id, m)) in ids.iter().zip(messages).enumerate() {
+            if let Some(c) = carry {
+                if i == head {
+                    out.extend(c.wires.iter().cloned());
+                }
+                if i >= head && i < c.saved.from {
+                    continue;
+                }
+            }
             let w = self.map.remove(id).unwrap_or_else(|| encode(m));
             next.insert(*id, w.clone());
             out.push(w);
+        }
+        if let Some(c) = carry
+            && head == messages.len()
+        {
+            out.extend(c.wires.iter().cloned());
         }
         self.map = next;
         WireHistory {
             messages: out.into(),
             base: self.base.clone(),
+            carry_on_lost: false,
         }
+    }
+
+    /// Send `saved`'s memory in place of the conversation before
+    /// `saved.from` (the system message stays), from the next request on.
+    /// The base goes: it was the old server's (or the old list's).
+    pub fn carry(&mut self, saved: SavedCarry) {
+        let wires = saved.memory.iter().map(encode).collect();
+        self.carry = Some(Carry { saved, wires });
+        *self.base.lock().unwrap() = None;
+    }
+
+    pub fn carried(&self) -> Option<&SavedCarry> {
+        self.carry.as_ref().map(|c| &c.saved)
+    }
+
+    /// The conversation index of wire message `k` (the first `k` of a
+    /// request stand for the conversation before it). None inside the
+    /// carried memory.
+    pub fn conversation_index(&self, k: usize, messages: &[Message]) -> Option<usize> {
+        let Some(c) = &self.carry else {
+            return Some(k);
+        };
+        let head = head_len(messages);
+        if k <= head {
+            return Some(k);
+        }
+        let past = k - head;
+        (past >= c.wires.len()).then(|| c.saved.from + (past - c.wires.len()))
+    }
+
+    /// The first `k` wire messages as one signature: what a checkpoint is
+    /// checked against before it is carried over.
+    pub fn prefix_of(wire: &WireHistory, k: usize) -> Option<u64> {
+        (k <= wire.messages.len()).then(|| prefix_sig(wire.messages[..k].iter().map(|m| m.sig)))
     }
 
     /// The base the last replies named, if any.
@@ -160,15 +244,21 @@ impl WireCache {
         true
     }
 
-    /// Back to no base (a new conversation).
-    pub fn forget(&self) {
+    /// Back to no base and nothing carried over (a new conversation).
+    pub fn forget(&mut self) {
         *self.base.lock().unwrap() = None;
+        self.carry = None;
     }
 
     #[cfg(test)]
     fn cached(&self) -> usize {
         self.map.len()
     }
+}
+
+/// The messages that stay ahead of carried-over memory: the system message.
+fn head_len(messages: &[Message]) -> usize {
+    usize::from(messages.first().is_some_and(|m| m.role == "system"))
 }
 
 /// A message as the request carries it: pictures it marks become
@@ -377,5 +467,51 @@ mod tests {
         assert!(!WireCache::default().restore(saved, &[1], &ms[..1]));
         // the signature is the same in every build
         assert_eq!(fnv1a(FNV_OFFSET, b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn carried_memory_stands_in_for_the_start_of_the_chat() {
+        let mut ms = vec![msg("system", "sys")];
+        for i in 0..8 {
+            ms.push(msg(["user", "assistant"][i % 2], &format!("m{i}")));
+        }
+        let ids: Vec<u64> = (1..=ms.len() as u64).collect();
+        let mut cache = WireCache::default();
+        let first = cache.build(&ids, &ms);
+        first.learn(
+            "u",
+            &format!("compacted; replaced=4; prompt=9; base={}", "a".repeat(64)),
+        );
+        cache.carry(SavedCarry {
+            key: "a".repeat(64),
+            from: 6,
+            memory: vec![msg("user", "memory")],
+        });
+        assert!(cache.base().is_none(), "the old base goes");
+        let wire = cache.build(&ids, &ms);
+        let texts: Vec<String> = wire
+            .messages
+            .iter()
+            .map(|w| {
+                serde_json::from_str::<Value>(w).unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(texts, ["sys", "memory", "m5", "m6", "m7"]);
+        // a reply's base counts sent messages: 3 of them end at m5
+        assert_eq!(cache.conversation_index(3, &ms), Some(7));
+        assert_eq!(cache.conversation_index(2, &ms), Some(6));
+        assert_eq!(cache.conversation_index(1, &ms), Some(1));
+        assert_eq!(
+            WireCache::prefix_of(&wire, 3),
+            WireCache::prefix_of(&cache.build(&ids, &ms), 3),
+            "the same for the same list"
+        );
+        assert_eq!(WireCache::prefix_of(&wire, 9), None);
+        cache.forget();
+        assert!(cache.carried().is_none());
+        assert_eq!(cache.build(&ids, &ms).messages.len(), 9);
     }
 }

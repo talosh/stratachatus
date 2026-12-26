@@ -28,6 +28,12 @@ pub struct Checkpoint {
     pub memory_tokens: Option<u64>,
     /// The chat it was made for (the chat folder's name).
     pub chat: Option<String>,
+    /// The signature of the first `k` messages as they were sent
+    /// (`WireCache::prefix_of`): a carry-over checks them first.
+    pub prefix: Option<u64>,
+    /// The conversation index those `k` end at (more than `k` when the chat
+    /// was itself sent with carried-over memory).
+    pub from: Option<usize>,
     /// The messages that stand for the first `k`.
     pub replacement: Vec<Value>,
     /// The whole record, as the server keeps it.
@@ -56,6 +62,14 @@ impl Checkpoint {
             created: record.get("created").and_then(Value::as_f64),
             memory_tokens: record.get("memory_tokens").and_then(Value::as_u64),
             chat,
+            prefix: record
+                .get("chatus_prefix")
+                .and_then(Value::as_str)
+                .and_then(|h| u64::from_str_radix(h, 16).ok()),
+            from: record
+                .get("chatus_from")
+                .and_then(Value::as_u64)
+                .map(|f| f as usize),
             replacement,
             record,
         })
@@ -224,8 +238,16 @@ pub fn save(dir: &Path, cp: &Checkpoint, keep: usize) -> std::io::Result<PathBuf
         .mode(0o700)
         .create(dir)?;
     let mut record = cp.record.clone();
-    if let (Some(o), Some(chat)) = (record.as_object_mut(), &cp.chat) {
-        o.insert("chatus_chat".into(), Value::String(chat.clone()));
+    if let Some(o) = record.as_object_mut() {
+        if let Some(chat) = &cp.chat {
+            o.insert("chatus_chat".into(), Value::String(chat.clone()));
+        }
+        if let Some(p) = cp.prefix {
+            o.insert("chatus_prefix".into(), Value::String(format!("{p:016x}")));
+        }
+        if let Some(f) = cp.from {
+            o.insert("chatus_from".into(), Value::from(f as u64));
+        }
     }
     let stem = cp.stem();
     let write = |name: String, bytes: &[u8]| -> std::io::Result<PathBuf> {

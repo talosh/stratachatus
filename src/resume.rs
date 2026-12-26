@@ -74,6 +74,10 @@ pub struct SavedChat {
     /// after a restart only what follows is sent.
     #[serde(default)]
     seamless_base: Option<crate::api::wire::SavedBase>,
+    /// A checkpoint's memory sent in place of the first messages, on a
+    /// server that did not hold the chat's compaction (`carry_over`).
+    #[serde(default)]
+    seamless_carry: Option<crate::api::wire::SavedCarry>,
 }
 
 /// What a save is for; unchanged = nothing to save.
@@ -554,6 +558,7 @@ impl App {
             last_compact_after: self.last_compact_after,
             scrollback_dropped: self.scrollback_dropped,
             seamless_base: self.wire_cache.base().map(|b| b.saved()),
+            seamless_carry: self.wire_cache.carried().cloned(),
         }
     }
 
@@ -588,6 +593,7 @@ impl App {
             last_compact_after: self.last_compact_after,
             scrollback_dropped: self.scrollback_dropped,
             seamless_base: self.wire_cache.base().map(|b| b.saved()),
+            seamless_carry: self.wire_cache.carried().cloned(),
         }
     }
 
@@ -750,6 +756,9 @@ impl App {
         self.compacted_since_reply = chat.compacted_since_reply;
         self.last_compact_after = chat.last_compact_after;
         self.wire_cache.forget();
+        if let Some(carry) = chat.seamless_carry {
+            self.wire_cache.carry(carry);
+        }
         if let Some(base) = chat.seamless_base {
             let ids = self.conversation.ids().to_vec();
             if self.wire_cache.restore(base, &ids, &self.conversation) {
@@ -931,6 +940,42 @@ mod tests {
         let mut c = app();
         c.restore_chat(saved);
         assert!(c.wire_cache.base().is_none());
+    }
+
+    #[test]
+    fn carried_over_memory_and_the_base_on_it_survive_a_restart() {
+        let key = "cd".repeat(32);
+        let mut a = app();
+        for i in 0..6 {
+            a.conversation
+                .push(msg(["user", "assistant"][i % 2], &format!("m{i}")));
+        }
+        let head = usize::from(a.conversation[0].role == "system");
+        a.wire_cache.carry(crate::api::wire::SavedCarry {
+            key: "ef".repeat(32),
+            from: head + 4,
+            memory: vec![msg("user", "memory")],
+        });
+        let ids = a.conversation.ids().to_vec();
+        let wire = a.wire_cache.build(&ids, &a.conversation);
+        assert_eq!(
+            wire.messages.len(),
+            head + 1 + a.conversation.len() - (head + 4)
+        );
+        // the new server compacted the carried list's first head + 2
+        wire.learn(
+            "http://s/v1",
+            &format!("compacted; replaced={}; prompt=9; base={key}", head + 2),
+        );
+        let mut b = app();
+        b.restore_chat(a.saved_chat("/p".into()));
+        assert_eq!(b.wire_cache.carried(), a.wire_cache.carried());
+        assert_eq!(b.wire_cache.base().map(|x| x.key), Some(key));
+        assert_eq!(
+            b.conversation.len(),
+            a.conversation.len(),
+            "the chat is whole"
+        );
     }
 
     #[test]

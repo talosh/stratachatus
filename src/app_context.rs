@@ -1657,9 +1657,10 @@ impl App {
     /// A request with the whole conversation, from the wire cache: only
     /// messages new since the last request are encoded.
     pub(crate) fn conversation_request(&mut self, max_tokens: Option<u32>) -> ChatRequest {
-        let wire = self
+        let mut wire = self
             .wire_cache
             .build(self.conversation.ids(), &self.conversation);
+        wire.carry_on_lost = self.may_carry_over();
         let mut request = self.build_request(Vec::new(), max_tokens);
         request.wire = Some(wire);
         request

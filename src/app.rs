@@ -222,6 +222,8 @@ pub struct App {
     pub(crate) checkpoint_off: Option<String>,
     /// A failed checkpoint was told already this session.
     pub(crate) checkpoint_warned: bool,
+    /// The lost base a checkpoint was looked for (`carry_over`): not again.
+    pub(crate) carry_tried: Option<String>,
     /// Estimated size right after the last compaction.
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
@@ -589,6 +591,7 @@ impl App {
             checkpoint_key: None,
             checkpoint_off: None,
             checkpoint_warned: false,
+            carry_tried: None,
             last_compact_after: None,
             last_summary: None,
             thinking_level,
@@ -1645,6 +1648,22 @@ impl App {
 
     pub fn handle_stream_failed(&mut self, error: String) {
         self.end_live(crate::live::Outcome::Failed);
+        if error.contains(crate::api::wire::CARRY_OVER) && self.streaming_buffer.is_empty() {
+            self.waiting_for_response = false;
+            self.prompt_progress = None;
+            self.server_wait = None;
+            if !self.carry_over() {
+                self.messages.push(ChatEntry::System(format!(
+                    "The server does not hold this chat's compaction, and no checkpoint of this \
+                     chat stands in for it: the whole history ({} messages) goes out, and the \
+                     server summarises it from the start. On a long chat that takes hours; a \
+                     new chat does not wait for it.",
+                    self.conversation.len()
+                )));
+            }
+            self.request_next();
+            return;
+        }
         // A server that compacts the conversation itself knows it by its
         // messages: whatever went wrong, it gets the same history again.
         let oversize = std::mem::take(&mut self.oversize_sent);

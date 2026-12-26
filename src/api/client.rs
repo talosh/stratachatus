@@ -226,8 +226,15 @@ impl ApiClient {
                     && status == reqwest::StatusCode::CONFLICT
                     && text.contains("strata_base_unknown")
                 {
-                    // The server no longer holds this compaction (a restart).
+                    // The server no longer holds this compaction (a restart,
+                    // another server). The whole history could be millions of
+                    // tokens for it to summarise from the start: when a
+                    // checkpoint may stand in, the app carries it over.
                     if let Some(w) = &request.wire {
+                        if w.carry_on_lost {
+                            let _ = tx.send(StreamEvent::Accepted);
+                            anyhow::bail!("{}", crate::api::wire::CARRY_OVER);
+                        }
                         w.forget();
                     }
                     base = None;
@@ -1232,6 +1239,43 @@ mod base_tests {
         assert_eq!(sent(&bodies[1]).0, 3);
         assert_eq!(sent(&bodies[2]), (7, serde_json::Value::Null));
         assert_eq!(sent(&bodies[3]), (9, serde_json::Value::Null));
+    }
+
+    #[tokio::test]
+    async fn a_lost_base_with_a_checkpoint_to_carry_is_not_sent_whole() {
+        FORCED.set(Some(true));
+        let lost = r#"{"error":{"type":"strata_base_lost","code":"strata_base_unknown","message":"gone"}}"#;
+        let (url, server) = serve(vec![(200, compacted(4), "a"), (409, String::new(), lost)]).await;
+        let (client, mut cache) = (client(&url), WireCache::default());
+        assert_eq!(ask(&client, &mut cache, 5).await.unwrap(), "a");
+        let ids: Vec<u64> = (1..=7).collect();
+        let mut wire = cache.build(&ids, &history(7));
+        wire.carry_on_lost = true;
+        let request = ChatRequest {
+            model: "m".into(),
+            messages: vec![],
+            stream: true,
+            tools: None,
+            think: false,
+            max_tokens: None,
+            reasoning_effort: None,
+            chat_template_kwargs: None,
+            reasoning_budget_tokens: None,
+            wire: Some(wire),
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let e = client
+            .chat_stream(request, tx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, crate::api::wire::CARRY_OVER);
+        assert_eq!(server.await.unwrap().len(), 2, "nothing sent whole");
+        assert_eq!(
+            cache.base().map(|b| b.k),
+            Some(4),
+            "the app reads the lost base"
+        );
     }
 
     #[tokio::test]

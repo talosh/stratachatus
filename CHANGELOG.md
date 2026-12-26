@@ -17,6 +17,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.80] - 2026-12-26
+
+### Fixed
+
+- A seamless chat resumed on a server that does not hold its compaction no longer sends the
+  whole history for the server to summarise from the start. The trading chat moved to the new
+  NemoChonk server with `chatus -c` sent 9,829 messages (4.9M tokens). The server planned about
+  30 passes of 140k tokens, about three hours of engine time, and the chat waited.
+  - On 409 `strata_base_unknown`, the request now stops (`WireHistory::carry_on_lost`), and the
+    app looks for the newest checkpoint of this conversation. That checkpoint's memory is sent in
+    place of the messages it stands for, after the current system message, followed by the rest.
+  - The chat itself is unchanged. The carried-over memory (`SavedCarry`) is saved with it, and
+    bases learnt on top of it count the sent messages.
+  - Each checkpoint now records the signature of the `k` messages it stands for, as sent
+    (`chatus_prefix`), and the conversation index they end at (`chatus_from`). A checkpoint is
+    carried over only when that signature still matches. Checkpoints saved by 0.5.79 are used
+    when they are the lost base itself.
+  - With no such checkpoint, the whole history goes out once, as before, with a note that this
+    can take hours.
+  - `/checkpoint start` takes the following messages by conversation index, so it stays right
+    with carried-over memory. `/clear` drops the carried-over memory.
+
 ## [0.5.79] - 2026-12-25
 
 ### Added
