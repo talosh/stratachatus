@@ -80,7 +80,8 @@ pub fn render_chunk(page: &Page, start: usize, size: usize) -> String {
     let (b0, mut b1) = (byte_at(start), byte_at((start + size).min(total)));
     // Prefer to stop at a line break in the last fifth of the chunk.
     if b1 < page.text.len() {
-        let floor = b0 + (b1 - b0) * 4 / 5;
+        // On a character: a cut inside one panics.
+        let floor = page.text.floor_char_boundary(b0 + (b1 - b0) * 4 / 5);
         if let Some(nl) = page.text[floor..b1].rfind('\n') {
             b1 = floor + nl + 1;
         }
@@ -141,6 +142,12 @@ async fn load_direct(cfg: &WebConfig, url: &str, full_page: bool) -> Result<Page
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let encoding = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if !status.is_success() {
         bail!("HTTP {status} for {final_url}");
     }
@@ -154,12 +161,18 @@ async fn load_direct(cfg: &WebConfig, url: &str, full_page: bool) -> Result<Page
         }
         body.extend_from_slice(&chunk);
     }
+    let (body, cut) = decode(body, &encoding, cfg.fetch_max_bytes)
+        .with_context(|| format!("reading {final_url} ({encoding})"))?;
+    truncated |= cut;
     let kind = classify(&ctype, &body);
+    if matches!(kind, Kind::Html | Kind::Text) && looks_binary(&body) {
+        bail!("{final_url} says it is text, but its data is not readable. Try another source.");
+    }
     let mut page = match kind {
         Kind::Html => {
             let html = String::from_utf8_lossy(&body).into_owned();
             let u = final_url.clone();
-            tokio::task::spawn_blocking(move || html_to_page(&html, &u, full_page)).await?
+            convert(html, u, full_page).await?
         }
         Kind::Text => Page {
             url: final_url.clone(),
@@ -188,6 +201,66 @@ async fn load_direct(cfg: &WebConfig, url: &str, full_page: bool) -> Result<Page
         ));
     }
     Ok(page)
+}
+
+/// Undo the body's Content-Encoding, up to `max` bytes; true if it was cut.
+/// Some servers compress without being asked.
+fn decode(body: Vec<u8>, encoding: &str, max: usize) -> Result<(Vec<u8>, bool)> {
+    let mut body = body;
+    let mut cut = false;
+    // Named in the order they were applied.
+    for name in encoding.split(',').map(str::trim).rev() {
+        let raw = &body[..];
+        let (out, more) = match name {
+            "" | "identity" => continue,
+            "gzip" | "x-gzip" => read_capped(flate2::read::MultiGzDecoder::new(raw), max)?,
+            // Meant to be zlib; some servers send the bare stream.
+            "deflate" if raw.len() > 1 && raw[0] & 0x0f == 8 && be16(raw).is_multiple_of(31) => {
+                read_capped(flate2::read::ZlibDecoder::new(raw), max)?
+            }
+            "deflate" => read_capped(flate2::read::DeflateDecoder::new(raw), max)?,
+            "br" => read_capped(brotli_decompressor::Decompressor::new(raw, 16 << 10), max)?,
+            "zstd" => read_capped(zstd::stream::read::Decoder::new(raw)?, max)?,
+            other => bail!("unknown content encoding '{other}'"),
+        };
+        body = out;
+        cut |= more;
+    }
+    Ok((body, cut))
+}
+
+fn be16(b: &[u8]) -> u16 {
+    u16::from_be_bytes([b[0], b[1]])
+}
+
+/// All of `r`, or what came before its `max`-th byte or an error (a download
+/// that was cut short); then true.
+fn read_capped(mut r: impl std::io::Read, max: usize) -> Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok((out, false)),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if out.is_empty() => return Err(e.into()),
+            Err(_) => return Ok((out, true)),
+        }
+        if out.len() > max {
+            out.truncate(max);
+            return Ok((out, true));
+        }
+    }
+}
+
+/// More control characters than any text has: compressed or encrypted data.
+fn looks_binary(body: &[u8]) -> bool {
+    let head = &body[..body.len().min(64 << 10)];
+    let odd = head
+        .iter()
+        .filter(|b| **b < 0x20 && !matches!(**b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b))
+        .count();
+    odd > 4 && odd * 50 > head.len()
 }
 
 #[derive(Debug, PartialEq)]
@@ -240,12 +313,104 @@ const SKIP_TAGS: [&str; 10] = [
     "script", "style", "noscript", "svg", "iframe", "form", "nav", "footer", "header", "button",
 ];
 
+/// Tags inside one another beyond this: the converters go down a level per
+/// call (and a stack overflow ends the program), and take time by its square.
+const MAX_DEPTH: usize = 1_000;
+const CONVERT_STACK: usize = 64 << 20;
+
+/// [`html_to_page`] on a thread with room for `MAX_DEPTH`.
+async fn convert(html: String, url: String, full_page: bool) -> Result<Page> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("chatus-html".into())
+        .stack_size(CONVERT_STACK)
+        .spawn(move || {
+            let _ = tx.send(html_to_page(&html, &url, full_page));
+        })?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("the page could not be converted (the converter crashed)"))
+}
+
+/// How deep the tags of `html` go, about: tags that need no end tag are not
+/// counted.
+fn depth(html: &str) -> usize {
+    const FLAT: [&str; 31] = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr", "p", "li", "td", "th", "tr", "tbody", "thead", "tfoot", "dt",
+        "dd", "option", "optgroup", "colgroup", "caption", "html", "head", "body",
+    ];
+    let mut open: std::collections::HashMap<String, usize> = Default::default();
+    let (mut now, mut most) = (0usize, 0);
+    for (i, _) in html.match_indices('<') {
+        let rest = &html[i + 1..];
+        let (closing, rest) = rest.strip_prefix('/').map_or((false, rest), |r| (true, r));
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .unwrap_or(rest.len());
+        if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let name = rest[..end].to_ascii_lowercase();
+        if FLAT.contains(&name.as_str()) {
+            continue;
+        }
+        if closing {
+            if let Some(n) = open.get_mut(&name).filter(|n| **n > 0) {
+                *n -= 1;
+                now -= 1;
+            }
+        } else if !closes_itself(&rest.as_bytes()[end..]) {
+            *open.entry(name).or_default() += 1;
+            now += 1;
+            most = most.max(now);
+        }
+    }
+    most
+}
+
+/// `<path .../>`; looks no further than a tag is long.
+fn closes_itself(rest: &[u8]) -> bool {
+    let end = rest.iter().take(4096).position(|b| *b == b'>');
+    end.is_some_and(|e| e > 0 && rest[e - 1] == b'/')
+}
+
+/// Only the words of a page, without scripts and styles.
+fn words_of(html: &str) -> String {
+    let lower = html.to_ascii_lowercase(); // same offsets
+    let mut out = String::new();
+    let mut at = 0;
+    for (start, _) in lower.match_indices("<s") {
+        let name = |t: &&str| lower[start + 1..].starts_with(*t);
+        let Some(tag) = ["script", "style"].into_iter().find(name) else {
+            continue;
+        };
+        if start < at {
+            continue; // inside the one before
+        }
+        out.push_str(&html[at..start]);
+        out.push(' ');
+        at = lower[start..]
+            .find(&format!("</{tag}"))
+            .map_or(html.len(), |e| start + e);
+    }
+    out.push_str(&html[at..]);
+    super::strip_tags(&out)
+}
+
 /// Article extraction, falling back to the whole page.
 pub fn html_to_page(html: &str, url: &str, full_page: bool) -> Page {
     let converter = htmd::HtmlToMarkdown::builder()
         .skip_tags(SKIP_TAGS.to_vec())
         .build();
     let page_title = title_of(html);
+    if depth(html) > MAX_DEPTH {
+        return Page {
+            url: url.into(),
+            title: page_title,
+            via: "words only".into(),
+            text: words_of(html),
+        };
+    }
     if !full_page
         && let Ok(mut r) = dom_smoothie::Readability::new(html, Some(url), None)
         && let Ok(article) = r.parse()
@@ -494,6 +659,145 @@ mod tests {
             assert!(steps < 20);
         }
         assert!(render_chunk(&page, total + 5, 1000).contains("past the end"));
+    }
+
+    /// 27 Dec 2026: the search for a line break began inside a character.
+    #[test]
+    fn chunks_of_any_text_and_size() {
+        for text in [
+            "é".repeat(9000),
+            "a🦀日".repeat(4000),
+            "\u{fffd}x\n".repeat(5000),
+        ] {
+            for lead in 0..4 {
+                let page = Page {
+                    url: "https://u".into(),
+                    title: "T".into(),
+                    via: "text".into(),
+                    text: format!("{}{text}", "x".repeat(lead)),
+                };
+                for size in [1000, 1001, 1002, 1003, 1500, 2999, 7000] {
+                    for start in [0, 1, 500, 1777] {
+                        assert!(render_chunk(&page, start, size).contains("web_page"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_bodies_are_read() {
+        use std::io::Write;
+        let text = ARTICLE.as_bytes();
+        let level = flate2::Compression::default();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), level);
+        gz.write_all(text).unwrap();
+        let gz = gz.finish().unwrap();
+        let mut zl = flate2::write::ZlibEncoder::new(Vec::new(), level);
+        zl.write_all(text).unwrap();
+        let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), level);
+        raw.write_all(text).unwrap();
+        let zs = zstd::encode_all(text, 3).unwrap();
+        for (name, body) in [
+            ("gzip", gz.clone()),
+            ("deflate", zl.finish().unwrap()),
+            ("deflate", raw.finish().unwrap()),
+            ("zstd", zs),
+            ("", text.to_vec()),
+        ] {
+            assert_eq!(
+                decode(body, name, 1 << 20).unwrap(),
+                (text.to_vec(), false),
+                "{name}"
+            );
+        }
+        // written by node's encoder
+        let br = "1b7700f88d946ede445586966c206f115b1c80c501";
+        let br: Vec<u8> = (0..br.len() / 2)
+            .map(|i| u8::from_str_radix(&br[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(
+            decode(br, "br", 1000).unwrap().0,
+            "hello ".repeat(20).as_bytes()
+        );
+        // no more than the limit is unpacked, and a cut download still reads
+        assert_eq!(
+            decode(gz.clone(), "gzip", 100).unwrap(),
+            (text[..100].to_vec(), true)
+        );
+        let half = gz[..gz.len() * 3 / 4].to_vec();
+        let (part, cut) = decode(half, "gzip", 1 << 20).unwrap();
+        assert!(cut && text.starts_with(&part));
+        assert!(decode(text.to_vec(), "gzip", 100).is_err());
+        assert!(decode(text.to_vec(), "br", 100).is_err());
+        assert!(decode(text.to_vec(), "rot13", 100).is_err());
+        assert!(looks_binary(&gz) && !looks_binary(text));
+        assert!(!looks_binary("Привіт 🦀\n".as_bytes()) && !looks_binary(b""));
+    }
+
+    /// The page of 27 Dec 2026: gzip, though the request did not offer it.
+    #[tokio::test]
+    async fn a_page_compressed_without_asking_is_read() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(ARTICLE.as_bytes()).unwrap();
+        let good = gz.finish().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let noise = good.clone();
+        tokio::spawn(async move {
+            // the second answer does not say that it is compressed
+            for (head, body) in [("Content-Encoding: gzip\r\n", good), ("", noise)] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = s.read(&mut [0; 4096]).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{head}Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&body).await.unwrap();
+            }
+        });
+        let cfg = WebConfig::default();
+        let page = load_direct(&cfg, &url, false).await.unwrap();
+        assert!(
+            page.text.contains("Rust uses a third approach"),
+            "{}",
+            page.text
+        );
+        let e = load_direct(&cfg, &url, false).await.unwrap_err();
+        assert!(e.to_string().contains("not readable"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_page_nested_without_end_does_not_end_the_program() {
+        let page = |n: usize| {
+            format!(
+                "<html><title>Deep</title><script>var x;</script>{}<p>{}</p>{}</html>",
+                "<div>".repeat(n),
+                "Some words of the page. ".repeat(30),
+                "</div>".repeat(n)
+            )
+        };
+        assert_eq!(depth(&page(7)), 7);
+        for full in [false, true] {
+            let p = convert(page(MAX_DEPTH - 10), "https://x".into(), full)
+                .await
+                .unwrap();
+            assert!(p.text.contains("Some words") && p.via != "words only");
+            let p = convert(page(200_000), "https://x".into(), full)
+                .await
+                .unwrap();
+            assert!(p.text.contains("Some words") && !p.text.contains("var x"));
+            assert_eq!((p.via.as_str(), p.title.as_str()), ("words only", "Deep"));
+        }
+        assert!(
+            depth(&"<div></b>".repeat(5000)) >= 5000,
+            "a stray end tag hides nothing"
+        );
+        assert!(depth(&"<div><p>a<br><img src=x></div>".repeat(5000)) < 5);
     }
 
     #[test]

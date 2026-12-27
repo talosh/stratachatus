@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
 
@@ -50,13 +51,72 @@ pub async fn run_background(
         );
     };
     let timeout = crate::tools::shell::extract_bg_timeout(arguments);
-    let out = crate::tools::shell::run(&command, timeout, live).await;
-    (out.text, out.success)
+    ended(name, None, async {
+        let out = crate::tools::shell::run(&command, timeout, live).await;
+        (out.text, out.success)
+    })
+    .await
+}
+
+/// How long a tool without a limit of its own may take. Shell, MCP tools and
+/// `research` have theirs.
+fn time_limit(name: &str) -> Option<Duration> {
+    if name == crate::web::RESEARCH || !crate::web::handles(name) {
+        return match name {
+            "read_file" | "write_file" | "edit_file" | "list_files" | "grep" => {
+                Some(Duration::from_secs(120))
+            }
+            n if n == crate::memory::tool::NAME => Some(Duration::from_secs(120)),
+            _ => None,
+        };
+    }
+    // Several requests (search backends, the fallback), then the conversion.
+    Some(Duration::from_secs(
+        crate::web::setup().web.timeout_secs * 5 + 30,
+    ))
+}
+
+/// `work`, which always ends with a result: a crash or a wait beyond `limit`
+/// is one too. The turn waits for it.
+async fn ended(
+    name: &str,
+    limit: Option<Duration>,
+    work: impl Future<Output = (String, bool)>,
+) -> (String, bool) {
+    let work = crate::guard::caught(work);
+    let done = match limit {
+        Some(t) => match tokio::time::timeout(t, work).await {
+            Ok(done) => done,
+            Err(_) => {
+                return (
+                    format!("{name} gave no result within {} s: given up", t.as_secs()),
+                    false,
+                );
+            }
+        },
+        None => work.await,
+    };
+    done.unwrap_or_else(|e| {
+        (
+            format!("{name} crashed ({e}). The same call will most likely crash again."),
+            false,
+        )
+    })
 }
 
 /// Run a stateless tool. `live` receives shell output lines as they arrive.
-/// Returns (text for the model, success).
+/// Returns (text for the model, success), also when the tool crashes or
+/// hangs.
 pub async fn run(
+    name: &str,
+    arguments: &str,
+    env: &ExecEnv,
+    live: Option<mpsc::UnboundedSender<String>>,
+) -> (String, bool) {
+    ended(name, time_limit(name), run_tool(name, arguments, env, live)).await
+}
+
+async fn run_tool(
     name: &str,
     arguments: &str,
     env: &ExecEnv,
@@ -139,6 +199,27 @@ mod tests {
         assert!(!ok && out.contains("Unknown MCP tool"));
         let (out, ok) = run("shell", r#"{"cmd":"ls"}"#, &env, None).await;
         assert!(!ok && out.contains("must be"));
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_crashes_or_hangs_still_has_a_result() {
+        let (out, ok) = ended("web_fetch", None, async { panic!("boom") }).await;
+        assert!(
+            !ok && out.contains("web_fetch crashed") && out.contains("boom"),
+            "{out}"
+        );
+        let (out, ok) = ended("read_file", Some(Duration::from_millis(20)), async {
+            std::future::pending().await
+        })
+        .await;
+        assert!(!ok && out.contains("no result within"), "{out}");
+        // what has no limit of its own has one here
+        for n in ["web_fetch", "web_search", "read_file", "edit_file", "grep"] {
+            assert!(time_limit(n).is_some(), "{n}");
+        }
+        for n in ["shell", "research", "mcp_a_b"] {
+            assert!(time_limit(n).is_none(), "{n}");
+        }
     }
 
     #[test]

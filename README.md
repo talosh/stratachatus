@@ -1099,6 +1099,16 @@ read_file = 8000
 The better fix is in the MCP server: a short form of its answers (only what is
 active, a `limit`, chosen fields).
 
+### Tools that crash or hang
+
+Every tool call ends with a result, so a turn never waits for one that is
+gone. A tool that crashes returns an error the model reads, and the crash is
+kept in `~/.cache/chatus/panics.log`. `shell`, MCP tools and `research` have
+their own time limits; the file tools, `grep` and `memory` are given up after
+120 s, `web_fetch` and `web_search` after five times `[web] timeout_secs` plus
+30 s. After 10 minutes without progress the header and the heartbeat file say
+`stalled`.
+
 ### Web tools
 
 Three built-in tools, offered to the model automatically:

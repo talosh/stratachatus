@@ -17,6 +17,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.83] - 2026-12-27
+
+On 27 Dec 2026 at 12:05 UTC the trading loop stood still for over an hour in a `web_fetch`. The site had
+sent its page gzip-compressed without being asked. chatus took the compressed data for text, and the
+search for a line break to cut it at (`max_chars: 12000`) began inside a character, which panics. The
+tool's task was gone, and the turn went on waiting for its result.
+
+### Fixed
+
+- `web_fetch` cuts a page at a character, whatever the text and `max_chars`.
+- `web_fetch` unpacks gzip, deflate, brotli and zstd pages, up to `fetch_max_bytes`. Data that is not
+  readable although the server calls it text is an error, not a page.
+- A tool that crashes ends with an error the model reads, and the turn goes on (`guard::caught`,
+  `exec::run`). The same holds for the main and subagent requests and for summaries.
+- Tools without a limit of their own have one: 120 s for the file tools, `grep` and `memory`,
+  `[web] timeout_secs` x 5 + 30 s for `web_fetch` and `web_search`.
+- A page with thousands of tags inside one another could end chatus (stack overflow in the converter)
+  or keep it busy for minutes. Beyond 1,000 levels only its words are read.
+- The heartbeat and the header say "stalled" after 10 minutes without progress. The status that chatus
+  asks the server for every few seconds counted as progress, so they never did.
+
+### Added
+
+- `~/.cache/chatus/panics.log`: time, place and message of every internal crash. Before, one in a worker
+  task left no trace.
+
 ## [0.5.82] - 2026-12-26
 
 ### Fixed

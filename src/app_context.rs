@@ -768,7 +768,15 @@ impl App {
         let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             // Segments have their own retries, in idle time.
-            let outcome = run_summary(client, request, progress_tx, !incremental).await;
+            let work = run_summary(client, request, progress_tx, !incremental);
+            let outcome = crate::guard::caught(work)
+                .await
+                .unwrap_or_else(|e| CompactOutcome {
+                    result: Err(e),
+                    usage: None,
+                    incomplete: false,
+                    partial: None,
+                });
             let _ = outcome_tx.send(outcome);
             let _ = tx.send(AppEvent::CompactDone { id });
         });

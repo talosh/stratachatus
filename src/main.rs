@@ -28,6 +28,7 @@ mod compression_ledger;
 mod config;
 mod event;
 mod events;
+mod guard;
 mod history;
 mod line_edit;
 mod live;
@@ -392,6 +393,7 @@ async fn main() -> Result<()> {
     let main_thread = std::thread::current().id();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        guard::record(info);
         if std::thread::current().id() == main_thread {
             let _ = disable_raw_mode();
             let _ = execute!(
@@ -590,29 +592,14 @@ async fn main() -> Result<()> {
                 AppEvent::Turn { event, .. } => *event,
                 other => other,
             };
-            match event {
-                AppEvent::Turn { .. } => {} // unwrapped above
-                AppEvent::Key(_) | AppEvent::Paste(_) | AppEvent::Scroll(_) => {
-                    app.auto.human = std::time::Instant::now();
-                }
-                AppEvent::Resize
-                | AppEvent::IdleTick
-                | AppEvent::HealthCheck(_)
-                | AppEvent::ModelsLoaded(_)
-                | AppEvent::ContextLimit { .. }
-                | AppEvent::MemoryStatus { .. }
-                | AppEvent::MemoryExtractionDone { .. }
-                | AppEvent::MemoryCheckpointDone { .. }
-                | AppEvent::Source { .. }
-                | AppEvent::McpConnected { .. }
-                | AppEvent::McpError { .. }
-                | AppEvent::Error(_)
-                | AppEvent::Checkpoint { .. }
-                | AppEvent::EventsDue
-                | AppEvent::Notice(_) => {}
-                // Stream, tool, subagent, compression and background events:
-                // the work is moving (see the heartbeat's "stalled").
-                _ => app.auto.progress = std::time::Instant::now(),
+            if matches!(
+                event,
+                AppEvent::Key(_) | AppEvent::Paste(_) | AppEvent::Scroll(_)
+            ) {
+                app.auto.human = std::time::Instant::now();
+            }
+            if event.is_progress() {
+                app.auto.progress = std::time::Instant::now();
             }
             match event {
                 AppEvent::Turn { .. } => {} // unwrapped above

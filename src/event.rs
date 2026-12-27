@@ -140,3 +140,57 @@ pub enum AppEvent {
         chunk: String,
     },
 }
+
+impl AppEvent {
+    /// Does it say that the turn's work moves (see the heartbeat's
+    /// "stalled")? Stream, tool, subagent and compression events do. What
+    /// comes by itself every few seconds does not: with the seamless status
+    /// counted, a turn that hung for an hour was never "stalled". Nor does a
+    /// background task.
+    pub fn is_progress(&self) -> bool {
+        !matches!(
+            self,
+            AppEvent::Turn { .. }
+                | AppEvent::Key(_)
+                | AppEvent::Paste(_)
+                | AppEvent::Scroll(_)
+                | AppEvent::Resize
+                | AppEvent::IdleTick
+                | AppEvent::HealthCheck(_)
+                | AppEvent::SeamlessStatus(_)
+                | AppEvent::ModelsLoaded(_)
+                | AppEvent::ContextLimit { .. }
+                | AppEvent::MemoryStatus { .. }
+                | AppEvent::MemoryExtractionDone { .. }
+                | AppEvent::MemoryCheckpointDone { .. }
+                | AppEvent::Source { .. }
+                | AppEvent::McpConnected { .. }
+                | AppEvent::McpError { .. }
+                | AppEvent::BackgroundTaskOutput { .. }
+                | AppEvent::BackgroundTaskDone { .. }
+                | AppEvent::Error(_)
+                | AppEvent::Checkpoint { .. }
+                | AppEvent::EventsDue
+                | AppEvent::Notice(_)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_comes_by_itself_is_no_progress() {
+        assert!(!AppEvent::SeamlessStatus(None).is_progress());
+        assert!(!AppEvent::HealthCheck(true).is_progress());
+        assert!(!AppEvent::IdleTick.is_progress());
+        assert!(AppEvent::Stream(1, StreamEvent::Beat).is_progress());
+        let result = AppEvent::ToolResult {
+            tool_call_id: "a".into(),
+            result: String::new(),
+            success: true,
+        };
+        assert!(result.is_progress());
+    }
+}

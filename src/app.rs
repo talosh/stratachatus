@@ -2042,6 +2042,7 @@ impl App {
         self.streaming_reply = true;
         self.prompt_progress = None;
         self.request_sent = Some(std::time::Instant::now());
+        self.auto.progress = std::time::Instant::now();
         self.server_wait = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
@@ -2064,9 +2065,13 @@ impl App {
                     tx.send(AppEvent::Stream(id, event));
                 }
             };
-            let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
-            if let Err(e) = sent {
-                tx.send(AppEvent::StreamFailed(id, format!("{e:#}")));
+            let work = async { tokio::join!(client.chat_stream(request, stream_tx), forward) };
+            let error = match crate::guard::caught(work).await {
+                Ok((sent, ())) => sent.err().map(|e| format!("{e:#}")),
+                Err(e) => Some(e),
+            };
+            if let Some(e) = error {
+                tx.send(AppEvent::StreamFailed(id, e));
             }
         }));
     }
@@ -2659,6 +2664,7 @@ impl App {
 
     #[cfg(not(tarpaulin_include))]
     fn spawn_tool_runner(&mut self, tc: ToolCall, agent: Option<usize>) {
+        self.auto.progress = std::time::Instant::now();
         let env = self.exec_env();
         let tx = self.turn_tx();
         // A call that only waits may be ended by an urgent event.
@@ -3225,12 +3231,16 @@ impl App {
                     });
                 }
             };
-            let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
-            if let Err(e) = sent {
+            let work = async { tokio::join!(client.chat_stream(request, stream_tx), forward) };
+            let error = match crate::guard::caught(work).await {
+                Ok((sent, ())) => sent.err().map(|e| format!("{e:#}")),
+                Err(e) => Some(e),
+            };
+            if let Some(error) = error {
                 tx.send(AppEvent::SubagentFailed {
                     index,
                     request: number,
-                    error: format!("{e:#}"),
+                    error,
                 });
             }
         });
