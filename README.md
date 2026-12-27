@@ -237,10 +237,10 @@ terminal defaults in every preset.
 
 | Tool | Notes |
 |---|---|
-| `shell` | `sh -c` in the project dir, stdin closed, `timeout_secs` (default 96, max 600; longer work belongs under `bg_run`); output streams live and the full output (also of failing commands) goes to the model, with hints for timeouts, prompts for input and a bare `cd` |
-| `read_file` | numbered lines, `offset`/`limit` (2000 lines by default), refuses binary files |
+| `shell` | `bash -c` (`sh -c` if there is no bash) in the project dir, stdin closed, `timeout_secs` (default 96, max 600; longer work belongs under `bg_run`); output streams live and the full output (also of failing commands) goes to the model, with hints for timeouts, prompts for input and a bare `cd` |
+| `read_file` | numbered lines, `offset`/`limit` (2000 lines by default), refuses binary files; for a missing file it names similar ones |
 | `write_file`, `edit_file` | `edit_file` needs a unique match or `replace_all`; on a miss it says why (line-number prefixes, whitespace) |
-| `list_files`, `grep` | glob patterns incl. `**`; `grep` uses `rg` if installed, else `grep -rnIE`; `.git`, `target`, `node_modules` skipped; results capped |
+| `list_files`, `grep` | glob patterns incl. `**`; `grep` uses `rg` if installed, else `grep -rnIE`; `.git`, `target`, `node_modules` skipped, and with `rg` files over 100 MB unless named as the path; results capped; after 30 s it stops and returns what it has found |
 | `web_search`, `web_fetch`, `research` | see Web tools |
 | `todo` | Updates the task list. The bottom row shows progress, and `/tasks` shows the full list. |
 | `subagent`, `bg_run`, `bg_status`, `bg_cancel` | parallel agents, background jobs |
@@ -1250,6 +1250,7 @@ Re-read the todo list and say in one line whether you are on track.
 | `missed` | `skip` (default) or `once`: a run missed while chatus was not running is sent once at startup |
 | `enabled` | `true` (default) / `false` |
 | `pick` | `cycle` or `random`: the message is several variants separated by `---` lines (below) |
+| `depth` | with `pick: random`: up to this many variants combined in one message (default `1`; below) |
 
 With `pick`, an entry holds several messages. Put a `---` line between them.
 A `---` inside a code fence is not a separator.
@@ -1280,6 +1281,23 @@ still exists. The position in the cycle or deck survives restarts. Without
 for `when: continuous` too, where it varies what each cycle focuses on. The
 chat shows which variant was sent (`◷ NAME (2/3)`, `↻ NAME (2/3) · cycle 7`),
 and `/schedule` shows how many variants each entry has.
+
+`depth` combines variants at random. With `depth: 3`, each message is made of
+one, two or three variants, each number equally often, joined with an empty
+line between them:
+
+```markdown
+## Autonomous operation
+- when: continuous
+- pick: random
+- depth: 3
+```
+
+They come from the same deck, so each variant is still sent once per round. No
+variant is in a message twice, or in two messages in a row while there are
+others. The chat shows which were combined: `↻ NAME (2+5+1/9) · cycle 7`.
+chatus before 0.5.84 does not know `depth` and takes the line, and all below
+it, as message text: update first.
 
 The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
 shows `◷ NAME`. A message that is still waiting is not queued twice. Files are

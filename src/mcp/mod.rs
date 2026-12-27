@@ -173,7 +173,8 @@ pub struct McpServer {
     pub log_path: Option<PathBuf>,
 }
 
-/// Where server logs go: <cache>/chatus/mcp/<name>.log
+/// Where server logs go: <cache>/chatus/mcp/<name>.log (tests: a temporary
+/// directory, not the user's logs).
 pub fn log_path(name: &str) -> Option<PathBuf> {
     let safe: String = name
         .chars()
@@ -185,7 +186,12 @@ pub fn log_path(name: &str) -> Option<PathBuf> {
             }
         })
         .collect();
-    dirs::cache_dir().map(|d| d.join("chatus/mcp").join(format!("{safe}.log")))
+    let dir = if cfg!(test) {
+        std::env::temp_dir().join("chatus-test-mcp")
+    } else {
+        dirs::cache_dir()?.join("chatus/mcp")
+    };
+    Some(dir.join(format!("{safe}.log")))
 }
 
 /// Name the model sees: mcp_<server>_<tool>, [A-Za-z0-9_-] only, at most 64

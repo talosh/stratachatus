@@ -17,6 +17,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.84] - 2026-12-27
+
+Random prompts can be combined. Also fixes for the errors that came up most in the trading loop's logs of
+21 to 27 December.
+
+### Added
+
+- `depth` for `SCHEDULE.md` entries with `pick: random`, continuous operation included. With `- depth: 3`
+  each message is one, two or three variants (each number equally often), dealt from the same shuffled deck
+  and joined. No variant comes twice in a message, and each still comes once per round. The chat shows
+  `↻ NAME (2+5+1/9) · cycle 7`, and `/schedule` shows `9 variants, random, 1 to 3 at a time`. Without
+  `depth`, or with `depth: 1`, one variant is sent as before.
+
+### Changed
+
+- `shell` (also under `bg_run`) runs commands with `bash -c`, and with `sh -c` only where there is no
+  bash. Models write bash (`${s//a/b}`, `[[ ]]`, `<(...)`), which dash refuses.
+- `web_search`: when SearXNG has no web results, for example because its web engines are blocked
+  (CAPTCHA, too many requests), its news engines are asked. The answer says that it is news only.
+- `grep` returns what it has found when it is stopped after 30 s, and says that not all files were
+  searched. Before, the matches were lost. In a directory it leaves out files over 100 MB (with `rg`);
+  a file named as the path is searched whatever its size.
+- `read_file` and `edit_file` name the missing file or directory and up to three similar paths, instead
+  of only "No such file or directory (os error 2)".
+
+### Fixed
+
+- chatus's own tests no longer write to the user's MCP logs (`~/.cache/chatus/mcp`).
+
 ## [0.5.83] - 2026-12-27
 
 On 27 Dec 2026 at 12:05 UTC the trading loop stood still for over an hour in a `web_fetch`. The site had

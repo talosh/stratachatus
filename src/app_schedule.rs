@@ -68,9 +68,11 @@ impl App {
             .chain(std::mem::take(&mut self.schedule_queue));
         for old in waiting {
             let now = s.entries.iter().find(|e| e.key() == old.key());
-            // The variant it was given, as edited; a new pick if it is gone.
+            // The variants it was given, as edited; a new pick if all are gone.
             let e = match now.filter(|e| e.enabled).cloned() {
-                Some(e) if old.variant < e.bodies.len() => e.with_variant(old.variant),
+                Some(e) if old.variants.iter().any(|v| *v < e.bodies.len()) => {
+                    e.with_variants(&old.variants)
+                }
                 Some(e) => s.pick(&e),
                 None => continue,
             };
@@ -727,14 +729,19 @@ impl App {
         out
     }
 
-    /// " · 3 variants, random" for /schedule.
+    /// " · 9 variants, random, 1 to 3 at a time" for /schedule.
     fn variants_report(e: &Entry) -> String {
         let how = match e.pick {
             crate::schedule::Pick::One => return String::new(),
             crate::schedule::Pick::Cycle => "in turn",
             crate::schedule::Pick::Random => "random",
         };
-        format!(" · {} variants, {how}", e.bodies.len())
+        let n = e.bodies.len();
+        let depth = match e.depth.min(n) {
+            0 | 1 => String::new(),
+            d => format!(", 1 to {d} at a time"),
+        };
+        format!(" · {n} variants, {how}{depth}")
     }
 
     fn continuous_report(&self, e: &Entry) -> String {
@@ -1205,6 +1212,40 @@ mod tests {
             _ => None,
         });
         assert_eq!(shown.as_deref(), Some("◷ a (1/2)\nONE"));
+    }
+
+    #[tokio::test]
+    async fn a_continuous_cycle_sends_combined_variants() {
+        let (mut app, _d) = app_with_file(
+            "## Loop\n- when: continuous\n- pick: random\n- depth: 3\n\nAAA\n---\nBBB\n---\nCCC\n",
+        );
+        app.auto_follow_schedule();
+        let report = app.handle_schedule_command(None);
+        assert!(
+            report.contains("3 variants, random, 1 to 3 at a time"),
+            "{report}"
+        );
+        let mut sizes = std::collections::HashSet::new();
+        for _ in 0..60 {
+            let past = Instant::now() - Duration::from_secs(120);
+            app.auto.human = past;
+            app.auto.due = Some((past, autonomy::Why::Pause));
+            app.stop_turn();
+            app.schedule_tick();
+            let turn = user_turns(&app).last().cloned().unwrap();
+            let shown = app.messages.iter().rev().find_map(|m| match m {
+                ChatEntry::System(t) if t.starts_with('↻') => Some(t.clone()),
+                _ => None,
+            });
+            let head = shown.unwrap().lines().next().unwrap().to_string();
+            let n = ["AAA", "BBB", "CCC"]
+                .iter()
+                .filter(|t| turn.contains(**t))
+                .count();
+            assert_eq!(head.matches('+').count() + 1, n, "{head}");
+            sizes.insert(n);
+        }
+        assert_eq!(sizes.len(), 3, "one, two and three at a time");
     }
 
     #[tokio::test]

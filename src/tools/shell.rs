@@ -1,4 +1,4 @@
-//! `shell`: `sh -c` with stdin closed, non-interactive env, a timeout, and
+//! `shell`: `bash -c` (`sh -c` without bash) with stdin closed, non-interactive env, a timeout, and
 //! hints in the result for the usual failure modes.
 
 use std::time::Duration;
@@ -177,7 +177,20 @@ fn limits_note(l: &Limits) -> String {
     note
 }
 
-const DESCRIPTION: &str = "Run a command with sh -c in the project directory. Each call is a new \
+/// The shell commands run in: models write bash (`${s//a/b}`, `[[ ]]`, `<(...)`),
+/// and sh is often dash, which refuses it.
+fn shell_name() -> &'static str {
+    static NAME: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+        if crate::web::find_executable("bash").is_some() {
+            "bash"
+        } else {
+            "sh"
+        }
+    });
+    *NAME
+}
+
+const DESCRIPTION: &str = " in the project directory. Each call is a new \
      shell (cd does not persist; chain with &&); stdin is closed, so use non-interactive flags. \
      Killed after 96 s unless timeout_secs says otherwise. Anything that may take longer (a \
      backtest, a scan over many files, a build, a download) goes to bg_run with shell: you keep \
@@ -192,10 +205,10 @@ fn description() -> &'static str {
     if let Some((_, d)) = made.iter().find(|(l, _)| *l == now) {
         return d;
     }
-    let d: &'static str = match &now {
-        None => DESCRIPTION,
-        Some(l) => Box::leak(format!("{DESCRIPTION}{}", limits_note(l)).into_boxed_str()),
-    };
+    let note = now.as_ref().map(limits_note).unwrap_or_default();
+    let d: &'static str = Box::leak(
+        format!("Run a command with {} -c{DESCRIPTION}{note}", shell_name()).into_boxed_str(),
+    );
     made.push((now, d));
     d
 }
@@ -364,7 +377,7 @@ pub async fn run_with(
     live: Option<mpsc::UnboundedSender<String>>,
     limits: Option<Limits>,
 ) -> ShellOutput {
-    let mut cmd = tokio::process::Command::new("sh");
+    let mut cmd = tokio::process::Command::new(shell_name());
     cmd.arg("-c")
         .arg(command)
         .stdin(std::process::Stdio::null())
@@ -392,7 +405,7 @@ pub async fn run_with(
         Ok(c) => c,
         Err(e) => {
             return ShellOutput {
-                text: format!("could not start sh: {e}"),
+                text: format!("could not start {}: {e}", shell_name()),
                 success: false,
             };
         }
@@ -648,6 +661,25 @@ mod tests {
         assert_eq!((mcp.cpus, mcp.nice), (vec![8, 9], 8));
         assert_eq!(make_limits("", 0, None).unwrap(), (None, None));
         assert!(make_limits("x", 5, Some(8)).is_err());
+    }
+
+    #[tokio::test]
+    async fn commands_run_in_bash() {
+        if crate::web::find_executable("bash").is_none() {
+            return;
+        }
+        let script = "s=BTC/USD; echo ${s//\\//_}; [[ $s == BTC* ]] && cat <(echo sub)";
+        let out = run(script, Duration::from_secs(10), None).await;
+        assert!(
+            out.text.contains("BTC_USD") && out.text.contains("sub"),
+            "{}",
+            out.text
+        );
+        assert!(
+            ShellTool
+                .description()
+                .starts_with("Run a command with bash -c in the project")
+        );
     }
 
     #[tokio::test]

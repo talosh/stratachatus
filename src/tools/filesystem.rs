@@ -1,12 +1,13 @@
 //! File tools: read_file, write_file, edit_file, list_files, grep.
 //! Relative paths are relative to the project directory (the process cwd).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 
 use crate::tools::Tool;
 
@@ -15,6 +16,11 @@ const MAX_LINE_CHARS: usize = 2000;
 const MAX_LIST: usize = 500;
 const DEFAULT_GREP: usize = 100;
 const MAX_GREP: usize = 500;
+const GREP_SECS: u64 = 30;
+/// Larger files are left out of a grep over a directory (rg only).
+const GREP_FILE_LIMIT: &str = "100M";
+/// Output grep reads before it stops the search.
+const GREP_MAX_BYTES: usize = 20_000_000;
 /// Directories skipped by list_files patterns and grep unless named.
 const NOISE_DIRS: [&str; 5] = [".git", "target", "node_modules", ".venv", "__pycache__"];
 
@@ -51,7 +57,9 @@ impl Tool for ReadFileTool {
     }
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args: ReadFileArgs = serde_json::from_str(arguments)?;
-        let meta = tokio::fs::metadata(&args.path).await?;
+        let meta = tokio::fs::metadata(&args.path)
+            .await
+            .map_err(|e| no_file(&args.path, e))?;
         if meta.is_dir() {
             bail!("{} is a directory; use list_files", args.path);
         }
@@ -69,6 +77,107 @@ impl Tool for ReadFileTool {
             args.limit.unwrap_or(DEFAULT_READ_LINES),
         ))
     }
+}
+
+/// Why `path` could not be opened. For a missing file: which part of the path is
+/// missing, and what is there with a similar name.
+fn no_file(path: &str, e: std::io::Error) -> anyhow::Error {
+    if e.kind() != std::io::ErrorKind::NotFound {
+        return anyhow::anyhow!("{path}: {e}");
+    }
+    let similar = similar_paths(Path::new(path));
+    let hint = if similar.is_empty() {
+        "Look for it with list_files.".to_string()
+    } else {
+        format!("Similar: {}", similar.join(", "))
+    };
+    match missing_dir(Path::new(path)) {
+        Some(d) => anyhow::anyhow!(
+            "No such file: {path} (there is no directory {}). {hint}",
+            d.display()
+        ),
+        None => anyhow::anyhow!("No such file: {path}. {hint}"),
+    }
+}
+
+/// The first directory of `path` that does not exist.
+fn missing_dir(path: &Path) -> Option<&Path> {
+    let dirs: Vec<&Path> = path.ancestors().skip(1).collect();
+    dirs.into_iter()
+        .rev()
+        .find(|d| !d.as_os_str().is_empty() && !d.exists())
+}
+
+/// Up to 3 paths that `path` may have meant: the same name in a directory next
+/// to it, then similar names where the path stops existing.
+fn similar_paths(path: &Path) -> Vec<String> {
+    const MAX_ENTRIES: usize = 50_000;
+    let dir_of = |p: &Path| match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let shown = |p: &Path| p.strip_prefix(".").unwrap_or(p).display().to_string();
+    let entries = |d: &Path| {
+        std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .take(MAX_ENTRIES)
+            .flatten()
+    };
+    let Some(name) = path.file_name() else {
+        return Vec::new();
+    };
+    let parent = dir_of(path);
+    let mut found: Vec<String> = entries(&dir_of(&parent))
+        .map(|e| e.path())
+        .filter(|d| *d != parent && d.join(name).exists())
+        .map(|d| shown(&d.join(name)))
+        .collect();
+    found.sort();
+    let missing = missing_dir(path).unwrap_or(path);
+    let want = missing
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut near: Vec<(f64, String)> = entries(&dir_of(missing))
+        .filter_map(|e| {
+            let score = likeness(&want, &e.file_name().to_string_lossy());
+            (score >= 0.6).then(|| (score, shown(&e.path())))
+        })
+        .collect();
+    near.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.extend(near.into_iter().map(|(_, p)| p));
+    found.truncate(3);
+    found
+}
+
+/// How alike two file names are, from 0 to about 1.3: the letter pairs they
+/// share, and more for the same first word when it has a number (S3580_...).
+fn likeness(a: &str, b: &str) -> f64 {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let pairs = |s: &str| {
+        let c: Vec<char> = s.chars().collect();
+        c.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()
+    };
+    let (pa, mut pb) = (pairs(&a), pairs(&b));
+    let total = pa.len() + pb.len();
+    if total == 0 {
+        return 0.0;
+    }
+    let mut same = 0;
+    for p in &pa {
+        if let Some(i) = pb.iter().position(|q| q == p) {
+            pb.swap_remove(i);
+            same += 1;
+        }
+    }
+    let word = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .next()
+            .filter(|w| w.len() > 2 && w.contains(|c: char| c.is_ascii_digit()))
+            .map(String::from)
+    };
+    let id = word(&a).is_some() && word(&a) == word(&b);
+    2.0 * f64::from(same) / total as f64 + if id { 0.3 } else { 0.0 }
 }
 
 /// `cat -n`-style view of lines `offset..offset+limit` (1-based).
@@ -192,7 +301,9 @@ impl Tool for EditFileTool {
         if args.old_string.is_empty() {
             bail!("old_string is empty; use write_file to create a file");
         }
-        let contents = tokio::fs::read_to_string(&args.path).await?;
+        let contents = tokio::fs::read_to_string(&args.path)
+            .await
+            .map_err(|e| no_file(&args.path, e))?;
         let lines = match_lines(&contents, &args.old_string);
         match lines.len() {
             0 => bail!(
@@ -376,7 +487,9 @@ impl Tool for GrepTool {
     }
     fn description(&self) -> &str {
         "Search file contents with a regular expression; returns path:line:text. Skips \
-         binary files and .git/target/node_modules."
+         binary files, .git/target/node_modules and, in a directory, files over 100 MB (name such \
+         a file to search it). Stops after 30 s with what it has found: in a large directory give \
+         a glob or a narrower path."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -398,6 +511,8 @@ impl Tool for GrepTool {
         if crate::web::find_executable("rg").is_some() {
             cmd = tokio::process::Command::new("rg");
             cmd.args(["--line-number", "--no-heading", "--color", "never"]);
+            // A file named as the path is searched whatever its size.
+            cmd.args(["--max-filesize", GREP_FILE_LIMIT]);
             if args.ignore_case {
                 cmd.arg("-i");
             }
@@ -425,11 +540,13 @@ impl Tool for GrepTool {
             .arg(&args.path)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
-        let out = match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
-            Ok(r) => r?,
-            Err(_) => bail!("grep timed out after 30 s; narrow the path or pattern"),
-        };
-        match out.status.code() {
+        if Path::new(&args.path).is_file() {
+            // Matches of one large file come as they are found.
+            cmd.arg("--line-buffered");
+        }
+        let out = search(cmd, Duration::from_secs(GREP_SECS), GREP_MAX_BYTES).await?;
+        match out.code {
+            _ if out.stopped.is_some() => {}
             Some(0) => {}
             Some(1) => return Ok("(no matches)".into()),
             // Some files could not be read; the matches are still good.
@@ -452,7 +569,18 @@ impl Tool for GrepTool {
                 lines.len() - max
             ));
         }
-        if !out.status.success() {
+        if let Some(why) = out.stopped {
+            if lines.is_empty() {
+                bail!(
+                    "grep {why} and found nothing until then; not all files were searched. Narrow \
+                     the path or give a glob, or run it with bg_run and shell"
+                );
+            }
+            result.push(format!(
+                "[grep {why}: not all files were searched. Narrow the path or give a glob for the \
+                 rest]"
+            ));
+        } else if out.code != Some(0) {
             let err = String::from_utf8_lossy(&out.stderr);
             let n = err.lines().count();
             result.push(format!(
@@ -465,10 +593,84 @@ impl Tool for GrepTool {
     }
 }
 
+/// What a search printed, and why it was stopped before its end.
+struct Found {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stopped: Option<String>,
+}
+
+/// Run a search for at most `limit` and `max_bytes` of output. What it printed
+/// until then is kept, up to its last whole line.
+async fn search(
+    mut cmd: tokio::process::Command,
+    limit: Duration,
+    max_bytes: usize,
+) -> Result<Found> {
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut out = child.stdout.take().expect("piped");
+    let err = child.stderr.take().expect("piped");
+    let errors = tokio::spawn(async move {
+        let mut text = Vec::new();
+        let mut err = err;
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = err.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            // Read on: a full pipe would stop the search.
+            if text.len() < 100_000 {
+                text.extend_from_slice(&buf[..n]);
+            }
+        }
+        text
+    });
+    let mut stdout = Vec::new();
+    let read = async {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let n = out.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<bool, std::io::Error>(true);
+            }
+            stdout.extend_from_slice(&buf[..n]);
+            if stdout.len() >= max_bytes {
+                return Ok(false);
+            }
+        }
+    };
+    let stopped = match tokio::time::timeout(limit, read).await {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some("stopped at too many matches".to_string()),
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => Some(format!("stopped after {} s", limit.as_secs())),
+    };
+    let code = if stopped.is_some() {
+        child.kill().await.ok();
+        let whole = stdout
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
+        stdout.truncate(whole);
+        None
+    } else {
+        child.wait().await?.code()
+    };
+    Ok(Found {
+        code,
+        stdout,
+        stderr: errors.await.unwrap_or_default(),
+        stopped,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("chatus-fs-test-{name}"));
@@ -534,13 +736,93 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("directory"));
+        let e = ReadFileTool
+            .execute(r#"{"path":"/nonexistent/x"}"#)
+            .await
+            .unwrap_err();
         assert!(
-            ReadFileTool
-                .execute(r#"{"path":"/nonexistent/x"}"#)
-                .await
-                .is_err()
+            e.to_string().contains("there is no directory /nonexistent"),
+            "{e}"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_names_similar_ones() {
+        let dir = temp_dir("missing");
+        for f in [
+            "studies/S3580_multi_asset_allocation.md",
+            "studies/S3581_multi_asset_review.md",
+            "studies/unrelated.txt",
+            "notes/audit3.md",
+        ] {
+            let f = dir.join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        }
+        let read = async |p: &str| {
+            let p = dir.join(p).display().to_string();
+            let e = ReadFileTool
+                .execute(&args(serde_json::json!({"path": p})))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.starts_with(&format!("No such file: {p}")), "{e}");
+            e
+        };
+        let e = read("studies/S3580_multi_asset_allocation_RESULTS.md").await;
+        let first = e.split("Similar: ").nth(1).unwrap();
+        assert!(
+            first
+                .split(", ")
+                .next()
+                .unwrap()
+                .ends_with("studies/S3580_multi_asset_allocation.md"),
+            "{e}"
+        );
+        assert!(!e.contains("unrelated"), "{e}");
+        let e = read("studies/audit3.md").await;
+        assert!(
+            e.contains("notes/audit3.md"),
+            "in the directory next to it: {e}"
+        );
+        let e = read("study/S3580_multi_asset_allocation.md").await;
+        assert!(e.contains("there is no directory"), "{e}");
+        assert!(e.contains("studies/S3580_multi_asset_allocation.md"), "{e}");
+        let e = read("studies/zzz.bin").await;
+        assert!(e.contains("list_files"), "{e}");
+        let e = EditFileTool
+            .execute(&args(serde_json::json!({
+                "path": dir.join("notes/audit4.md").display().to_string(),
+                "old_string": "x", "new_string": "y"
+            })))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("notes/audit3.md"), "{e}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_search_keeps_what_it_found_when_stopped() {
+        let sh = |script: &str| {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", script]).kill_on_drop(true);
+            c
+        };
+        let slow = sh("echo a:1:x; printf half; exec sleep 30");
+        let r = search(slow, Duration::from_secs(1), 1000).await.unwrap();
+        assert_eq!(r.stdout, b"a:1:x\n", "whole lines only");
+        assert_eq!(r.stopped.as_deref(), Some("stopped after 1 s"));
+        let endless = sh("while :; do echo a:1:x; done");
+        let r = search(endless, Duration::from_secs(20), 1000)
+            .await
+            .unwrap();
+        assert!(r.stdout.len() >= 900 && r.stopped.is_some());
+        let done = sh("echo a:1:x; echo bad >&2; exit 2");
+        let r = search(done, Duration::from_secs(20), 1000).await.unwrap();
+        assert_eq!((r.code, r.stopped), (Some(2), None));
+        assert_eq!(r.stderr, b"bad\n");
     }
 
     #[test]
