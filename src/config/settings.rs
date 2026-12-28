@@ -755,8 +755,10 @@ impl Default for BackgroundConfig {
 impl AppConfig {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         if path.exists() {
-            let contents = std::fs::read_to_string(path)?;
-            Ok(toml::from_str(&contents)?)
+            use anyhow::Context;
+            let contents = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            toml::from_str(&contents).with_context(|| format!("{} has a mistake", path.display()))
         } else {
             Ok(Self::default())
         }

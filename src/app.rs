@@ -994,7 +994,13 @@ impl App {
         if let Some(parsed) = crate::memory::parse_command(input) {
             match parsed {
                 Ok(cmd) => self.dispatch_memory_command(cmd),
-                Err(msg) => self.messages.push(crate::app::ChatEntry::System(msg)),
+                Err(msg) => {
+                    let name = input.split_whitespace().next().unwrap_or("");
+                    self.messages.push(crate::app::ChatEntry::System(format!(
+                        "{name}: {msg}. {}",
+                        crate::app_commands::usage(name)
+                    )));
+                }
             }
             return;
         }
@@ -1159,6 +1165,10 @@ impl App {
                 };
                 self.messages.push(ChatEntry::System(text));
             }
+            "/context" if arg.is_some_and(|a| !a.is_empty()) => {
+                let text = crate::app_commands::unknown_sub(cmd, arg.unwrap_or(""));
+                self.messages.push(ChatEntry::System(text));
+            }
             "/context" => {
                 let report = self.context_report();
                 self.messages.push(ChatEntry::Styled(report));
@@ -1206,8 +1216,8 @@ impl App {
                                 let _ = tx.send(AppEvent::ModelsLoaded(models));
                             }
                             Err(e) => {
-                                let _ =
-                                    tx.send(AppEvent::Error(format!("Failed to list models: {e}")));
+                                let _ = tx
+                                    .send(AppEvent::Error(format!("Failed to list models: {e:#}")));
                             }
                         }
                     });
@@ -1229,8 +1239,9 @@ impl App {
                         let available: Vec<&str> =
                             self.config.servers.keys().map(|s| s.as_str()).collect();
                         self.messages.push(ChatEntry::System(format!(
-                            "Unknown server '{name}'. Available: {}",
-                            available.join(", ")
+                            "Unknown server '{name}'. Available: {} ([servers] in {})",
+                            available.join(", "),
+                            crate::config::shown("config.toml")
                         )));
                     }
                 } else {
@@ -1294,9 +1305,10 @@ impl App {
             "/init" => {
                 let agents_path = self.project_dir.join("AGENTS.md");
                 if agents_path.exists() {
-                    self.messages.push(ChatEntry::System(
-                        "AGENTS.md already exists. Edit it directly to update.".into(),
-                    ));
+                    self.messages.push(ChatEntry::System(format!(
+                        "{} already exists. Edit it, or ask the model to.",
+                        agents_path.display()
+                    )));
                 } else {
                     self.messages.push(ChatEntry::System(
                         "Generating AGENTS.md for this project...".into(),
@@ -1364,10 +1376,13 @@ impl App {
         use crate::memory::{Command, Scope, save_ack};
         let Some(ref svc) = self.memory else {
             self.messages.push(crate::app::ChatEntry::System(format!(
-                "memory disabled: {}",
+                "Memory is off: {}",
                 self.memory_disabled_reason
-                    .as_deref()
-                    .unwrap_or("not enabled")
+                    .clone()
+                    .unwrap_or_else(|| format!(
+                        "[memory] enabled = true in {} turns it on, from the next start",
+                        crate::config::shown("config.toml")
+                    ))
             )));
             return;
         };
@@ -1386,7 +1401,9 @@ impl App {
                                 tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "the memory was not saved: {e}"
+                            )));
                         }
                     }
                 });
@@ -1401,7 +1418,7 @@ impl App {
                     .and_then(|m| m.content.clone());
                 let Some(content) = last_asst else {
                     self.messages.push(crate::app::ChatEntry::System(
-                        "no assistant turn to remember".into(),
+                        "There is no reply yet to remember.".into(),
                     ));
                     return;
                 };
@@ -1412,7 +1429,9 @@ impl App {
                                 tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "the memory was not saved: {e}"
+                            )));
                         }
                     }
                 });
@@ -1425,11 +1444,24 @@ impl App {
                                 tx.send(crate::event::AppEvent::Notice(format!("forgot #{id}")));
                         }
                         Ok(false) => {
-                            let _ =
-                                tx.send(crate::event::AppEvent::Notice(format!("no memory #{id}")));
+                            let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                                "There is no {} memory #{id}. /memory lists them{}.",
+                                if scope == Scope::Global {
+                                    "global"
+                                } else {
+                                    "project"
+                                },
+                                if scope == Scope::Global {
+                                    ""
+                                } else {
+                                    "; a global one needs /forget --global"
+                                }
+                            )));
                         }
                         Err(e) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("forget: {e}")));
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "memory #{id} was not deleted: {e}"
+                            )));
                         }
                     }
                 });
@@ -1459,8 +1491,9 @@ impl App {
                                 }
                             }
                             Err(e) => {
-                                let _ =
-                                    tx.send(crate::event::AppEvent::Error(format!("list: {e}")));
+                                let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                    "memories were not listed: {e}"
+                                )));
                             }
                         }
                     }
@@ -1478,7 +1511,9 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("export: {e}")));
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "memories were not exported: {e}"
+                            )));
                         }
                     }
                 });
@@ -1509,8 +1544,9 @@ impl App {
                                 }
                             }
                             Err(e) => {
-                                let _ = tx
-                                    .send(crate::event::AppEvent::Error(format!("organize: {e}")));
+                                let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                    "memories were not filed: {e}"
+                                )));
                                 break;
                             }
                         }
@@ -1521,16 +1557,12 @@ impl App {
                     )));
                 });
             }
-            Command::Reindex | Command::Accept => {
-                self.messages.push(crate::app::ChatEntry::System(
-                    "reindex/accept not implemented yet".into(),
-                ));
-            }
             Command::Disable => {
                 self.memory = None;
-                self.memory_disabled_reason = Some("user /memory disable".into());
+                self.memory_disabled_reason =
+                    Some("/memory disable, until chatus is restarted".into());
                 self.messages.push(crate::app::ChatEntry::System(
-                    "memory disabled for this session".into(),
+                    "Memory is off until chatus is restarted.".into(),
                 ));
             }
         }
@@ -1647,7 +1679,7 @@ impl App {
         self.stop_turn();
         self.unqueue_input();
         self.messages.push(ChatEntry::System("Stopped.".into()));
-        self.auto_hold("Ctrl+C");
+        self.auto_hold("the turn was stopped");
     }
 
     pub fn handle_stream_failed(&mut self, error: String) {
@@ -2019,7 +2051,11 @@ impl App {
                     item.done = true;
                     Ok(format!("Completed: {}", item.text))
                 } else {
-                    Err(format!("Invalid todo index: {}", args.index))
+                    Err(format!(
+                        "Invalid todo index: {} (there are {}, counted from 0)",
+                        args.index,
+                        self.todo_items.len()
+                    ))
                 }
             }
             Err(e) => Err(format!("Invalid todo_complete arguments: {e}")),

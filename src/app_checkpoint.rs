@@ -75,8 +75,9 @@ impl App {
             Outcome::Unsupported(why) => {
                 self.messages.push(ChatEntry::System(format!(
                     "Checkpoints are not saved: {why}. On a strata server on this machine, \
-                     [seamless] records_file = \"…/seamless/records.json\" in config.toml reads \
-                     them from its records file."
+                     [seamless] records_file = \"…/seamless/records.json\" in {} reads \
+                     them from its records file.",
+                    crate::config::shown("config.toml")
                 )));
                 self.checkpoint_off = Some(why);
             }
@@ -99,7 +100,7 @@ impl App {
     pub fn handle_checkpoint_command(&mut self, arg: Option<&str>) {
         let mut words = arg.unwrap_or("").split_whitespace();
         let verb = words.next().unwrap_or("list");
-        let pick = words.next().and_then(|n| n.parse::<usize>().ok());
+        let pick = words.next();
         let Some(dir) = self.checkpoint_dir() else {
             self.messages.push(ChatEntry::System(
                 "Checkpoints need the saved chat (this session does not save it).".into(),
@@ -121,10 +122,19 @@ impl App {
                     self.maybe_checkpoint();
                 }
             }
-            "start" | "new" => self.start_from_checkpoint(&dir, pick.unwrap_or(1)),
-            other => self.messages.push(ChatEntry::System(format!(
-                "/checkpoint: unknown '{other}'. /checkpoint [list|save|start [N]]"
-            ))),
+            // Not the newest for a number that is none: it starts a new chat.
+            "start" | "new" => match pick.map_or(Ok(1), str::parse::<usize>) {
+                Ok(n) if n > 0 => self.start_from_checkpoint(&dir, n),
+                _ => self
+                    .messages
+                    .push(ChatEntry::System(crate::app_commands::usage("/checkpoint"))),
+            },
+            other => self
+                .messages
+                .push(ChatEntry::System(crate::app_commands::unknown_sub(
+                    "/checkpoint",
+                    other,
+                ))),
         }
     }
 
@@ -170,7 +180,7 @@ impl App {
     fn start_from_checkpoint(&mut self, dir: &std::path::Path, n: usize) {
         if !self.idle() {
             self.messages.push(ChatEntry::System(
-                "/checkpoint start: wait for the turn to end (or stop it with Esc) first.".into(),
+                "/checkpoint start: wait for the turn to end (or /stop it) first.".into(),
             ));
             return;
         }

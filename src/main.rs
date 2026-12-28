@@ -182,7 +182,7 @@ async fn main() -> Result<()> {
         match s.load_last() {
             Ok(chat) => saved_chat = chat,
             Err(e) => {
-                eprintln!("chatus: cannot continue: {e}");
+                eprintln!("chatus: cannot continue: {e}\nWithout -c chatus starts a new chat.");
                 std::process::exit(1);
             }
         }

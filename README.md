@@ -130,11 +130,10 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 
 ### Slash Commands
 
-| Command | Action |
-|---------|--------|
-| `/remember <text>` | Save a curated memory (user preference, project fact, etc.) |
-| `/forget <id>` | Delete a memory by ID |
-| `/memory [limit]` | List recent memories |
+`/remember`, `/remember-this`, `/forget` and `/memory`: see [Usage](#usage).
+`/remember` saves for this folder; with `--global` for all folders, and with
+`--kind=user|feedback|project|reference` it says what the note is about (else
+`project`). `/forget` takes `--global` too, for the id of a global memory.
 
 ### The memory tool and the table of contents
 
@@ -474,6 +473,7 @@ chatus          # normal mode
 chatus --continue   # (-c) go on with the last chat in this folder
 chatus --yolo   # skip all permission prompts
 chatus --ask    # ask before running tools, even with yolo = true in the config
+chatus --version    # (-V); --help (-h) lists the options
 ```
 
 To skip the prompts every time, set `yolo = true` under `[defaults]` in
@@ -651,7 +651,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 |---------|--------|
 | `/model [name]` | Switch model or list available |
 | `/server [name]` | Switch server or list configured |
-| `/tools` | List active tools |
+| `/tools` | List active tools and their size in the prompt |
 | `/skills` | List skills |
 | `/tasks` | Show the full task list in the chat |
 | `/thinking` | Toggle thinking display |
@@ -659,24 +659,28 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/mouse` | Toggle mouse-wheel scrolling |
 | `/init` | Generate AGENTS.md for the project |
 | `/remember <text>` | Save a memory (if memory enabled) |
+| `/remember-this` | Save the last reply as a memory |
 | `/forget <id>` | Delete a memory by ID |
-| `/memory` | List recent memories |
+| `/memory [list [--global\|--project]\|organize\|export\|disable]` | List the newest memories; file them under topics; write them as files; no memory until a restart |
 | `/clear` | Clear conversation (runs extraction if enabled) |
-| `/context` | Context window breakdown (grid by category, auto-compact threshold) |
+| `/context [summary\|log]` | Context window breakdown (grid by category, auto-compact threshold); the last summary; what compaction did |
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
 | `/history` | What is kept: entries on screen, the saved chat, the compression ledger, the transcript log |
 | `/btw <question>` | Side question about the conversation, answered in a panel below the chat while the model keeps working; not added to the conversation (Esc closes it) |
 | `/checkpoint [list\|save\|start [N]]` | The server's compactions, saved as checkpoints; start a new chat from one |
-| `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`; only the model's own levels when the server reports them) |
-| `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
+| `/think [default\|off\|low\|medium\|high\|max\|budget <tokens\|off>]` | Show or set the thinking level (sent as `reasoning_effort`; only the model's own levels when the server reports them), or a hard cap on thinking tokens (`reasoning_budget_tokens`). Also `/effort` |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
-| `/schedule [run NAME\|pause\|resume\|stop\|start\|reload]` | Scheduled messages and continuous operation from `SCHEDULE.md` |
+| `/schedule [list\|start\|stop\|pause\|resume\|run NAME\|reload]` | Scheduled messages and continuous operation from `SCHEDULE.md`: `stop` holds and `start` goes on with continuous operation, `pause` and `resume` are for everything scheduled |
+| `/events` | Event sources (`[[events]]`): state and counts |
 | `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens, last speed |
-| `/stop` | Stop the model and its tools (or a compaction) |
+| `/stop` | Stop the model and its tools, or a compaction. Stopping a turn also holds continuous operation (`/schedule start` goes on) |
 | `/always [pattern]`, `/allow`, `/deny` | Answer a permission prompt (see Tools) |
 | `/rules [remove N]` | What is always allowed in this folder; remove a rule |
-| `/help [command]` | Show all commands, or one |
+| `/help [command]` | Show all commands and keys, or one command with its subcommands |
 | `/exit`, `/quit` | Quit (runs extraction if enabled) |
+
+After a command and a space, the menu lists its subcommands: `↑` `↓` choose, `Tab`
+or `Enter` fills one in, and the next `Enter` runs it.
 
 Skills are invoked by name: `/review`, `/explain`, etc.
 
@@ -1376,7 +1380,8 @@ exec` need no `nohup … &`, which chatus cannot follow. The chat is saved befor
 cycle. The header shows the cycle and what is going on, e.g. `↻ cycle 14 ·
 waiting · next cycle 14:32:10 (pause)`.
 
-Ctrl+C holds the loop, as does `/schedule stop`; `/schedule start` goes on at
+Ctrl+C while the model works stops the turn and holds the loop (between cycles
+it quits); `/schedule stop` holds it and lets a running turn end; `/schedule start` goes on at
 once, and `/schedule pause` stops it with the other messages. The first cycle
 comes a minute after chatus starts, so `chatus -c` picks the loop up again
 after a restart.

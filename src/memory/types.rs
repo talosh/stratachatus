@@ -116,7 +116,7 @@ impl fmt::Display for MemoryError {
             MemoryError::SchemaTooNew { found, supported } => {
                 write!(f, "schema version {found} newer than supported {supported}")
             }
-            MemoryError::Disabled(reason) => write!(f, "disabled: {reason}"),
+            MemoryError::Disabled(reason) => write!(f, "{reason}"),
             MemoryError::BadExtraction => write!(f, "the model did not return valid JSON"),
         }
     }

@@ -357,7 +357,10 @@ impl App {
                         }
                         Err(e) => (e, false),
                     },
-                    Err(e) => (format!("Invalid bg_cancel arguments: {e}"), false),
+                    Err(e) => (
+                        crate::tools::bad_arguments(&crate::tools::background::BgCancelTool, &e),
+                        false,
+                    ),
                 }
             }
             _ => return None,
@@ -519,7 +522,9 @@ impl App {
             }
             crate::event::AppEvent::McpError { server_name, error } => {
                 self.messages.push(ChatEntry::System(format!(
-                    "MCP '{server_name}' failed: {error}"
+                    "MCP '{server_name}' failed: {error}. Its entry is in {}; the next start of chatus \
+                     tries again.",
+                    crate::config::shown("mcp.json")
                 )));
             }
             _ => {}
@@ -546,12 +551,13 @@ pub fn project_mcp_notice(
     names.sort();
     Some(format!(
         "{} defines MCP server(s) {}; they were not started (a repository could run any \
-         command this way). To use them, copy them into ~/.config/chatus/mcp.json.",
+         command this way). To use them, copy them into {}.",
         path.display(),
         names
             .iter()
             .map(|n| n.as_str())
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", "),
+        crate::config::shown("mcp.json")
     ))
 }

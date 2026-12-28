@@ -664,7 +664,8 @@ impl App {
                 if !store.failed {
                     store.failed = true;
                     self.messages.push(ChatEntry::System(format!(
-                        "This chat could not be saved for --continue: {e}"
+                        "This chat could not be saved for --continue in {}: {e}. The next save tries again.",
+                        store.dir.display()
                     )));
                 }
             }

@@ -155,8 +155,11 @@ impl App {
             let src = match events::resolve(c, mcp) {
                 Ok(s) => s,
                 Err(e) => {
-                    self.messages
-                        .push(ChatEntry::System(format!("Events '{}': {e}", c.name)));
+                    self.messages.push(ChatEntry::System(format!(
+                        "Events '{}' ([[events]] in {}): {e}",
+                        c.name,
+                        crate::config::shown("config.toml")
+                    )));
                     continue;
                 }
             };
@@ -424,9 +427,13 @@ impl App {
     /// `/events`
     pub fn events_report(&self) -> String {
         if self.events.sources.is_empty() {
-            return "No event sources. Add `[[events]]` to config.toml, for example:\n\
-                    [[events]]\nname = \"market\"\nmcp = \"dzambala\"   # address and token of this server in mcp.json"
-                .into();
+            return format!(
+                "No event sources. Add `[[events]]` to {}, for example:\n\
+                 [[events]]\nname = \"market\"\nmcp = \"dzambala\"   # address and token of this \
+                 server in {}",
+                crate::config::shown("config.toml"),
+                crate::config::shown("mcp.json")
+            );
         }
         let mut out = String::new();
         for s in &self.events.sources {

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
@@ -63,7 +63,9 @@ impl Tool for ReadFileTool {
         if meta.is_dir() {
             bail!("{} is a directory; use list_files", args.path);
         }
-        let bytes = tokio::fs::read(&args.path).await?;
+        let bytes = tokio::fs::read(&args.path)
+            .await
+            .map_err(|e| no_file(&args.path, e))?;
         if bytes[..bytes.len().min(8192)].contains(&0) {
             bail!(
                 "{} looks binary ({} bytes); inspect it with shell (file, xxd | head) if needed",
@@ -249,9 +251,13 @@ impl Tool for WriteFileTool {
         if let Some(parent) = Path::new(&args.path).parent()
             && !parent.as_os_str().is_empty()
         {
-            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("cannot create the directory {}", parent.display()))?;
         }
-        tokio::fs::write(&args.path, &args.content).await?;
+        tokio::fs::write(&args.path, &args.content)
+            .await
+            .with_context(|| format!("cannot write {}", args.path))?;
         Ok(format!(
             "{} {} ({} lines, {} bytes)",
             if existed { "Overwrote" } else { "Created" },
@@ -324,7 +330,9 @@ impl Tool for EditFileTool {
         } else {
             contents.replacen(&args.old_string, &args.new_string, 1)
         };
-        tokio::fs::write(&args.path, &updated).await?;
+        tokio::fs::write(&args.path, &updated)
+            .await
+            .with_context(|| format!("cannot write {}", args.path))?;
         Ok(format!(
             "Edited {}: {} replacement{} (line{} {})",
             args.path,
@@ -422,7 +430,9 @@ impl Tool for ListFilesTool {
         let base = if base.is_empty() { "/" } else { base };
         let mut entries: Vec<String> = match &args.pattern {
             None => {
-                let mut rd = tokio::fs::read_dir(base).await?;
+                let mut rd = tokio::fs::read_dir(base)
+                    .await
+                    .map_err(|e| no_file(base, e))?;
                 let mut v = Vec::new();
                 while let Some(e) = rd.next_entry().await? {
                     let name = e.file_name().to_string_lossy().into_owned();
@@ -507,6 +517,9 @@ impl Tool for GrepTool {
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args: GrepArgs = serde_json::from_str(arguments)?;
         let max = args.max_results.unwrap_or(DEFAULT_GREP).clamp(1, MAX_GREP);
+        if let Err(e) = tokio::fs::metadata(&args.path).await {
+            return Err(no_file(&args.path, e));
+        }
         let mut cmd;
         if crate::web::find_executable("rg").is_some() {
             cmd = tokio::process::Command::new("rg");

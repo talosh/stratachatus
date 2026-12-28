@@ -223,7 +223,7 @@ pub fn parse_command(arg: Option<&str>) -> Command {
     let first = parts.next().unwrap_or("");
     if first.eq_ignore_ascii_case("budget") {
         return match parts.next() {
-            None => Command::Invalid("usage: /think budget <tokens|off>".into()),
+            None => Command::Invalid("budget needs a number of tokens, or off".into()),
             Some(v) if Level::parse(v) == Some(Level::Off) || v == "default" => {
                 Command::Budget(None)
             }
@@ -235,9 +235,7 @@ pub fn parse_command(arg: Option<&str>) -> Command {
     }
     match Level::parse(first) {
         Some(l) => Command::Set(l),
-        None => Command::Invalid(format!(
-            "unknown level '{first}'. Levels: default, off, low, medium, high, max"
-        )),
+        None => Command::Invalid(format!("unknown level '{first}'")),
     }
 }
 

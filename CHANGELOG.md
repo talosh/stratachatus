@@ -17,6 +17,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script or command that changes the same files. `read-only` still refuses edits and commands
   that change things.
 
+## [0.5.85] - 2026-12-28
+
+Help that is complete, and errors that say what to do. `/schedule stop` and `start` worked but no list of commands had them, nor
+`/memory disable`, `/think budget`, `/remember --global` and others.
+
+### Added
+
+- `/help NAME` explains a command's subcommands and options, e.g. `/help schedule`. `/help` lists all keys.
+- After a command and a space, the menu lists its subcommands. Tab or Enter fills one in; the next Enter
+  runs it.
+- `/memory list` takes `--global` and `--project`; `/forget` takes `#42` as well as `42`.
+
+### Changed
+
+- The menu, `/help` and the errors for a wrong subcommand come from one table. Tests check that each
+  subcommand in it works and that the README lists every command.
+- `/schedule resume` says so when continuous operation is still held.
+- `/context` with an unknown word is an error; it used to show the normal report.
+- Error messages say which file they are about, what there is instead, and what to do:
+  - `/schedule start`, `stop` and `run` name the schedule files, the entries there are, an entry that is
+    switched off, and the mistakes in the files. Mistakes name the setting (`pause: ...`).
+  - A mistake in `config.toml` or `mcp.json` names the file at the start. Hints about them give the path.
+  - Wrong tool arguments: the model is told which ones the tool takes.
+  - A path that does not exist is answered with similar ones in `list_files` and `grep` too, and a
+    failed write names the file.
+  - Memory, saved chat, transcript log, `/server`, `/model`, `[[events]]`, `bg_cancel` and MCP server
+    errors name the file, the server or the choices.
+
+### Fixed
+
+- `/checkpoint start` with something that is no number started a chat from the newest checkpoint.
+- An MCP call whose arguments are broken JSON was sent without arguments. It is not sent now, and the
+  model is told.
+- A `SCHEDULE.md` that exists but cannot be read was passed over in silence. It is reported now.
+- "Continuous operation held" named Ctrl+C also after `/stop` or Esc. The note at its start said that
+  Ctrl+C holds it, but between cycles Ctrl+C quits.
+- `/help` did not know `/effort` and `/checkpoints`.
+- The README did not have `/events` and `/remember-this`, and showed a `/memory [limit]` that never was.
+
+### Removed
+
+- `/memory reindex` and `/memory accept`, which only said that they were not implemented.
+
 ## [0.5.84] - 2026-12-27
 
 Random prompts can be combined. Also fixes for the errors that came up most in the trading loop's logs of

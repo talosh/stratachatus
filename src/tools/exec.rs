@@ -122,6 +122,14 @@ async fn run_tool(
     env: &ExecEnv,
     live: Option<mpsc::UnboundedSender<String>>,
 ) -> (String, bool) {
+    let builtin: Option<&dyn Tool> = match name {
+        "read_file" => Some(&ReadFileTool),
+        "write_file" => Some(&WriteFileTool),
+        "edit_file" => Some(&EditFileTool),
+        "list_files" => Some(&ListFilesTool),
+        "grep" => Some(&GrepTool),
+        _ => None,
+    };
     let result = match name {
         "shell" => {
             let Some(command) = crate::tools::shell::extract_command(arguments) else {
@@ -134,11 +142,7 @@ async fn run_tool(
             let out = crate::tools::shell::run(&command, timeout, live).await;
             return (out.text, out.success);
         }
-        "read_file" => ReadFileTool.execute(arguments).await,
-        "write_file" => WriteFileTool.execute(arguments).await,
-        "edit_file" => EditFileTool.execute(arguments).await,
-        "list_files" => ListFilesTool.execute(arguments).await,
-        "grep" => GrepTool.execute(arguments).await,
+        _ if let Some(t) = builtin => t.execute(arguments).await,
         n if crate::web::handles(n) => crate::web::execute(n, arguments).await,
         crate::memory::tool::NAME => {
             return crate::memory::tool::execute(env.memory.as_deref(), arguments).await;
@@ -148,7 +152,13 @@ async fn run_tool(
     };
     match result {
         Ok(text) => (text, true),
-        Err(e) => (format!("{e:#}"), false),
+        Err(e) => match builtin {
+            // Only the arguments are read without a context of their own.
+            Some(t) if e.chain().count() == 1 && e.is::<serde_json::Error>() => {
+                (crate::tools::bad_arguments(t, &e), false)
+            }
+            _ => (format!("{e:#}"), false),
+        },
     }
 }
 
@@ -164,10 +174,31 @@ async fn run_mcp(
         return (format!("Unknown MCP tool: {name}"), false);
     };
     let Some(srv) = env.mcp_servers.get(server) else {
-        return (format!("MCP server '{server}' is not connected"), false);
+        return (
+            format!(
+                "MCP server '{server}' is not connected (its entry is in {})",
+                crate::config::shown("mcp.json")
+            ),
+            false,
+        );
     };
-    let args: serde_json::Value =
-        serde_json::from_str(arguments).unwrap_or(serde_json::Value::Object(Default::default()));
+    let args: serde_json::Value = if arguments.trim().is_empty() {
+        serde_json::Value::Object(Default::default())
+    } else {
+        match serde_json::from_str(arguments) {
+            Ok(v) => v,
+            // Not a call without arguments: that could do something else.
+            Err(e) => {
+                return (
+                    format!(
+                        "Invalid arguments for {name}: not valid JSON ({e}). Nothing was sent to \
+                         the server."
+                    ),
+                    false,
+                );
+            }
+        }
+    };
     // A transport that can, takes several calls at once: the lock is held
     // only to get its handle, so a long call (a Claude or Codex task) does
     // not hold up others to the same server.
@@ -178,7 +209,16 @@ async fn run_mcp(
     };
     match out {
         Ok(out) => (out, true),
-        Err(e) => (format!("{e:#}"), false),
+        Err(e) => (named(server, format!("{e:#}")), false),
+    }
+}
+
+/// An error of an MCP server says which one, unless it does.
+fn named(server: &str, error: String) -> String {
+    if error.starts_with("failed to send MCP request") || error.starts_with("MCP server exited") {
+        format!("MCP server '{server}': {error}")
+    } else {
+        error
     }
 }
 
@@ -199,6 +239,48 @@ mod tests {
         assert!(!ok && out.contains("Unknown MCP tool"));
         let (out, ok) = run("shell", r#"{"cmd":"ls"}"#, &env, None).await;
         assert!(!ok && out.contains("must be"));
+        let (out, ok) = run("read_file", r#"{"file":"x"}"#, &env, None).await;
+        assert!(!ok && out.contains("Invalid arguments for read_file: missing field `path`"));
+        assert!(out.contains("path (string, required)"), "{out}");
+    }
+
+    /// Broken JSON is no call without arguments.
+    #[tokio::test]
+    async fn an_mcp_call_with_broken_json_is_not_sent() {
+        struct Never;
+        #[async_trait::async_trait]
+        impl crate::mcp::McpTransport for Never {
+            async fn request(
+                &mut self,
+                method: &str,
+                _: Option<serde_json::Value>,
+            ) -> anyhow::Result<serde_json::Value> {
+                panic!("sent {method}");
+            }
+            async fn notify(
+                &mut self,
+                _: &str,
+                _: Option<serde_json::Value>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let server = McpServer {
+            name: "x".into(),
+            transport: Box::new(Never),
+            tools: vec![],
+            timeout: Duration::from_secs(5),
+            log_path: None,
+        };
+        let env = ExecEnv {
+            mcp_servers: Arc::new([("x".to_string(), Arc::new(Mutex::new(server)))].into()),
+            mcp_tool_map: Arc::new(
+                [("mcp_x_y".to_string(), ("x".to_string(), "y".to_string()))].into(),
+            ),
+            memory: None,
+        };
+        let (out, ok) = run("mcp_x_y", r#"{"qty": "1", "side"#, &env, None).await;
+        assert!(!ok && out.contains("Nothing was sent"), "{out}");
     }
 
     #[tokio::test]

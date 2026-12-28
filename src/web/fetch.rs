@@ -40,7 +40,7 @@ pub async fn run(arguments: &str) -> Result<String> {
     let args: Args = serde_json::from_str(arguments).context("invalid web_fetch arguments")?;
     let url = args.url.trim().to_string();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        bail!("only http(s) URLs are supported");
+        bail!("'{url}' is no web address: it must start with http:// or https://");
     }
     let cfg = &setup().web;
     let cache = cache_path(&url, args.full_page);

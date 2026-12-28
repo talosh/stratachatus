@@ -203,9 +203,10 @@ impl App {
         Some(format!(
             "The server refused the thinking level ({} sent). /think lists the levels; \
              /think default sends none. If the server does not report its levels in \
-             /v1/models, name them in config.toml: [thinking] levels = [\"low\", \
+             /v1/models, name them in {}: [thinking] levels = [\"low\", \
              \"medium\", \"high\"].",
-            self.effective_thinking().wire().unwrap_or("nothing")
+            self.effective_thinking().wire().unwrap_or("nothing"),
+            crate::config::shown("config.toml")
         ))
     }
 
@@ -318,8 +319,9 @@ impl App {
                      (sent as reasoning_effort)\n  /think budget <tokens|off> — hard cap on \
                      thinking tokens\n  Shift+→/← raise or lower the level, Alt+T cycles it · put \"ultrathink\" in a \
                      message for one max-effort turn\n  Start-up default: [defaults] \
-                     reasoning_effort / reasoning_budget_tokens in config.toml",
-                    self.thinking_status()
+                     reasoning_effort / reasoning_budget_tokens in {}",
+                    self.thinking_status(),
+                    crate::config::shown("config.toml")
                 )));
             }
             Command::Set(level) => self.set_thinking_level(level),
@@ -328,9 +330,10 @@ impl App {
                 self.messages
                     .push(ChatEntry::System(self.thinking_status()));
             }
-            Command::Invalid(e) => self
-                .messages
-                .push(ChatEntry::System(format!("/think: {e}"))),
+            Command::Invalid(e) => self.messages.push(ChatEntry::System(format!(
+                "/think: {e}. {}",
+                crate::app_commands::usage("/think")
+            ))),
         }
     }
 
@@ -361,7 +364,7 @@ impl App {
             },
             Some("show") => match (&self.system_prompt_path, self.conversation.first()) {
                 (Some(_), Some(m)) if m.role == "system" => m.content.clone().unwrap_or_default(),
-                _ => "No system prompt (no SYSTEM.md found).".into(),
+                _ => format!("No system prompt (no SYSTEM.md found).\n\n{lookup}"),
             },
             Some("reload") => {
                 if !self.idle() {
@@ -411,7 +414,7 @@ impl App {
                     format!("System prompt reloaded {state}.")
                 }
             }
-            Some(other) => format!("/system: unknown subcommand '{other}' (show|reload)"),
+            Some(other) => crate::app_commands::unknown_sub("/system", other),
         }
     }
 

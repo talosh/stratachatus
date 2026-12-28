@@ -138,8 +138,11 @@ impl App {
                 if !self.transcript_failed {
                     self.transcript_failed = true;
                     self.messages.push(ChatEntry::System(format!(
-                        "The transcript log could not be written ({e}): older entries stay on \
-                         screen until it can, up to twice [history] scrollback."
+                        "The transcript log in {} could not be written ({e}): older entries stay on \
+                         screen until it can, up to twice [history] scrollback.",
+                        self.transcript
+                            .as_ref()
+                            .map_or_else(String::new, |t| t.dir().display().to_string())
                     )));
                 }
                 false

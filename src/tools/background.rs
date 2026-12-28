@@ -33,11 +33,11 @@ pub struct BgRunArgs {
 
 impl BgRunTool {
     pub fn parse_args(arguments: &str) -> std::result::Result<BgRunArgs, String> {
-        let args: BgRunArgs =
-            serde_json::from_str(arguments).map_err(|e| format!("Invalid JSON: {e}"))?;
+        let args: BgRunArgs = serde_json::from_str(arguments)
+            .map_err(|e| crate::tools::bad_arguments(&BgRunTool, &e))?;
         if BLOCKED_BG_TOOLS.contains(&args.tool.as_str()) {
             return Err(format!(
-                "Cannot run '{}' in the background — background tools cannot be nested",
+                "'{}' cannot run in the background: call it directly, not through bg_run",
                 args.tool
             ));
         }
@@ -299,7 +299,7 @@ impl BackgroundTaskManager {
             && existing.status == BackgroundTaskStatus::Running
         {
             return Err(format!(
-                "task with label '{}' is already running",
+                "a task with label '{}' is already running: use another label, or bg_cancel it first",
                 task.label
             ));
         }
@@ -378,13 +378,25 @@ impl BackgroundTaskManager {
     /// Send the abort signal and mark the task as cancelled. Returns an
     /// error if the task does not exist or is not currently running.
     pub fn cancel(&mut self, label: &str) -> Result<(), String> {
+        let mut running: Vec<&str> = self
+            .tasks
+            .values()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .map(|t| t.label.as_str())
+            .collect();
+        running.sort_unstable();
+        let running = if running.is_empty() {
+            "No task is running.".to_string()
+        } else {
+            format!("Running: {}.", running.join(", "))
+        };
         let task = self
             .tasks
             .get_mut(label)
-            .ok_or_else(|| format!("task '{}' not found", label))?;
+            .ok_or_else(|| format!("task '{label}' not found. {running}"))?;
 
         if task.status != BackgroundTaskStatus::Running {
-            return Err(format!("task '{}' is not running", label));
+            return Err(format!("task '{label}' is not running any more. {running}"));
         }
 
         if let Some(tx) = task.abort_tx.take() {
@@ -1091,7 +1103,7 @@ mod tests {
     fn bg_run_parse_args_rejects_recursive() {
         let result = BgRunTool::parse_args(r#"{"label":"x","tool":"bg_run","arguments":{}}"#);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Cannot run"));
+        assert!(result.unwrap_err().contains("cannot run in the background"));
     }
 
     #[test]

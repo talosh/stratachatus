@@ -35,6 +35,42 @@ pub trait Tool: Send + Sync {
     }
 }
 
+/// The error for arguments that `tool` cannot read, with those it takes.
+pub fn bad_arguments(tool: &dyn Tool, e: &dyn std::fmt::Display) -> String {
+    bad_arguments_for(tool.name(), &tool.parameters_schema(), e)
+}
+
+pub fn bad_arguments_for(
+    name: &str,
+    schema: &serde_json::Value,
+    e: &dyn std::fmt::Display,
+) -> String {
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|r| r.iter().filter_map(|n| n.as_str()).collect())
+        .unwrap_or_default();
+    let takes: Vec<String> = schema["properties"]
+        .as_object()
+        .map(|p| {
+            p.iter()
+                .map(|(k, v)| {
+                    let kind = v["type"].as_str().unwrap_or("any");
+                    let must = if required.contains(&k.as_str()) {
+                        ", required"
+                    } else {
+                        ""
+                    };
+                    format!("{k} ({kind}{must})")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "Invalid arguments for {name}: {e}. It takes a JSON object with {}. Nothing was done.",
+        takes.join(", ")
+    )
+}
+
 pub struct ToolRegistry {
     tools: HashMap<String, Box<dyn Tool>>,
 }

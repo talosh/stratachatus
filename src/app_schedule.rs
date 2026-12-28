@@ -199,7 +199,7 @@ impl App {
         } else {
             format!(
                 "Continuous operation '{}': the first cycle starts in a minute, then {} after \
-                 each reply (Ctrl+C or /schedule stop holds it).",
+                 each reply (/schedule stop holds it, as does Ctrl+C while the model works).",
                 e.name,
                 span(e.pause)
             )
@@ -209,7 +209,7 @@ impl App {
         true
     }
 
-    /// Ctrl+C: the user takes over until /schedule start.
+    /// The turn was stopped (Ctrl+C, /stop) or /schedule stop: the user takes over until /schedule start.
     pub fn auto_hold(&mut self, by: &str) {
         if self.auto_entry().is_none() || self.auto.held {
             return;
@@ -369,8 +369,10 @@ impl App {
         let Some(most) = e.wait else {
             return (
                 format!(
-                    "next_cycle is off: this loop runs without waits (SCHEDULE.md sets no \
-                     'wait:'). End your turn; the next cycle follows {} later.",
+                    "next_cycle is off: this loop runs without waits ({} sets no 'wait:' for \
+                     '{}'). End your turn; the next cycle follows {} later.",
+                    e.source.display(),
+                    e.name,
                     span(e.pause)
                 ),
                 false,
@@ -591,15 +593,27 @@ impl App {
             "" | "list" | "reload" => {} // refreshed above
             "pause" => {
                 s.paused = true;
-                return "Schedule paused (nothing is sent until /schedule resume).".into();
+                return "Schedule paused: no scheduled messages and no continuous operation until \
+                        /schedule resume."
+                    .into();
             }
             "resume" => {
                 s.paused = false;
+                if self.auto_entry().is_some() && self.auto.held {
+                    return "Schedule resumed. Continuous operation is still held: /schedule \
+                            start goes on."
+                        .into();
+                }
                 return "Schedule resumed.".into();
             }
             "stop" => {
                 if self.auto_entry().is_none() {
-                    return "No continuous operation runs here.".into();
+                    return match self.auto.lock {
+                        Lock::Other(pid) => format!(
+                            "Continuous operation runs in another chatus (pid {pid}): stop it there."
+                        ),
+                        _ => format!("Nothing to stop. {}", self.no_loop()),
+                    };
                 }
                 if self.auto.held {
                     return "Continuous operation is already held: /schedule start goes on.".into();
@@ -609,8 +623,21 @@ impl App {
             }
             "start" => return self.auto_start(),
             "run" => {
+                if rest.is_empty() {
+                    return crate::app_commands::usage("/schedule");
+                }
                 let Some(e) = s.find(rest).cloned() else {
-                    return format!("/schedule run: no entry named '{rest}'");
+                    let names: Vec<&str> = s.entries.iter().map(|e| e.name.as_str()).collect();
+                    return format!(
+                        "/schedule run: no entry named '{rest}'. {}\nFiles: {}{}",
+                        if names.is_empty() {
+                            "There are none.".to_string()
+                        } else {
+                            format!("There are: {}.", names.join(", "))
+                        },
+                        s.files_display(),
+                        Self::schedule_errors(s)
+                    );
                 };
                 if e.continuous() {
                     return self.auto_start();
@@ -625,14 +652,38 @@ impl App {
                 return format!("Scheduled message '{rest}' sent or queued.");
             }
             other => {
-                return format!(
-                    "/schedule: unknown subcommand '{other}' (list, run NAME, pause, resume, \
-                     stop, start, reload)"
-                );
+                return crate::app_commands::unknown_sub("/schedule", other);
             }
         }
         let s = self.scheduler.as_ref().expect("checked above");
         self.schedule_report(s)
+    }
+
+    /// The mistakes in the schedule files, each on a line.
+    fn schedule_errors(s: &Scheduler) -> String {
+        s.errors.iter().map(|e| format!("\n! {e}")).collect()
+    }
+
+    /// Why there is no continuous operation, and what to change where.
+    fn no_loop(&self) -> String {
+        let Some(s) = &self.scheduler else {
+            return "Scheduling is not set up.".into();
+        };
+        if let Some(e) = s.entries.iter().find(|e| e.continuous() && !e.enabled) {
+            return format!(
+                "The continuous entry '{}' is switched off: set '- enabled: true' below its \
+                 heading in {}.{}",
+                e.name,
+                e.source.display(),
+                Self::schedule_errors(s)
+            );
+        }
+        format!(
+            "There is no entry with 'when: continuous'. Add one to a schedule file: a line \
+             '## NAME', below it '- when: continuous', then the message.\nFiles: {}{}",
+            s.files_display(),
+            Self::schedule_errors(s)
+        )
     }
 
     /// /schedule start: take the loop if free, and go on now.
@@ -643,7 +694,7 @@ impl App {
             .and_then(|s| s.continuous())
             .cloned()
         else {
-            return "SCHEDULE.md has no enabled entry with 'when: continuous'.".into();
+            return self.no_loop();
         };
         if !self.auto.mine() && !self.auto_take(&e, false) {
             return String::new(); // auto_take said who has it
@@ -723,8 +774,9 @@ impl App {
         }
         out.push_str(&format!(
             "\nFiles (edits are picked up automatically): {}\n\
-             /schedule run NAME · pause · resume · reload · stop · start (continuous)",
-            s.files_display()
+             {}",
+            s.files_display(),
+            crate::app_commands::usage("/schedule")
         ));
         out
     }
@@ -1048,7 +1100,7 @@ mod tests {
         app.abort_streaming();
         assert!(app.auto.held);
         assert!(matches!(app.messages.last(), Some(ChatEntry::System(t))
-            if t == "Continuous operation held (Ctrl+C): /schedule start goes on."));
+            if t == "Continuous operation held (the turn was stopped): /schedule start goes on."));
         app.on_idle();
         app.auto.due = Some((
             Instant::now() - Duration::from_secs(1),
@@ -1281,5 +1333,40 @@ mod tests {
             "{}",
             sent[1].1
         );
+    }
+
+    #[test]
+    fn a_missing_loop_or_entry_names_the_files_and_what_is_there() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("SCHEDULE.md");
+        let shown = file.display().to_string();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        let mut say = |text: Option<&str>, cmd: &str| {
+            if let Some(t) = text {
+                std::fs::write(&file, t).unwrap();
+            }
+            app.scheduler = Some(Scheduler::load(vec![file.clone()], None, Local::now()));
+            app.handle_schedule_command(Some(cmd))
+        };
+        let out = say(None, "start");
+        assert!(out.contains(&format!("{shown} (not present)")), "{out}");
+        assert!(out.contains("- when: continuous"), "{out}");
+        let off = "## Loop\n- when: continuous\n- enabled: false\n\nGo on.\n\n## Bad\n- when: often\n\nx\n";
+        let out = say(Some(off), "start");
+        assert!(
+            out.contains("'Loop' is switched off") && out.contains(&shown),
+            "{out}"
+        );
+        assert!(out.contains("'Bad'"), "the file's mistakes too: {out}");
+        let out = say(None, "run nope");
+        assert!(
+            out.contains("There are: Loop.") && out.contains(&shown),
+            "{out}"
+        );
+        assert!(say(None, "stop").contains("Nothing to stop"));
+        std::fs::write(&file, [0x23, 0xff, 0xfe]).unwrap();
+        let out = say(None, "list");
+        assert!(out.contains("cannot be read"), "{out}");
     }
 }

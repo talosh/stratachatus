@@ -20,12 +20,10 @@ pub enum Command {
     List {
         scope: Option<Scope>,
     },
-    Reindex,
     /// Ask the model to file notes under topic branches.
     Organize,
     /// Write the notes as files now.
     Export,
-    Accept,
     Disable,
 }
 
@@ -69,7 +67,7 @@ fn parse_remember(rest: &str, is_this: bool) -> Result<Command, String> {
     if is_this {
         Ok(Command::RememberThis { scope, kind })
     } else if content.is_empty() {
-        Err("usage: /remember [--global] [--kind=K] <text>".into())
+        Err("no text to save".into())
     } else {
         Ok(Command::Remember {
             content,
@@ -91,10 +89,11 @@ fn parse_forget(rest: &str) -> Result<Command, String> {
             scope = Scope::Project;
             continue;
         }
-        id = tok.parse().ok().or(id);
+        // /memory shows them as #42.
+        id = tok.trim_start_matches('#').parse().ok().or(id);
     }
     id.map(|id| Command::Forget { id, scope })
-        .ok_or_else(|| "usage: /forget [--global] <id>".into())
+        .ok_or_else(|| "which one? It needs the id of a memory".into())
 }
 
 fn parse_memory_sub(rest: &str) -> Result<Command, String> {
@@ -106,22 +105,18 @@ fn parse_memory_sub(rest: &str) -> Result<Command, String> {
         "" | "list" => {
             let mut scope: Option<Scope> = None;
             for tok in tail.split_whitespace() {
-                if let Some(v) = tok.strip_prefix("--scope=") {
-                    scope = match v {
-                        "global" => Some(Scope::Global),
-                        "project" => Some(Scope::Project),
-                        _ => None,
-                    };
-                }
+                scope = match tok {
+                    "--global" | "--scope=global" => Some(Scope::Global),
+                    "--project" | "--scope=project" => Some(Scope::Project),
+                    _ => return Err(format!("unknown '{tok}'")),
+                };
             }
             Ok(Command::List { scope })
         }
-        "reindex" => Ok(Command::Reindex),
         "organize" => Ok(Command::Organize),
         "export" => Ok(Command::Export),
-        "accept" => Ok(Command::Accept),
         "disable" => Ok(Command::Disable),
-        _ => Err(format!("unknown: /memory {sub}")),
+        _ => Err(format!("unknown '{sub}'")),
     }
 }
 
@@ -191,7 +186,7 @@ mod tests {
     #[test]
     fn parse_remember_empty_errors() {
         let err = parse("/remember").unwrap().unwrap_err();
-        assert!(err.contains("usage"));
+        assert!(err.contains("no text"));
     }
 
     #[test]
@@ -204,6 +199,7 @@ mod tests {
                 scope: Scope::Project
             },
         );
+        assert_eq!(parse("/forget #42").unwrap(), parse("/forget 42").unwrap());
         assert_eq!(
             parse("/forget --global 7").unwrap().unwrap(),
             Command::Forget {
@@ -215,8 +211,14 @@ mod tests {
 
     #[test]
     fn parse_memory_subs() {
-        assert_eq!(parse("/memory reindex").unwrap().unwrap(), Command::Reindex);
-        assert_eq!(parse("/memory accept").unwrap().unwrap(), Command::Accept);
+        assert!(parse("/memory reindex").unwrap().is_err());
+        assert!(parse("/memory list --scope=all").unwrap().is_err());
+        assert_eq!(
+            parse("/memory list --project").unwrap().unwrap(),
+            Command::List {
+                scope: Some(Scope::Project)
+            }
+        );
         assert_eq!(parse("/memory disable").unwrap().unwrap(), Command::Disable);
         match parse("/memory list --scope=global").unwrap().unwrap() {
             Command::List { scope } => assert_eq!(scope, Some(Scope::Global)),

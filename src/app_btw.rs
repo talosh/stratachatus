@@ -67,11 +67,7 @@ pub fn question_text(q: &str) -> String {
 impl App {
     pub fn start_btw(&mut self, arg: Option<&str>) -> Option<String> {
         let Some(q) = arg.map(str::trim).filter(|q| !q.is_empty()) else {
-            return Some(
-                "Usage: /btw <question> — a side question about this conversation, answered \
-                 below the chat without interrupting the model (Esc closes it)."
-                    .into(),
-            );
+            return Some(crate::app_commands::usage("/btw"));
         };
         self.preempt_maintenance();
         let mut messages = complete_prefix(&self.conversation).to_vec();

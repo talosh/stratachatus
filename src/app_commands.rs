@@ -7,35 +7,97 @@ use crate::app::{App, ChatEntry};
 
 pub struct Command {
     pub name: &'static str,
-    /// `<needed>` or `[optional]`.
-    pub args: &'static str,
+    /// Other names it has.
+    aliases: &'static [&'static str],
+    /// `<needed>` or `[optional]`; empty if there are `subs`.
+    args: &'static str,
     pub help: &'static str,
+    /// Its subcommands. The menu, /help and the error for a wrong one all come
+    /// from here.
+    subs: &'static [Sub],
+    /// Further lines for `/help NAME`.
+    more: &'static [&'static str],
 }
 
+/// A subcommand: name, arguments, what it does.
+type Sub = (&'static str, &'static str, &'static str);
+
 const fn c(name: &'static str, args: &'static str, help: &'static str) -> Command {
-    Command { name, args, help }
+    Command {
+        name,
+        aliases: &[],
+        args,
+        help,
+        subs: &[],
+        more: &[],
+    }
+}
+
+impl Command {
+    const fn subs(mut self, subs: &'static [Sub]) -> Self {
+        self.subs = subs;
+        self
+    }
+    const fn more(mut self, more: &'static [&'static str]) -> Self {
+        self.more = more;
+        self
+    }
+    const fn alias(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+    fn is(&self, name: &str) -> bool {
+        self.name == name || self.aliases.contains(&name)
+    }
+    /// The arguments: `[list|save|start [N]]`.
+    fn args(&self) -> String {
+        if self.subs.is_empty() {
+            return self.args.into();
+        }
+        let subs: Vec<String> = self.subs.iter().map(|s| words(s.0, s.1)).collect();
+        format!("[{}]", subs.join("|"))
+    }
+}
+
+/// `name args`, without a space at the end.
+fn words(name: &str, args: &str) -> String {
+    format!("{name} {args}").trim_end().to_string()
 }
 
 /// Answers to a permission prompt, the default first.
 const ANSWERS: &[Command] = &[
-    c("/always", "[pattern]", "allow, and do not ask again"),
+    c("/always", "[pattern]", "allow, and do not ask again").more(&[
+        "With a pattern, also all it covers (* is a wildcard): /always git *",
+        "/rules lists what is allowed and removes it.",
+    ]),
     c("/allow", "", "allow this once"),
     c("/deny", "", "do not allow it"),
 ];
 
 /// Everything else, most used first. The menu and /help show this order.
 const COMMANDS: &[Command] = &[
-    c("/help", "[command]", "all commands, or one"),
-    c("/stop", "", "stop the model and its tools"),
     c(
-        "/rules",
-        "[remove N]",
-        "what is always allowed in this folder",
+        "/help",
+        "[command]",
+        "all commands and keys, or one command",
     ),
+    c("/stop", "", "stop the model and its tools, or a compaction").more(&[
+        "Stopping a turn also holds continuous operation: /schedule start goes on.",
+        "Ctrl+C does the same (and quits when nothing runs).",
+    ]),
+    c("/rules", "", "what is always allowed in this folder").subs(&[(
+        "remove",
+        "N",
+        "ask again for rule N of the list",
+    )]),
     c("/model", "[name]", "list models or switch"),
     c("/server", "[name]", "list servers or switch"),
-    c("/context", "[summary|log]", "what fills the context window"),
-    c("/compact", "[focus]", "summarise older messages now"),
+    c("/context", "", "what fills the context window").subs(&[
+        ("summary", "", "the text of the last compaction"),
+        ("log", "", "what compaction did, step by step"),
+    ]),
+    c("/compact", "[focus]", "summarise older messages now")
+        .more(&["focus: what the summary should keep above all"]),
     c(
         "/history",
         "",
@@ -45,40 +107,105 @@ const COMMANDS: &[Command] = &[
         "/btw",
         "<question>",
         "side question; answered below, not kept",
-    ),
+    )
+    .more(&["The model works on meanwhile. Esc closes the answer."]),
     c("/clear", "", "start a new conversation"),
     c(
         "/checkpoint",
-        "[list|save|start [N]]",
+        "",
         "the server's compactions, saved; a new chat from one",
-    ),
-    c(
-        "/think",
-        "[level]",
-        "how much to think: off, low, medium, high, max",
-    ),
+    )
+    .alias(&["/checkpoints"])
+    .subs(&[
+        ("list", "", "the saved checkpoints (same as /checkpoint)"),
+        ("save", "", "save the server's newest compaction now"),
+        (
+            "start",
+            "[N]",
+            "a new chat from checkpoint N of the list (default 1, the newest)",
+        ),
+    ]),
+    c("/think", "", "how much to think")
+        .alias(&["/effort"])
+        .subs(&[
+            ("default", "", "what the server or model does by itself"),
+            ("off", "", "no thinking"),
+            ("low", "", "a little"),
+            ("medium", "", "some"),
+            ("high", "", "a lot"),
+            ("max", "", "the most"),
+            ("budget", "<tokens|off>", "hard cap on thinking tokens"),
+        ])
+        .more(&[
+            "Without the level: the current one, and those the model has.",
+            "Keys: Shift+→/← raise or lower it, Alt+T cycles.",
+        ]),
     c("/thinking", "", "show or hide the thinking"),
-    c("/system", "[show|reload]", "the system prompt (SYSTEM.md)"),
+    c("/system", "", "the system prompt (SYSTEM.md)").subs(&[
+        ("show", "", "print it"),
+        ("reload", "", "read SYSTEM.md again"),
+    ]),
     c(
         "/schedule",
-        "[run NAME|pause|resume]",
-        "scheduled messages (SCHEDULE.md)",
-    ),
+        "",
+        "scheduled messages and continuous operation (SCHEDULE.md)",
+    )
+    .subs(&[
+        (
+            "list",
+            "",
+            "the entries and when they are due (same as /schedule)",
+        ),
+        (
+            "start",
+            "",
+            "start continuous operation, or go on after a stop or pause",
+        ),
+        (
+            "stop",
+            "",
+            "hold continuous operation; other scheduled messages still come",
+        ),
+        (
+            "pause",
+            "",
+            "send nothing: no scheduled messages, no continuous operation",
+        ),
+        ("resume", "", "end a pause"),
+        ("run", "NAME", "send an entry now, due or not"),
+        (
+            "reload",
+            "",
+            "read SCHEDULE.md now (changes are noticed by themselves)",
+        ),
+    ])
+    .more(&[
+        "stop lets the running turn end; Ctrl+C or /stop ends the turn and holds too.",
+        "During both, events wait. A stop lasts over a restart, a pause does not.",
+    ]),
     c(
         "/events",
         "",
         "event sources ([[events]]): state and counts",
     ),
-    c("/remember", "<text>", "save a memory"),
-    c("/remember-this", "", "save the last reply as a memory"),
-    c(
-        "/memory",
-        "[list|organize|export]",
-        "list notes; file them under topics; write them as files",
-    ),
-    c("/forget", "<id>", "delete a memory"),
+    c("/remember", "<text>", "save a memory").more(REMEMBER_OPTIONS),
+    c("/remember-this", "", "save the last reply as a memory").more(REMEMBER_OPTIONS),
+    c("/memory", "", "saved memories: list, file, export").subs(&[
+        (
+            "list",
+            "[--global|--project]",
+            "the 50 newest of each, or of one (same as /memory)",
+        ),
+        ("organize", "", "let the model file them under topics"),
+        ("export", "", "write them as files now"),
+        ("disable", "", "no memory until chatus is restarted"),
+    ]),
+    c("/forget", "<id>", "delete a memory").more(&[
+        "/memory shows the ids.",
+        "--global: the id is one of the global memories",
+    ]),
     c("/skills", "", "list skills"),
-    c("/tools", "", "list tools"),
+    c("/tools", "", "list tools and their size in the prompt"),
     c("/tasks", "", "show the full task list"),
     c("/usage", "", "token numbers"),
     c(
@@ -96,6 +223,69 @@ const COMMANDS: &[Command] = &[
     c("/quit", "", "quit (same as /exit)"),
 ];
 
+const REMEMBER_OPTIONS: &[&str] = &[
+    "--global: for all folders (else: for this one)",
+    "--kind=user|feedback|project|reference: what it is about (else: project)",
+];
+
+/// Keys, for /help.
+const KEYS: &[(&str, &str)] = &[
+    ("Enter", "send; while the model works: queue"),
+    (
+        "Alt+Enter",
+        "new line; while the model works: send now, into its next request",
+    ),
+    ("Shift+Enter, Ctrl+J", "new line"),
+    (
+        "Enter on an empty line",
+        "send queued messages now; at a permission prompt: /always",
+    ),
+    (
+        "Ctrl+X Ctrl+S, Ctrl+Enter",
+        "interrupt the model and send queued messages",
+    ),
+    (
+        "Ctrl+C",
+        "stop the model or a compaction; quit when nothing runs",
+    ),
+    (
+        "Esc Esc Esc (quickly)",
+        "stop the model; at a permission prompt: deny; else quit",
+    ),
+    ("↑ ↓", "lines of the message, then earlier messages"),
+    ("Wheel, PgUp PgDn", "scroll; Home End: on an empty line"),
+    (
+        "Shift+→ Shift+←, Alt+T",
+        "more or less thinking; next level",
+    ),
+    ("Ctrl+T", "show or hide the thinking"),
+    ("Alt+P", "show or hide what is sent (/prompt)"),
+    ("Ctrl+L", "repaint the screen"),
+    ("'ultrathink' in a message", "most thinking for that turn"),
+];
+
+fn command(name: &str) -> Option<&'static Command> {
+    COMMANDS.iter().chain(ANSWERS).find(|c| c.is(name))
+}
+
+/// `Usage: /x [a|b]`, for a command used wrongly.
+pub fn usage(name: &str) -> String {
+    let Some(c) = command(name) else {
+        return String::new();
+    };
+    let more = if c.subs.is_empty() && c.more.is_empty() {
+        String::new()
+    } else {
+        format!(" (/help {} says more)", &c.name[1..])
+    };
+    format!("Usage: {}{more}", words(c.name, &c.args()))
+}
+
+/// The answer to a subcommand that `name` does not have.
+pub fn unknown_sub(name: &str, sub: &str) -> String {
+    format!("{name}: unknown '{sub}'. {}", usage(name))
+}
+
 /// Not run from a half-typed name, only filled in: the next Enter runs it.
 const CONFIRM: &[&str] = &["/clear", "/exit", "/quit"];
 
@@ -111,7 +301,7 @@ impl From<&Command> for MenuItem {
     fn from(c: &Command) -> Self {
         Self {
             name: c.name.into(),
-            args: c.args.into(),
+            args: c.args(),
             help: c.help.into(),
         }
     }
@@ -147,14 +337,17 @@ impl App {
     }
 
     /// The menu for what is being typed; empty = not shown. Once a command
-    /// is complete, only its own line.
+    /// is complete, its own line and its subcommands.
     pub fn menu(&self) -> Vec<MenuItem> {
         let text = self.input_buffer.as_str();
         if self.menu_closed || !text.starts_with('/') || text.contains('\n') {
             return Vec::new();
         }
         let mut all = self.commands();
-        if let Some((name, _)) = text.split_once(' ') {
+        if let Some((name, rest)) = text.split_once(' ') {
+            if let Some(c) = command(name).filter(|c| !c.subs.is_empty()) {
+                return sub_menu(c, name, rest);
+            }
             all.retain(|c| c.name == name);
             return all;
         }
@@ -185,13 +378,19 @@ impl App {
         true
     }
 
-    /// Put the highlighted command into the input line.
+    /// Put the highlighted command or subcommand into the input line. None if
+    /// it is there already.
     fn menu_fill(&mut self) -> Option<MenuItem> {
-        if self.input_buffer.contains(' ') {
-            return None;
-        }
         let menu = self.menu();
         let item = menu.get(self.menu_selected(menu.len()))?.clone();
+        let typed = self.input_buffer.as_str();
+        if typed.contains(' ')
+            && typed
+                .strip_prefix(item.name.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        {
+            return None;
+        }
         let space = if item.args.is_empty() { "" } else { " " };
         self.set_input(format!("{}{space}", item.name));
         self.menu_sel = 0;
@@ -223,6 +422,10 @@ impl App {
             return;
         }
         if let Some(item) = self.menu_fill() {
+            // A subcommand is only filled in: the next Enter runs it.
+            if item.name.contains(' ') && item.name != typed {
+                return;
+            }
             let half_typed = item.name != typed;
             if half_typed && (item.args.starts_with('<') || CONFIRM.contains(&item.name.as_str())) {
                 return;
@@ -328,34 +531,101 @@ impl App {
                 Ok(None) => format!("There is no rule {n}. /rules lists them."),
                 Err(e) => format!("Removed for this session, but not from the file: {e:#}"),
             },
-            _ => "Usage: /rules, or /rules remove N".into(),
+            ("remove", Err(_)) => usage("/rules"),
+            _ => unknown_sub("/rules", sub),
         }
     }
 
     fn help(&self, arg: Option<&str>) -> String {
-        let line = |c: &MenuItem| format!("  {:<30} {}", format!("{} {}", c.name, c.args), c.help);
-        let answers: Vec<MenuItem> = ANSWERS.iter().map(MenuItem::from).collect();
-        let mut others = self.commands();
-        others.retain(|c| !answers.contains(c));
-        if let Some(name) = arg {
-            let name = format!("/{}", name.trim_start_matches('/'));
-            return match answers.iter().chain(&others).find(|c| c.name == name) {
-                Some(c) => format!("{} {}\n  {}", c.name, c.args, c.help),
+        if let Some(arg) = arg {
+            let name = format!("/{}", arg.trim_start_matches('/'));
+            // "/help schedule stop" too
+            let name = name.split_whitespace().next().unwrap_or("/");
+            if let Some(c) = command(name) {
+                return help_one(c);
+            }
+            return match self.commands().iter().find(|c| c.name == name) {
+                Some(skill) => format!("{}\n  {}", skill.name, skill.help),
                 None => format!("Unknown command: {name}. Type / for a list."),
             };
         }
-        let lines = |v: &[MenuItem]| v.iter().map(line).collect::<Vec<_>>().join("\n");
+        let answers: Vec<MenuItem> = ANSWERS.iter().map(MenuItem::from).collect();
+        let mut others = self.commands();
+        others.retain(|c| !answers.contains(c));
+        let lines = |v: &[MenuItem]| {
+            v.iter()
+                .map(|c| columns(&words(&c.name, &c.args), &c.help))
+                .collect::<String>()
+        };
+        let keys: String = KEYS.iter().map(|(k, what)| columns(k, what)).collect();
         format!(
-            "Type / to see and filter the commands: ↑↓ choose, Tab fills in, Enter runs.\n\n\
-             When the model asks for permission (Enter alone = /always):\n{}\n\n\
-             Commands:\n{}\n\n\
-             Still keys: Ctrl+C or a quick Esc Esc Esc stop the model, or quit when idle; \
-             Alt+Enter new line; ↑↓ earlier messages; wheel, PgUp/PgDn scroll. \
-             'ultrathink' in a message: most thinking for that turn.",
+            "Type / to see and filter the commands: ↑↓ choose, Tab fills in, Enter runs. \
+             /help NAME explains one.\n\n\
+             When the model asks for permission (Enter alone = /always):\n{}\n\
+             Commands:\n{}\nKeys:\n{}",
             lines(&answers),
-            lines(&others)
+            lines(&others),
+            keys.trim_end()
         )
     }
+}
+
+/// `  what    explanation`; a long `what` has a line of its own.
+fn columns(what: &str, explanation: &str) -> String {
+    if explanation.is_empty() {
+        format!("  {what}\n")
+    } else if what.chars().count() > 30 {
+        format!("  {what}\n  {:<30} {explanation}\n", "")
+    } else {
+        format!("  {what:<30} {explanation}\n")
+    }
+}
+
+/// /help NAME
+fn help_one(c: &Command) -> String {
+    let mut out = format!("{}\n  {}\n", words(c.name, &c.args()), c.help);
+    for (name, args, what) in c.subs {
+        out.push_str(&columns(&words(&words(c.name, name), args), what));
+    }
+    for line in c.more {
+        out.push_str(&format!("  {line}\n"));
+    }
+    if !c.aliases.is_empty() {
+        out.push_str(&format!("  Also: {}\n", c.aliases.join(", ")));
+    }
+    out.trim_end().to_string()
+}
+
+/// The menu after `/command `: the command itself and its subcommands, those
+/// that fit what is typed of one.
+fn sub_menu(c: &Command, name: &str, rest: &str) -> Vec<MenuItem> {
+    let own = MenuItem {
+        name: name.into(),
+        args: c.args(),
+        help: c.help.into(),
+    };
+    let item = |s: &Sub| MenuItem {
+        name: format!("{name} {}", s.0),
+        args: s.1.into(),
+        help: s.2.into(),
+    };
+    let typed = rest.to_lowercase();
+    let first = typed.split(' ').next().unwrap_or("");
+    if first.is_empty() {
+        return std::iter::once(own)
+            .chain(c.subs.iter().map(item))
+            .collect();
+    }
+    if let Some(s) = c.subs.iter().find(|s| s.0 == first) {
+        return vec![item(s)];
+    }
+    let near: Vec<MenuItem> = c
+        .subs
+        .iter()
+        .filter(|s| s.0.starts_with(typed.as_str()))
+        .map(item)
+        .collect();
+    if near.is_empty() { vec![own] } else { near }
 }
 
 #[cfg(test)]
@@ -473,6 +743,105 @@ mod tests {
             let unknown = said.contains("Unknown command") || said.contains("unknown: /");
             assert!(!unknown, "{}: {said}", c.name);
         }
+    }
+
+    /// `sub` with something for its arguments.
+    fn call(c: &Command, (name, args, _): &Sub) -> String {
+        let arg = match args.trim_matches(['[', ']', '<', '>']) {
+            "" => "",
+            "N" => "1",
+            "tokens|off" => "off",
+            "--global|--project" => "--global",
+            _ => "x",
+        };
+        words(&words(c.name, name), arg)
+    }
+
+    #[test]
+    fn every_listed_subcommand_is_taken() {
+        for c in COMMANDS.iter().chain(ANSWERS) {
+            for s in c.subs {
+                let mut app = app();
+                app.scheduler = Some(crate::schedule::Scheduler::load(
+                    vec![],
+                    None,
+                    chrono::Local::now(),
+                ));
+                app.set_input(call(c, s));
+                app.submit_message();
+                let said = last(&app);
+                assert!(
+                    !said.contains(": unknown") && !said.starts_with("Usage"),
+                    "{}: {said}",
+                    call(c, s)
+                );
+            }
+            // Checkpoints need a saved chat, which this one is not.
+            if c.subs.is_empty() || c.name == "/checkpoint" {
+                continue;
+            }
+            let mut app = app();
+            app.scheduler = Some(crate::schedule::Scheduler::load(
+                vec![],
+                None,
+                chrono::Local::now(),
+            ));
+            app.set_input(format!("{} nonsense", c.name));
+            app.submit_message();
+            assert!(last(&app).contains(&usage(c.name)), "{}", last(&app));
+        }
+    }
+
+    #[test]
+    fn the_readme_lists_every_command_with_its_arguments() {
+        let readme = include_str!("../README.md").replace("\\|", "|");
+        for c in COMMANDS.iter().chain(ANSWERS) {
+            let shown = words(c.name, &c.args());
+            assert!(readme.contains(&format!("`{shown}`")), "README: {shown}");
+        }
+    }
+
+    #[test]
+    fn subcommands_are_offered_and_only_filled_in() {
+        let mut app = app();
+        type_in(&mut app, "/schedule ");
+        assert_eq!(app.menu().len(), 8, "the command and its 7");
+        type_in(&mut app, "st");
+        assert_eq!(names(&app), ["/schedule start", "/schedule stop"]);
+        app.menu_move(false);
+        app.press_enter();
+        assert_eq!(app.input_buffer, "/schedule stop", "filled in, not run");
+        app.press_enter();
+        assert!(app.input_buffer.is_empty());
+        type_in(&mut app, "/schedule r");
+        app.menu_move(false);
+        app.menu_complete();
+        assert_eq!(app.input_buffer, "/schedule run ");
+        type_in(&mut app, "morning");
+        assert_eq!(names(&app), ["/schedule run"]);
+        app.menu_complete();
+        assert_eq!(app.input_buffer, "/schedule run morning");
+        app.set_input(String::new());
+        type_in(&mut app, "/effort hi");
+        assert_eq!(names(&app), ["/effort high"], "another name of /think");
+        // The plain command runs with a space after it, too.
+        app.set_input(String::new());
+        type_in(&mut app, "/rules ");
+        app.press_enter();
+        assert!(last(&app).contains("Nothing is always allowed"));
+    }
+
+    #[test]
+    fn help_for_one_command_explains_its_subcommands() {
+        let mut app = app();
+        app.run_app_command("/help", Some("schedule"));
+        for word in ["start", "stop", "pause", "resume", "run NAME", "restart"] {
+            assert!(last(&app).contains(word), "{word}: {}", last(&app));
+        }
+        app.run_app_command("/help", Some("effort"));
+        assert!(last(&app).starts_with("/think [default|off|"));
+        app.run_app_command("/help", Some("nonsense"));
+        assert!(last(&app).contains("Unknown command"));
     }
 
     #[test]

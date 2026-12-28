@@ -483,7 +483,11 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             continue;
         }
         let Some(when_text) = settings.get("when").cloned() else {
-            errors.push(ctx("missing '- when: ...'".into()));
+            errors.push(ctx(
+                "missing '- when: ...' right below the heading (every 30m, at 09:00, \
+                 continuous, or five cron fields)"
+                    .into(),
+            ));
             continue;
         };
         let when = match parse_when(&when_text) {
@@ -594,7 +598,7 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             None => DEFAULT_PAUSE,
             Some(Ok(p)) => p,
             Some(Err(e)) => {
-                errors.push(ctx(e));
+                errors.push(ctx(format!("pause: {e}")));
                 continue;
             }
         };
@@ -602,7 +606,7 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             None => DEFAULT_MAX_PER_HOUR,
             Some(Ok(n)) => n,
             Some(Err(e)) => {
-                errors.push(ctx(e));
+                errors.push(ctx(format!("max: {e}")));
                 continue;
             }
         };
@@ -610,11 +614,14 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             None => None,
             Some(Ok(w)) if (MIN_WAIT..=MAX_WAIT).contains(&w) => Some(w),
             Some(Ok(_)) => {
-                errors.push(ctx("wait must be from 1m to 12h".into()));
+                errors.push(ctx(format!(
+                    "wait '{}' (it must be from 1m to 12h)",
+                    settings["wait"]
+                )));
                 continue;
             }
             Some(Err(e)) => {
-                errors.push(ctx(e));
+                errors.push(ctx(format!("wait: {e}")));
                 continue;
             }
         };
@@ -789,10 +796,17 @@ impl Scheduler {
         self.errors.clear();
         for (path, stamp) in &mut self.files {
             *stamp = stamp_of(path);
-            if let Ok(text) = std::fs::read_to_string(&*path) {
-                let (e, err) = parse(&text, path);
-                self.entries.extend(e);
-                self.errors.extend(err);
+            match std::fs::read_to_string(&*path) {
+                Ok(text) => {
+                    let (e, err) = parse(&text, path);
+                    self.entries.extend(e);
+                    self.errors.extend(err);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => self.errors.push(format!(
+                    "{} cannot be read ({e}): its entries are off",
+                    path.display()
+                )),
             }
         }
         // One loop: a second enabled continuous entry is reported, not run.
