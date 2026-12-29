@@ -101,7 +101,7 @@ def launcher():
     stubs = {"sudo": 'echo "$*" >> $R/sudo; case "$*" in *" start "*) : > $R/active;; *" stop "*) rm -f $R/active;; esac',
              "systemctl": '[ -e $R/active ]',
              "curl": """[ -e $R/silent ] && exit 7; [ -e $R/listening ] && l=true || l=false; echo "{\\"listening\\":$l}\"""",
-             "chatus": 'echo "$*" > $R/chatus',
+             "chatus": 'echo "$*" > $R/chatus; printf %s "$IKURI_GREET_WAIT" > $R/wait',
              "telepresence": '[ -e $R/phone ] || exit 1; printf \'{ "state": "%s" }\\n\' "$(cat $R/phone)"'}
     for name, body in stubs.items():
         with open(f"{b}/{name}", "w") as f:
@@ -112,8 +112,8 @@ def launcher():
     read = lambda n: open(f"{r}/{n}").read().strip() if os.path.exists(f"{r}/{n}") else ""
     put = lambda n, t: open(f"{r}/{n}", "w").write(t)
 
-    def run(*args, phone="connected", active=False, later=None, listening=False, other=False, leave=None):
-        for n in ("sudo", "chatus", "phone", "active", "listening", "silent"):
+    def run(*args, phone="connected", active=False, listening=False, other=False, leave=None):
+        for n in ("sudo", "chatus", "wait", "phone", "active", "listening", "silent"):
             if os.path.exists(f"{r}/{n}"):
                 os.remove(f"{r}/{n}")
         if phone:
@@ -142,10 +142,6 @@ def launcher():
             if held:
                 held.close()
             return p.returncode, ""
-        if later:
-            time.sleep(2)
-            check("waits for the phone to connect", p.poll() is None and "start ikuri-speech" not in read("sudo"))
-            put("phone", later)
         out = p.communicate(timeout=20)[0]
         if held:
             held.close()
@@ -173,8 +169,16 @@ def launcher():
         check(f"{name} while it loads stops the service", read("sudo").endswith("stop ikuri-speech"), read("sudo"))
     rc, out = run("remote", phone=None)
     check("refuses without telepresence", rc == 1 and "not running" in out and not read("sudo"))
-    rc, out = run("remote", phone="idle", later="connected")
-    check("then starts", rc == 0 and read("log/where") == "remote" and "start ikuri-speech" in read("sudo"))
+    check("with a phone there, nothing to wait for", run("remote")[0] == 0 and not read("wait"), read("wait"))
+    rc, out = run("remote", phone="idle")
+    check("starts without waiting for the phone", rc == 0 and "no phone yet" in out and read("log/where") == "remote"
+          and "start ikuri-speech" in read("sudo") and read("chatus") == "--yolo")
+    hold = read("wait")
+    w = subprocess.Popen(["sh", "-c", hold], env=env)
+    time.sleep(1.5)
+    check("the greeting's wait goes on without a phone", bool(hold) and w.poll() is None)
+    put("phone", "connected")
+    check("and ends when it connects", w.wait(timeout=5) == 0)
 
 
 launcher()

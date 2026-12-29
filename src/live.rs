@@ -54,6 +54,8 @@ pub enum Ev {
     Error(String),
     /// Words went into the model's context ahead of the message.
     Fed(Fed),
+    /// whoever is to be greeted can hear now (`await_call`), not a word of the speech service
+    Call,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +70,21 @@ pub enum Fed {
     Refused(String),
     /// The server cannot do it at all.
     Missing,
+}
+
+/// Wait until the one to greet can hear: `cmd` (a shell command) ends when they are there, then `Ev::Call` is sent. Dropped with the program, it takes the command with it.
+pub async fn await_call(cmd: String, tx: UnboundedSender<AppEvent>) {
+    let child = tokio::process::Command::new("sh")
+        .args(["-c", &cmd])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await;
+    if child.is_ok_and(|s| s.success()) {
+        let _ = tx.send(AppEvent::Live(Ev::Call));
+    }
 }
 
 #[derive(Default)]
@@ -89,6 +106,8 @@ pub struct Live {
     /// The turn in progress reacts to people who are still talking: it thinks only briefly.
     pub quick: bool,
     pub greeted: bool,
+    /// Set when the listener is not there yet (`IKURI_GREET_WAIT`, `ikuri remote`): the greeting waits for this command to end.
+    pub greet_wait: Option<String>,
     pub feeding: bool,
     pub again: bool,
     pub foreign: bool,

@@ -1,7 +1,7 @@
 #!/bin/bash
 # ikuri: chatus with live voice, in /nvme/ikuri with its own prompts, skills and tools. Start it and talk.
 #   ikuri [chatus options, e.g. --continue]     the microphone is open until you leave (or /live off)
-#   ikuri remote [chatus options]               the same through a phone on the telepresence page: it is the ears, mouth and eyes
+#   ikuri remote [chatus options]               the same through a phone on the telepresence page: it is the ears, mouth and eyes, whenever it connects
 #   ikuri classic                               the former one: `listen` in a loop, older recognisers
 U=http://127.0.0.1:8097/status
 [ "$1" = classic ] && { shift; exec /nvme/ikuri/bin/ikuri "$@"; }
@@ -22,13 +22,17 @@ else
   if [ $W = remote ]; then
     tp=$(command -v telepresence || echo ~/.local/bin/telepresence)
     "$tp" status >/dev/null 2>&1 || { echo "telepresence is not running: systemctl --user start telepresence"; exit 1; }
-    # the greeting is for the one who calls: wait until somebody does
-    if ! "$tp" status | grep -qE '"state": "(connected|degraded)"'; then
-      printf 'open the telepresence page on the phone and press Connect (Ctrl-C to give up) '
-      until "$tp" status 2>/dev/null | grep -qE '"state": "(connected|degraded)"'; do printf .; sleep 1; done; echo
-    fi
   fi
   (umask 077; echo $W > $T/where)
+fi
+# nothing waits for the phone: the voice and the ears start on its virtual devices (silence until it connects), and only the greeting, which is for the
+# one who calls, is held until somebody has: ikuri runs this command and greets when it ends
+if [ $W = remote ]; then
+  tp=$(command -v telepresence || echo ~/.local/bin/telepresence)
+  if ! "$tp" status 2>/dev/null | grep -qE '"state": "(connected|degraded)"'; then
+    export IKURI_GREET_WAIT="until '$tp' status 2>/dev/null | grep -qE '\"state\": \"(connected|degraded)\"'; do sleep 1; done"
+    echo 'no phone yet: ikuri starts now; open the telepresence page and press Connect whenever you like'
+  fi
 fi
 # the service ends with the last ikuri; the microphone closes as soon as this one has gone. Set before the service is
 # started: leaving while it loads (Ctrl-C, a closed terminal or pipe) must not leave it behind

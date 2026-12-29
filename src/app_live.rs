@@ -47,6 +47,9 @@ impl App {
             };
             self.conversation.insert(at, message("system", &note));
         }
+        self.live.greet_wait = std::env::var("IKURI_GREET_WAIT")
+            .ok()
+            .filter(|c| !c.trim().is_empty());
         self.live_switch(true);
     }
 
@@ -144,6 +147,7 @@ impl App {
             }
             Ev::Voice(on) => self.live.voice = on,
             Ev::Level(l) => self.live.level = l,
+            Ev::Call => self.live_hello("[They have just connected. Greet them with the `speak` tool, in one or two sentences.]", "Connected."),
             Ev::Error(e) => {
                 self.messages
                     .push(ChatEntry::System(format!("Live voice: {e}")));
@@ -167,10 +171,26 @@ impl App {
         if std::mem::replace(&mut self.live.greeted, true) || talked || !self.config.live.greet {
             return;
         }
-        self.send_user_text(
-            "[Live voice has just started. Greet the room with the `speak` tool, in one or two sentences.]".into(),
-            ChatEntry::System("Live voice started.".into()),
-        );
+        // Nobody can hear yet: ikuri is there to be typed to, and greets when they come.
+        if let Some(cmd) = self.live.greet_wait.take() {
+            self.messages.push(ChatEntry::System(
+                "Nobody is connected yet; the greeting comes when they are.".into(),
+            ));
+            tokio::spawn(live::await_call(cmd, self.event_tx.clone()));
+            return;
+        }
+        self.live_hello("[Live voice has just started. Greet the room with the `speak` tool, in one or two sentences.]", "Live voice started.");
+    }
+
+    /// The greeting's request: at once, or behind what is being done.
+    fn live_hello(&mut self, ask: &str, shown: &str) {
+        if self.compaction_blocks_input() {
+            self.queued_input.push(ask.into());
+        } else if self.busy() {
+            self.steer_input.push(ask.into());
+        } else {
+            self.send_user_text(ask.into(), ChatEntry::System(shown.into()));
+        }
     }
 
     /// A message is complete: everybody has finished, or (`more`) enough was said to react to while they go on.
@@ -426,5 +446,35 @@ mod tests {
         a.steer_input.push("[S1 en] That was all.".into());
         a.inject_steer();
         assert!(!a.live.quick);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn greeting_waits_for_the_one_to_greet() {
+        let mut a = app();
+        a.live.greet_wait = Some("sleep 600".into());
+        a.live_event(Ev::Mic(true));
+        assert!(
+            said(&a).is_empty() && !a.busy(),
+            "nothing is asked while nobody is there"
+        );
+        a.live_event(Ev::Call);
+        assert_eq!(said(&a).len(), 1);
+        assert!(said(&a)[0].starts_with("[They have just connected."));
+        // the microphone coming back greets no second time
+        a.live_event(Ev::Mic(false));
+        a.live_event(Ev::Mic(true));
+        assert_eq!(said(&a).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wait_ends_in_a_call_only_when_its_command_succeeds() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        live::await_call("false".into(), tx.clone()).await;
+        assert!(rx.try_recv().is_err());
+        live::await_call("true".into(), tx).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::event::AppEvent::Live(Ev::Call))
+        ));
     }
 }
