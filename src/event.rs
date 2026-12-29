@@ -70,11 +70,21 @@ pub enum AppEvent {
         limit: Option<(u64, &'static str)>,
         /// Requests the server runs at once (/props total_slots).
         slots: Option<u32>,
+        /// The model's levels and own name, from /models.
+        info: crate::api::context::ModelInfo,
     },
     HealthCheck(bool),
+    /// The server's `GET /v1/seamless` (background compaction); None when
+    /// it did not answer.
+    SeamlessStatus(Option<crate::seamless_view::Status>),
     /// Summary request for a compaction finished.
     CompactDone {
         id: u64,
+    },
+    /// An event of the cache warm-up's stream, as it comes (the header).
+    WarmStream {
+        id: u64,
+        event: crate::api::client::StreamEvent,
     },
     /// Post-compaction cache warm-up finished.
     CacheWarmed {
@@ -86,6 +96,8 @@ pub enum AppEvent {
     },
     /// Periodic tick for schedules and skill updates.
     IdleTick,
+    /// Events gathered for a moment: send them now (`App::events_due`).
+    EventsDue,
     /// Bracketed paste from the terminal.
     Paste(String),
     /// Mouse wheel over the terminal: lines, negative = up (older).
@@ -95,6 +107,11 @@ pub enum AppEvent {
     /// A note for the chat from background work (never stderr: that would
     /// write over the screen).
     Notice(String),
+    /// A compaction fetched and saved as a checkpoint (or why not).
+    Checkpoint {
+        key: String,
+        outcome: crate::app_checkpoint::Outcome,
+    },
     MemoryStatus {
         disabled: bool,
         reason: String,
@@ -122,7 +139,61 @@ pub enum AppEvent {
         label: String,
         chunk: String,
     },
-    BackgroundTaskPoll,
     /// Live voice (see `crate::voice`).
     Live(crate::voice::Ev),
+}
+
+impl AppEvent {
+    /// Does it say that the turn's work moves (see the heartbeat's
+    /// "stalled")? Stream, tool, subagent and compression events do. What
+    /// comes by itself every few seconds does not: with the seamless status
+    /// counted, a turn that hung for an hour was never "stalled". Nor does a
+    /// background task.
+    pub fn is_progress(&self) -> bool {
+        !matches!(
+            self,
+            AppEvent::Turn { .. }
+                | AppEvent::Key(_)
+                | AppEvent::Paste(_)
+                | AppEvent::Scroll(_)
+                | AppEvent::Resize
+                | AppEvent::IdleTick
+                | AppEvent::HealthCheck(_)
+                | AppEvent::SeamlessStatus(_)
+                | AppEvent::ModelsLoaded(_)
+                | AppEvent::ContextLimit { .. }
+                | AppEvent::MemoryStatus { .. }
+                | AppEvent::MemoryExtractionDone { .. }
+                | AppEvent::MemoryCheckpointDone { .. }
+                | AppEvent::Source { .. }
+                | AppEvent::McpConnected { .. }
+                | AppEvent::McpError { .. }
+                | AppEvent::BackgroundTaskOutput { .. }
+                | AppEvent::BackgroundTaskDone { .. }
+                | AppEvent::Error(_)
+                | AppEvent::Live(_)
+                | AppEvent::Checkpoint { .. }
+                | AppEvent::EventsDue
+                | AppEvent::Notice(_)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_comes_by_itself_is_no_progress() {
+        assert!(!AppEvent::SeamlessStatus(None).is_progress());
+        assert!(!AppEvent::HealthCheck(true).is_progress());
+        assert!(!AppEvent::IdleTick.is_progress());
+        assert!(AppEvent::Stream(1, StreamEvent::Beat).is_progress());
+        let result = AppEvent::ToolResult {
+            tool_call_id: "a".into(),
+            result: String::new(),
+            success: true,
+        };
+        assert!(result.is_progress());
+    }
 }

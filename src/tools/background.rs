@@ -8,6 +8,7 @@ use serde::Deserialize;
 use tokio::sync::oneshot;
 
 use crate::tools::Tool;
+pub use crate::tools::handover::TaskMeta;
 
 const BLOCKED_BG_TOOLS: &[&str] = &["bg_run", "bg_status", "bg_cancel"];
 
@@ -22,15 +23,21 @@ pub struct BgRunArgs {
     pub label: String,
     pub tool: String,
     pub arguments: serde_json::Value,
+    /// The model's note to itself, given back with the result.
+    #[serde(default)]
+    pub handover: Option<String>,
+    /// Words to find it by later (bg_status tag).
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl BgRunTool {
     pub fn parse_args(arguments: &str) -> std::result::Result<BgRunArgs, String> {
-        let args: BgRunArgs =
-            serde_json::from_str(arguments).map_err(|e| format!("Invalid JSON: {e}"))?;
+        let args: BgRunArgs = serde_json::from_str(arguments)
+            .map_err(|e| crate::tools::bad_arguments(&BgRunTool, &e))?;
         if BLOCKED_BG_TOOLS.contains(&args.tool.as_str()) {
             return Err(format!(
-                "Cannot run '{}' in the background — background tools cannot be nested",
+                "'{}' cannot run in the background: call it directly, not through bg_run",
                 args.tool
             ));
         }
@@ -46,10 +53,14 @@ impl Tool for BgRunTool {
 
     fn description(&self) -> &str {
         "Run a tool in the background. Returns immediately, allowing other work \
-         to continue; when it finishes, its result starts a turn of its own, so there is \
-         no need to poll or wait for it. Use it with shell for long jobs (codex exec, \
-         backtests): up to 12h, default 6h (timeout_secs), never nohup or &. bg_status \
-         shows progress, bg_cancel aborts."
+         to continue; when it finishes, its result comes back on its own (into your next \
+         request, or a turn of its own when you are idle), so there is no need to poll or \
+         wait for it. Use it with shell for anything that may run past a minute and a half \
+         (backtests, scans over many files, builds, codex exec): up to 12h, default 6h \
+         (timeout_secs), never nohup or &. Plain shell is killed after 96 s. Leave yourself a `handover` note: it \
+         comes back with the result, which may be after the chat was compacted; `tags` find \
+         it again. bg_status lists and searches this project's tasks, earlier sessions' too \
+         (by tag, words, status, age), and shows one task's output; bg_cancel aborts."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -67,6 +78,15 @@ impl Tool for BgRunTool {
                 "arguments": {
                     "type": "object",
                     "description": "The arguments to pass to the tool, exactly as if calling it directly"
+                },
+                "handover": {
+                    "type": "string",
+                    "description": "A note to yourself, given back with the result: why you started it, what to do with the result, what to check"
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Short words to find it by later with bg_status: the strategy, the market, the question (e.g. [\"s077\", \"btc-gbp\"])"
                 }
             },
             "required": ["label", "tool", "arguments"]
@@ -84,9 +104,18 @@ impl Tool for BgRunTool {
 
 pub struct BgStatusTool;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct BgStatusArgs {
     pub label: Option<String>,
+    pub status: Option<String>,
+    pub tag: Option<String>,
+    pub query: Option<String>,
+    pub since: Option<String>,
+    pub limit: Option<usize>,
+    pub grep: Option<String>,
+    pub tail: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 #[async_trait]
@@ -96,8 +125,11 @@ impl Tool for BgStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Check the status of background tasks. Provide a label to see detailed \
-         status and partial output for one task, or omit to see a summary of all tasks."
+        "Background tasks of this project, from this session and earlier ones. Without a \
+         label: a list, running first, then the newest finished; narrow it with status, tag, \
+         query and since. With a label: that task's details, note, record and output (the \
+         last lines, lines matching grep, or a page from offset). Results come back on their \
+         own: use this to look something up, not to wait."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -106,8 +138,20 @@ impl Tool for BgStatusTool {
             "properties": {
                 "label": {
                     "type": "string",
-                    "description": "The label of the task to check. Omit to list all tasks."
-                }
+                    "description": "One task (the newest with that label). Omit for a list."
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["running", "completed", "failed", "cancelled", "finished", "questions"],
+                    "description": "List only these; finished: any but running; questions: agents that stopped with questions"
+                },
+                "tag": {"type": "string", "description": "List only tasks with this tag"},
+                "query": {"type": "string", "description": "List only tasks whose label, command, tags, note or result has all these words"},
+                "since": {"type": "string", "description": "List only tasks started in the last 90s, 30m, 6h, 3d, 2w"},
+                "limit": {"type": "integer", "description": "List length (default 15); with label, output lines (default 40, max 400)"},
+                "grep": {"type": "string", "description": "With label: only output lines containing this text (any case)"},
+                "tail": {"type": "integer", "description": "With label: the last N output lines (default 40)"},
+                "offset": {"type": "integer", "description": "With label: output from this line (1-based), limit lines"}
             }
         })
     }
@@ -178,9 +222,7 @@ impl std::fmt::Display for BackgroundTaskStatus {
 pub struct BackgroundTask {
     pub label: String,
     pub tool_name: String,
-    /// Raw arguments the task was launched with. Retained as metadata for the
-    /// task record; not currently read back during execution.
-    #[allow(dead_code)]
+    /// Raw arguments the task was launched with, for its handover record.
     pub arguments: String,
     pub status: BackgroundTaskStatus,
     pub output_chunks: Vec<String>,
@@ -190,6 +232,7 @@ pub struct BackgroundTask {
     pub finished_at: Option<Instant>,
     pub abort_tx: Option<oneshot::Sender<()>>,
     pub acknowledged: bool,
+    pub meta: TaskMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +242,7 @@ pub struct CompletedTaskResult {
     pub result: String,
     pub success: bool,
     pub elapsed: Duration,
+    pub meta: TaskMeta,
 }
 
 /// Finished tasks kept for bg_status.
@@ -235,6 +279,12 @@ impl BackgroundTaskManager {
             .count()
     }
 
+    /// A task with this label exists, in any state.
+    pub fn has(&self, label: &str) -> bool {
+        self.tasks.contains_key(label)
+    }
+
+    #[cfg(test)]
     pub fn has_running_tasks(&self) -> bool {
         self.tasks
             .values()
@@ -249,7 +299,7 @@ impl BackgroundTaskManager {
             && existing.status == BackgroundTaskStatus::Running
         {
             return Err(format!(
-                "task with label '{}' is already running",
+                "a task with label '{}' is already running: use another label, or bg_cancel it first",
                 task.label
             ));
         }
@@ -300,6 +350,7 @@ impl BackgroundTaskManager {
                 result,
                 success,
                 elapsed,
+                meta: task.meta.clone(),
             });
             self.forget_old();
         }
@@ -327,13 +378,25 @@ impl BackgroundTaskManager {
     /// Send the abort signal and mark the task as cancelled. Returns an
     /// error if the task does not exist or is not currently running.
     pub fn cancel(&mut self, label: &str) -> Result<(), String> {
+        let mut running: Vec<&str> = self
+            .tasks
+            .values()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .map(|t| t.label.as_str())
+            .collect();
+        running.sort_unstable();
+        let running = if running.is_empty() {
+            "No task is running.".to_string()
+        } else {
+            format!("Running: {}.", running.join(", "))
+        };
         let task = self
             .tasks
             .get_mut(label)
-            .ok_or_else(|| format!("task '{}' not found", label))?;
+            .ok_or_else(|| format!("task '{label}' not found. {running}"))?;
 
         if task.status != BackgroundTaskStatus::Running {
-            return Err(format!("task '{}' is not running", label));
+            return Err(format!("task '{label}' is not running any more. {running}"));
         }
 
         if let Some(tx) = task.abort_tx.take() {
@@ -380,7 +443,9 @@ impl BackgroundTaskManager {
         Ok(out)
     }
 
-    /// One-line-per-task summary of ALL tasks.
+    /// One-line-per-task summary of ALL tasks (bg_status lists with
+    /// `query` now).
+    #[cfg(test)]
     pub fn summary(&self) -> String {
         if self.tasks.is_empty() {
             return String::new();
@@ -404,6 +469,61 @@ impl BackgroundTaskManager {
         out
     }
 
+    pub(crate) fn tasks_mut(&mut self) -> &mut HashMap<String, BackgroundTask> {
+        &mut self.tasks
+    }
+
+    /// The task, if there is one by that label.
+    pub fn get(&self, label: &str) -> Option<&BackgroundTask> {
+        self.tasks.get(label)
+    }
+
+    /// Running tasks for the header: "claude-1 4m, codex-1 52s" (sorted).
+    pub fn running_brief(&self) -> String {
+        let mut v: Vec<&BackgroundTask> = self
+            .tasks
+            .values()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .collect();
+        v.sort_by_key(|t| t.started_at);
+        v.iter()
+            .map(|t| {
+                let s = t.started_at.elapsed().as_secs();
+                let age = if s < 60 {
+                    format!("{s}s")
+                } else if s < 3600 {
+                    format!("{}m", s / 60)
+                } else {
+                    format!("{}h{:02}m", s / 3600, s % 3600 / 60)
+                };
+                format!("{} {age}", t.label)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The newest running task's latest report, on one short line (an
+    /// agent's step: "Bash: python3 scripts/s077.py").
+    pub fn latest_step(&self, width: usize) -> Option<String> {
+        let t = self
+            .tasks
+            .values()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .max_by_key(|t| t.started_at)?;
+        let line = t
+            .output_chunks
+            .last()?
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())?
+            .trim();
+        let mut s: String = line.chars().take(width).collect();
+        if line.chars().count() > width {
+            s.push('…');
+        }
+        Some(s)
+    }
+
     pub fn running_labels(&self) -> Vec<String> {
         let running = |t: &&BackgroundTask| t.status == BackgroundTaskStatus::Running;
         let mut v: Vec<String> = self
@@ -414,25 +534,6 @@ impl BackgroundTaskManager {
             .collect();
         v.sort();
         v
-    }
-
-    /// Like `summary` but only for running tasks.
-    pub fn running_summary(&self) -> String {
-        let mut out = String::new();
-        for task in self.tasks.values() {
-            if task.status != BackgroundTaskStatus::Running {
-                continue;
-            }
-            let elapsed = Instant::now().duration_since(task.started_at);
-            let _ = writeln!(
-                out,
-                "[{}] {} — Running ({})",
-                task.label,
-                task.tool_name,
-                format_duration(elapsed)
-            );
-        }
-        out
     }
 
     /// Drain the completed-task queue into a `Vec`.
@@ -458,6 +559,314 @@ impl BackgroundTaskManager {
     }
 }
 
+/// One line, at most `n` characters.
+fn shorten(s: &str, n: usize) -> String {
+    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= n {
+        one
+    } else {
+        let mut t: String = one.chars().take(n).collect();
+        t.push('…');
+        t
+    }
+}
+
+/// A task's state for the index (and the list).
+pub fn entry_of(
+    t: &BackgroundTask,
+    status: &str,
+    elapsed: Option<Duration>,
+    result: Option<&str>,
+) -> crate::tools::tasklog::Entry {
+    use crate::tools::tasklog::{Entry, id_of};
+    let started = t.meta.started;
+    let finished = match (started, elapsed) {
+        (Some(s), Some(e)) if status != "running" => {
+            Some((s + chrono::Duration::from_std(e).unwrap_or_default()).to_rfc3339())
+        }
+        _ => None,
+    };
+    Entry {
+        id: t
+            .meta
+            .record
+            .as_deref()
+            .map(id_of)
+            .unwrap_or_else(|| t.label.clone()),
+        label: t.label.clone(),
+        tool: t.tool_name.clone(),
+        what: shorten(
+            &format!(
+                "{}: {}",
+                t.tool_name,
+                crate::tools::policy::display(&t.tool_name, &t.arguments)
+            ),
+            160,
+        ),
+        tags: t.meta.tags.clone(),
+        handover: t.meta.handover.clone(),
+        status: status.to_string(),
+        started: started.map(|s| s.to_rfc3339()).unwrap_or_default(),
+        finished,
+        secs: elapsed.map(|e| e.as_secs()),
+        questions: result.is_some_and(|r| crate::tools::handover::agent_questions(r).is_some()),
+        result_head: result.map(|r| shorten(r, 300)),
+        record: t.meta.record.as_ref().map(|p| p.display().to_string()),
+        log: t.meta.log.as_ref().map(|p| p.display().to_string()),
+        cycle: t.meta.cycle,
+    }
+}
+
+fn status_word(s: &BackgroundTaskStatus) -> &'static str {
+    match s {
+        BackgroundTaskStatus::Running => "running",
+        BackgroundTaskStatus::Completed => "completed",
+        BackgroundTaskStatus::Failed => "failed",
+        BackgroundTaskStatus::Cancelled => "cancelled",
+    }
+}
+
+/// An index entry left at running that no task here has: chatus quit
+/// while it ran (or another chatus in this project runs it).
+const LOST: &str = "not running here (chatus quit while it ran?)";
+
+impl BackgroundTaskManager {
+    /// The live tasks' states, then the index's (this project, every
+    /// session), the live state winning; oldest first.
+    fn all_entries(
+        &self,
+        project: &std::path::Path,
+    ) -> Vec<(crate::tools::tasklog::Entry, String)> {
+        let live: Vec<crate::tools::tasklog::Entry> = self
+            .tasks
+            .values()
+            .map(|t| {
+                let el = t
+                    .finished_at
+                    .unwrap_or_else(Instant::now)
+                    .duration_since(t.started_at);
+                entry_of(t, status_word(&t.status), Some(el), t.result.as_deref())
+            })
+            .collect();
+        let mut out: Vec<(crate::tools::tasklog::Entry, String)> =
+            crate::tools::tasklog::load(project)
+                .into_iter()
+                .filter(|e| !live.iter().any(|l| l.id == e.id))
+                .map(|e| {
+                    let shown = if e.status == "running" {
+                        LOST.to_string()
+                    } else {
+                        e.status.clone()
+                    };
+                    (e, shown)
+                })
+                .collect();
+        out.extend(live.into_iter().map(|e| {
+            let shown = e.status.clone();
+            (e, shown)
+        }));
+        out.sort_by(|a, b| a.0.started.cmp(&b.0.started));
+        out
+    }
+
+    /// bg_status: a list, or one task.
+    pub fn query(&mut self, project: &std::path::Path, a: &BgStatusArgs) -> String {
+        match a.label.as_deref().filter(|l| !l.trim().is_empty()) {
+            Some(l) => self.describe(project, l.trim(), a),
+            None => self.list(project, a),
+        }
+    }
+
+    fn list(&self, project: &std::path::Path, a: &BgStatusArgs) -> String {
+        let mut since = None;
+        if let Some(s) = a.since.as_deref().filter(|s| !s.trim().is_empty()) {
+            match crate::tools::tasklog::parse_since(s) {
+                Some(d) => since = Some(d),
+                None => return format!("since: \"{s}\" is not like 90s, 30m, 6h, 3d or 2w"),
+            }
+        }
+        let q = crate::tools::tasklog::Query {
+            status: a.status.clone().filter(|s| !s.is_empty()),
+            tag: a.tag.clone().filter(|s| !s.is_empty()),
+            text: a.query.clone().filter(|s| !s.trim().is_empty()),
+            since,
+        };
+        let now = chrono::Local::now();
+        let all = self.all_entries(project);
+        let total = all.len();
+        let hits: Vec<&(crate::tools::tasklog::Entry, String)> =
+            all.iter().filter(|(e, _)| q.matches(e, now)).collect();
+        if hits.is_empty() {
+            return if total == 0 {
+                "No background tasks in this project yet.".into()
+            } else {
+                format!("No task matches ({total} in this project's history).")
+            };
+        }
+        let limit = a.limit.unwrap_or(15).clamp(1, 200);
+        // Running first (oldest first), then the newest finished.
+        let mut running: Vec<_> = hits.iter().filter(|(e, _)| e.status == "running").collect();
+        let mut done: Vec<_> = hits.iter().filter(|(e, _)| e.status != "running").collect();
+        done.reverse();
+        running.append(&mut done);
+        let mut out = format!(
+            "{} of {} tasks{}:\n",
+            running.len().min(limit),
+            hits.len(),
+            if hits.len() < total {
+                format!(" that match ({total} in all)")
+            } else {
+                String::new()
+            }
+        );
+        for (e, shown) in running.iter().take(limit) {
+            let mut l = crate::tools::tasklog::line(e, shown);
+            if e.status == "running"
+                && let Some(step) = self.tasks.get(&e.label).and_then(|t| {
+                    t.output_chunks.last().and_then(|c| {
+                        c.lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .map(|s| shorten(s, 80))
+                    })
+                })
+            {
+                l.push_str(&format!(" · now: {step}"));
+            }
+            out.push_str(&l);
+            out.push('\n');
+        }
+        if hits.len() > limit {
+            out.push_str(&format!(
+                "[{} more: narrow with status, tag, query or since, or raise limit]\n",
+                hits.len() - limit
+            ));
+        }
+        out.push_str("bg_status with a label shows one task: its note, record and output.");
+        out
+    }
+
+    fn describe(&mut self, project: &std::path::Path, label: &str, a: &BgStatusArgs) -> String {
+        let all = self.all_entries(project);
+        let Some((e, shown)) = all
+            .iter()
+            .rev()
+            .find(|(e, _)| e.label == label || e.id == label)
+        else {
+            let near: Vec<&str> = all
+                .iter()
+                .rev()
+                .map(|(e, _)| e.label.as_str())
+                .filter(|l| l.contains(label) || label.contains(*l))
+                .take(5)
+                .collect();
+            return if near.is_empty() {
+                format!("No task '{label}' in this project. bg_status without a label lists them.")
+            } else {
+                format!("No task '{label}'. Did you mean: {}?", near.join(", "))
+            };
+        };
+        let mut out = format!("Label: {} (id {})\n", e.label, e.id);
+        let _ = writeln!(out, "What: {}", e.what);
+        let mut st = shown.clone();
+        if let Some(n) = e.secs {
+            let d = crate::tools::handover::took(Duration::from_secs(n));
+            st = if e.status == "running" {
+                format!("{st}, {d} so far")
+            } else {
+                format!("{st} after {d}")
+            };
+        }
+        if e.questions {
+            st.push_str("; the agent stopped with questions (in its result)");
+        }
+        let _ = writeln!(out, "Status: {st}");
+        if let Some(t) = e.started_at() {
+            let _ = write!(out, "Started: {}", t.format("%Y-%m-%d %H:%M:%S"));
+            if let Some(c) = e.cycle {
+                let _ = write!(out, " (cycle {c})");
+            }
+            out.push('\n');
+        }
+        if !e.tags.is_empty() {
+            let _ = writeln!(out, "Tags: {}", e.tags.join(", "));
+        }
+        if let Some(h) = &e.handover {
+            let _ = writeln!(out, "Your note: {}", h.trim());
+        }
+        if let Some(r) = &e.record {
+            let _ = writeln!(out, "Record (arguments, note, whole result): {r}");
+        }
+        let lines = a.tail.or(a.limit).unwrap_or(40).clamp(1, 400);
+        let grep = a.grep.as_deref().filter(|g| !g.is_empty());
+        let log = e.log.as_ref().map(std::path::PathBuf::from);
+        match log
+            .as_deref()
+            .and_then(|p| crate::tools::tasklog::read_log(p, grep, a.offset, lines).map(|r| (p, r)))
+        {
+            Some((p, (text, total))) => {
+                let what = match (grep, a.offset) {
+                    (Some(g), _) => format!("lines containing \"{g}\""),
+                    (None, Some(o)) => format!("from line {o}"),
+                    (None, None) => format!("the last {}", lines.min(total)),
+                };
+                let _ = write!(
+                    out,
+                    "Output: {} ({total} lines), {what}:\n{text}",
+                    p.display()
+                );
+            }
+            None => {
+                // A task from before logs were kept: what memory holds.
+                if self.tasks.get(&e.label).is_some_and(|t| {
+                    t.meta
+                        .record
+                        .as_deref()
+                        .map(crate::tools::tasklog::id_of)
+                        .as_deref()
+                        == Some(&e.id)
+                }) {
+                    if let Ok(s) = self.status_one(&e.label)
+                        && let Some(i) = s.find("Output (")
+                    {
+                        out.push_str(&s[i..]);
+                    }
+                } else {
+                    out.push_str("No output was kept.\n");
+                }
+            }
+        }
+        if e.status != "running" {
+            let full = self.tasks.get(&e.label).and_then(|t| t.result.clone());
+            match (full, &e.result_head) {
+                (Some(r), _) => {
+                    let _ = write!(out, "Result (start):\n{}\n", shorten_block(&r, 1500));
+                }
+                (None, Some(h)) => {
+                    let _ = writeln!(out, "Result (start): {h}");
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = self.tasks.get_mut(&e.label)
+            && t.status != BackgroundTaskStatus::Running
+        {
+            t.acknowledged = true;
+        }
+        out
+    }
+}
+
+/// The start of a text, keeping its lines.
+fn shorten_block(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.trim_end().to_string();
+    }
+    let mut t: String = s.chars().take(n).collect();
+    t.push_str("\n[…]");
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +885,7 @@ mod tests {
             finished_at: None,
             abort_tx: None,
             acknowledged: false,
+            meta: TaskMeta::default(),
         }
     }
 
@@ -494,6 +904,7 @@ mod tests {
             finished_at: None,
             abort_tx: Some(tx),
             acknowledged: false,
+            meta: TaskMeta::default(),
         };
         (task, rx)
     }
@@ -692,7 +1103,7 @@ mod tests {
     fn bg_run_parse_args_rejects_recursive() {
         let result = BgRunTool::parse_args(r#"{"label":"x","tool":"bg_run","arguments":{}}"#);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Cannot run"));
+        assert!(result.unwrap_err().contains("cannot run in the background"));
     }
 
     #[test]
@@ -722,6 +1133,7 @@ mod tests {
             finished_at: None,
             abort_tx: Some(tx),
             acknowledged: false,
+            meta: TaskMeta::default(),
         };
 
         // Insert
@@ -777,6 +1189,7 @@ mod tests {
                 finished_at: None,
                 abort_tx: None,
                 acknowledged: false,
+                meta: TaskMeta::default(),
             };
             mgr.insert(task).unwrap();
         }
@@ -795,9 +1208,11 @@ mod tests {
         assert!(!completed[1].success);
 
         // Summary shows remaining running task
-        let summary = mgr.running_summary();
-        assert!(summary.contains("test"));
-        assert!(!summary.contains("build"));
+        let brief = mgr.running_brief();
+        assert!(
+            brief.starts_with("test ") && !brief.contains("build"),
+            "{brief}"
+        );
     }
 
     #[test]
@@ -816,6 +1231,7 @@ mod tests {
             finished_at: None,
             abort_tx: Some(tx),
             acknowledged: false,
+            meta: TaskMeta::default(),
         };
         mgr.insert(task).unwrap();
         mgr.clear_all();

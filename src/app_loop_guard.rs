@@ -87,14 +87,57 @@ impl App {
             && let Some(e) = self.auto_entry()
         {
             text = format!(
-                "[Continuous operation \"{}\" · cycle {} · continued]\n{text}",
-                e.name, self.auto.cycle
+                "[Continuous operation \"{}\" · cycle {} · continued · {}]\n{text}",
+                e.name,
+                self.auto.cycle,
+                crate::system_prompt::now_to_the_second()
             );
         }
         self.messages.push(ChatEntry::Hidden(text.clone()));
         let content = self.stamp(text);
         self.conversation.push(user(content));
         self.request_next();
+    }
+
+    /// A reply's tool results are all in: whether the turn goes in circles
+    /// (see `crate::stuck`). After a few such replies the last result says
+    /// how a turn ends; after more the turn is ended here, and true is
+    /// returned: no further request is sent.
+    pub(crate) fn turn_cannot_end(&mut self) -> bool {
+        match crate::stuck::verdict(&self.conversation) {
+            crate::stuck::Verdict::Go => false,
+            crate::stuck::Verdict::Warn(n) => {
+                let last = self.conversation.len().saturating_sub(1);
+                if self.conversation.last().is_some_and(|m| m.role == "tool") {
+                    self.conversation.update(last, |m| {
+                        let content = m.content.get_or_insert_default();
+                        content.push_str("\n\n");
+                        content.push_str(&crate::stuck::warning(n));
+                    });
+                    self.messages.push(ChatEntry::System(format!(
+                        "{n} replies in a row only ran echo or repeated themselves: the model \
+                         is told how a turn ends."
+                    )));
+                }
+                false
+            }
+            crate::stuck::Verdict::Stop(n) => {
+                self.messages.push(ChatEntry::System(format!(
+                    "{n} replies in a row only ran echo or repeated themselves: the turn is \
+                     ended (the model could not end it)."
+                )));
+                if self.auto_entry().is_some() {
+                    self.auto.ended_note = Some(format!(
+                        "Your last turn (cycle {}) did not end by itself: chatus ended it after \
+                         {n} replies in a row that only ran echo or said again what you had \
+                         already said. Tool calls never end a turn.",
+                        self.auto.cycle
+                    ));
+                }
+                self.turn_busy = false;
+                true
+            }
+        }
     }
 
     /// The same for subagent `index`: ask it again, or end it as failed.
@@ -295,5 +338,70 @@ mod tests {
         );
         assert!(!s.done);
         assert!(app.messages.iter().any(|m| matches!(m, ChatEntry::System(t) if t.starts_with("agent-0: Thinking went in circles"))));
+    }
+}
+
+#[cfg(test)]
+mod stuck_tests {
+    use super::*;
+    use crate::api::types::{FunctionCall, ToolCall};
+    use crate::config::mcp_config::McpConfig;
+    use crate::config::settings::AppConfig;
+
+    /// One reply that only echoes, and its result.
+    fn echo_round(app: &mut App, what: &str) {
+        let id = format!("call_{}", app.conversation.len());
+        app.conversation.push(Message {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: id.clone(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "shell".into(),
+                    arguments: serde_json::json!({ "command": format!("echo \"{what}\"") })
+                        .to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+        app.conversation.push(Message {
+            role: "tool".into(),
+            content: Some(what.into()),
+            tool_calls: None,
+            tool_call_id: Some(id),
+            reasoning_content: None,
+        });
+    }
+
+    #[tokio::test]
+    async fn a_turn_of_echoes_is_told_how_to_end_and_then_ended() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        app.conversation
+            .push(user("[Continuous operation \"x\" · cycle 7]".into()));
+        app.turn_busy = true;
+
+        echo_round(&mut app, "turn closed - c7");
+        assert!(!app.turn_cannot_end());
+        echo_round(&mut app, "turn ended - c7");
+        assert!(!app.turn_cannot_end());
+        let last = app.conversation.last().unwrap().content.clone().unwrap();
+        assert!(
+            last.starts_with("turn ended - c7\n\n[chatus: 2 replies"),
+            "{last}"
+        );
+        assert!(last.contains("reply with text and no tool call"), "{last}");
+        echo_round(&mut app, "end");
+        assert!(!app.turn_cannot_end());
+        assert!(app.turn_busy);
+
+        echo_round(&mut app, "done");
+        assert!(app.turn_cannot_end());
+        assert!(!app.turn_busy && !app.busy());
+        assert!(app.messages.iter().any(
+            |m| matches!(m, ChatEntry::System(s) if s.contains("4 replies") && s.contains("the turn is ended"))
+        ));
     }
 }

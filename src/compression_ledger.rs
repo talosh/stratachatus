@@ -42,6 +42,19 @@ impl From<Vec<Message>> for History {
         }
     }
 }
+impl Identity {
+    /// The identity of a conversation read back from disk: its message IDs
+    /// in order, and the last ID handed out.
+    pub fn from_parts(ids: Vec<u64>, next: u64) -> Self {
+        let next = next.max(ids.iter().copied().max().unwrap_or(0));
+        Self { ids, next }
+    }
+
+    pub fn next(&self) -> u64 {
+        self.next
+    }
+}
+
 impl History {
     pub fn generation(&self) -> u64 {
         self.identity.next

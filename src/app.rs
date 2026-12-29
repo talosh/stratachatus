@@ -123,6 +123,14 @@ pub struct App {
     pub auto: crate::autonomy::Autonomy,
     /// A warm-up request is in flight.
     pub warming: bool,
+    /// The request of this turn in progress, stage by stage (the header).
+    pub live: Option<crate::live::Live>,
+    /// The cache warm-up in progress.
+    pub warm_live: Option<crate::live::Live>,
+    /// The last finished request or warm-up: where its time went.
+    pub last_live: Option<crate::live::Summary>,
+    /// The server's background compaction (`GET /v1/seamless`).
+    pub seamless: crate::seamless_view::SeamlessView,
     /// The prefix changed while a warm-up was in flight.
     pub warm_again: bool,
     /// MCP tools from servers with `alwaysLoadTools: true` (never deferred).
@@ -207,8 +215,23 @@ pub struct App {
     pub(crate) overflow_retried: bool,
     /// The request in flight does not fit the window: it was left to the server to compact.
     pub(crate) oversize_sent: bool,
-    /// ... and the server could not: until a reply arrives, we make room ourselves.
-    pub(crate) oversize_refused: bool,
+    /// The server that compacts the conversation refused it: when it is
+    /// sent again, unchanged (see `app_seamless`).
+    pub(crate) seamless_retry: Option<crate::app_seamless::Retry>,
+    /// The compaction last saved or being saved as a checkpoint.
+    pub(crate) checkpoint_key: Option<String>,
+    /// Why checkpoints cannot be had from this server (not asked again).
+    pub(crate) checkpoint_off: Option<String>,
+    /// A failed checkpoint was told already this session.
+    pub(crate) checkpoint_warned: bool,
+    /// The lost base a checkpoint was looked for (`carry_over`): not again.
+    pub(crate) carry_tried: Option<String>,
+    /// Waits for the server to answer again after it went away
+    /// (`relearn_when_back`).
+    pub(crate) backend_watch: Option<tokio::task::JoinHandle<()>>,
+    /// Ends the running tool early when it only waits (`only_waits`) and an
+    /// urgent event comes.
+    pub(crate) wait_cancel: Option<tokio::sync::oneshot::Sender<()>>,
     /// Estimated size right after the last compaction.
     pub last_compact_after: Option<u64>,
     /// Text of the last compaction summary (`/context summary`).
@@ -238,6 +261,10 @@ pub struct App {
     /// The server's progress in reading the prompt of the request in flight;
     /// shown instead of "Thinking" until the first token.
     pub prompt_progress: Option<crate::api::types::PromptProgress>,
+    /// The conversation's wire form, by message ID (`crate::api::wire`).
+    pub wire_cache: crate::api::wire::WireCache,
+    /// When the current request went out, for the waiting line's timer.
+    pub request_sent: Option<std::time::Instant>,
     /// Seconds the server has held this request to compact the conversation.
     pub server_wait: Option<u64>,
     /// Last key press or model/tool activity, for idle compaction.
@@ -456,10 +483,21 @@ impl App {
             .and_then(crate::thinking::Level::parse)
             .unwrap_or(crate::thinking::Level::Default);
         let thinking_budget = config.defaults.reasoning_budget_tokens;
+        crate::thinking::set_available(crate::thinking::Levels::from_words(
+            &config.thinking.levels,
+            None,
+        ));
         crate::api::client::set_keep_thoughts(config.context.keep_thoughts);
         let checkpoint_every = config.memory.extract_every_minutes;
+        let mut startup_notes = Vec::new();
+        let idle_backoff = config.schedule.idle_backoff().unwrap_or_else(|e| {
+            startup_notes.push(ChatEntry::System(format!(
+                "[schedule] idle_backoff {e}: no backoff (\"off\", or a span such as \"2m\")"
+            )));
+            None
+        });
         Ok(Self {
-            messages: Vec::new(),
+            messages: startup_notes,
             conversation: conversation.into(),
             input_buffer: String::new(),
             input_cursor: 0,
@@ -503,8 +541,12 @@ impl App {
             schedule_queue: Vec::new(),
             schedule_inject: Vec::new(),
             events: Default::default(),
-            auto: Default::default(),
+            auto: crate::autonomy::Autonomy::with_idle_backoff(idle_backoff),
             warming: false,
+            live: None,
+            warm_live: None,
+            last_live: None,
+            seamless: Default::default(),
             warm_again: false,
             mcp_always_loaded: Default::default(),
             event_tx,
@@ -554,7 +596,13 @@ impl App {
             compacted_since_reply: false,
             overflow_retried: false,
             oversize_sent: false,
-            oversize_refused: false,
+            seamless_retry: None,
+            checkpoint_key: None,
+            checkpoint_off: None,
+            checkpoint_warned: false,
+            carry_tried: None,
+            backend_watch: None,
+            wait_cancel: None,
             last_compact_after: None,
             last_summary: None,
             thinking_level,
@@ -569,6 +617,8 @@ impl App {
             inline_think: false,
             stream_task: None,
             prompt_progress: None,
+            request_sent: None,
+            wire_cache: Default::default(),
             server_wait: None,
             last_activity: std::time::Instant::now(),
             subagent_states: Vec::new(),
@@ -687,7 +737,7 @@ impl App {
         };
         rt.spawn(async move {
             crate::api::client::set_server_seamless(false);
-            let (limit, slots, seamless) = tokio::join!(
+            let ((limit, info), slots, seamless) = tokio::join!(
                 client.context_limit(&model),
                 client.total_slots(),
                 crate::api::client::probe_seamless(&client)
@@ -698,6 +748,7 @@ impl App {
                 model,
                 limit,
                 slots,
+                info,
             });
         });
     }
@@ -739,6 +790,16 @@ impl App {
                 "  Server compaction: on (the server compacts in the background; last reply: {})\n",
                 crate::api::client::last_seamless().unwrap_or_else(|| "none yet".into())
             ));
+            if let Some((sent, all)) = crate::api::client::last_sent() {
+                out.push_str(&format!(
+                    "  Last request:   {sent} of {all} messages sent{}\n",
+                    if sent < all {
+                        " (the server holds the rest compacted)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
         }
         if let Some(ref u) = self.last_token_usage {
             out.push_str(&format!(
@@ -944,12 +1005,18 @@ impl App {
         self.request_next();
     }
 
-    fn handle_slash_command(&mut self, input: &str) {
+    pub(crate) fn handle_slash_command(&mut self, input: &str) {
         // Try memory commands first. None means "not ours, fall through".
         if let Some(parsed) = crate::memory::parse_command(input) {
             match parsed {
                 Ok(cmd) => self.dispatch_memory_command(cmd),
-                Err(msg) => self.messages.push(crate::app::ChatEntry::System(msg)),
+                Err(msg) => {
+                    let name = input.split_whitespace().next().unwrap_or("");
+                    self.messages.push(crate::app::ChatEntry::System(format!(
+                        "{name}: {msg}. {}",
+                        crate::app_commands::usage(name)
+                    )));
+                }
             }
             return;
         }
@@ -1047,6 +1114,7 @@ impl App {
                 if let Some(s) = &mut self.chat_store {
                     s.new_chat();
                 }
+                self.wire_cache.forget();
                 self.bg_tasks.clear_all();
                 self.messages.clear();
                 // Back to the leading system messages; later ones (background
@@ -1113,6 +1181,10 @@ impl App {
                 };
                 self.messages.push(ChatEntry::System(text));
             }
+            "/context" if arg.is_some_and(|a| !a.is_empty()) => {
+                let text = crate::app_commands::unknown_sub(cmd, arg.unwrap_or(""));
+                self.messages.push(ChatEntry::System(text));
+            }
             "/context" => {
                 let report = self.context_report();
                 self.messages.push(ChatEntry::Styled(report));
@@ -1130,6 +1202,9 @@ impl App {
             }
             "/think" | "/effort" => {
                 self.handle_think_command(arg);
+            }
+            "/checkpoint" | "/checkpoints" => {
+                self.handle_checkpoint_command(arg);
             }
             "/usage" => {
                 let text = self.usage_report();
@@ -1157,8 +1232,8 @@ impl App {
                                 let _ = tx.send(AppEvent::ModelsLoaded(models));
                             }
                             Err(e) => {
-                                let _ =
-                                    tx.send(AppEvent::Error(format!("Failed to list models: {e}")));
+                                let _ = tx
+                                    .send(AppEvent::Error(format!("Failed to list models: {e:#}")));
                             }
                         }
                     });
@@ -1180,8 +1255,9 @@ impl App {
                         let available: Vec<&str> =
                             self.config.servers.keys().map(|s| s.as_str()).collect();
                         self.messages.push(ChatEntry::System(format!(
-                            "Unknown server '{name}'. Available: {}",
-                            available.join(", ")
+                            "Unknown server '{name}'. Available: {} ([servers] in {})",
+                            available.join(", "),
+                            crate::config::shown("config.toml")
                         )));
                     }
                 } else {
@@ -1235,12 +1311,7 @@ impl App {
                         deferred.join(", ")
                     ));
                 }
-                let tokens = serde_json::to_string(&self.all_tool_definitions())
-                    .map_or(0, |j| crate::compact::est_text_tokens(&j));
-                lines.push(format!(
-                    "Tool definitions: ≈{} tokens per request (cached by the server)",
-                    crate::api::context::short(tokens)
-                ));
+                lines.extend(self.tools_size_report(&deferred));
                 self.messages.push(ChatEntry::System(lines.join("\n")));
             }
             "/skills" => {
@@ -1250,9 +1321,10 @@ impl App {
             "/init" => {
                 let agents_path = self.project_dir.join("AGENTS.md");
                 if agents_path.exists() {
-                    self.messages.push(ChatEntry::System(
-                        "AGENTS.md already exists. Edit it directly to update.".into(),
-                    ));
+                    self.messages.push(ChatEntry::System(format!(
+                        "{} already exists. Edit it, or ask the model to.",
+                        agents_path.display()
+                    )));
                 } else {
                     self.messages.push(ChatEntry::System(
                         "Generating AGENTS.md for this project...".into(),
@@ -1320,10 +1392,13 @@ impl App {
         use crate::memory::{Command, Scope, save_ack};
         let Some(ref svc) = self.memory else {
             self.messages.push(crate::app::ChatEntry::System(format!(
-                "memory disabled: {}",
+                "Memory is off: {}",
                 self.memory_disabled_reason
-                    .as_deref()
-                    .unwrap_or("not enabled")
+                    .clone()
+                    .unwrap_or_else(|| format!(
+                        "[memory] enabled = true in {} turns it on, from the next start",
+                        crate::config::shown("config.toml")
+                    ))
             )));
             return;
         };
@@ -1342,7 +1417,9 @@ impl App {
                                 tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "the memory was not saved: {e}"
+                            )));
                         }
                     }
                 });
@@ -1357,7 +1434,7 @@ impl App {
                     .and_then(|m| m.content.clone());
                 let Some(content) = last_asst else {
                     self.messages.push(crate::app::ChatEntry::System(
-                        "no assistant turn to remember".into(),
+                        "There is no reply yet to remember.".into(),
                     ));
                     return;
                 };
@@ -1368,7 +1445,9 @@ impl App {
                                 tx.send(crate::event::AppEvent::Notice(save_ack(id, scope, kind)));
                         }
                         Err(e) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("save: {e}")));
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "the memory was not saved: {e}"
+                            )));
                         }
                     }
                 });
@@ -1381,11 +1460,24 @@ impl App {
                                 tx.send(crate::event::AppEvent::Notice(format!("forgot #{id}")));
                         }
                         Ok(false) => {
-                            let _ =
-                                tx.send(crate::event::AppEvent::Notice(format!("no memory #{id}")));
+                            let _ = tx.send(crate::event::AppEvent::Notice(format!(
+                                "There is no {} memory #{id}. /memory lists them{}.",
+                                if scope == Scope::Global {
+                                    "global"
+                                } else {
+                                    "project"
+                                },
+                                if scope == Scope::Global {
+                                    ""
+                                } else {
+                                    "; a global one needs /forget --global"
+                                }
+                            )));
                         }
                         Err(e) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("forget: {e}")));
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "memory #{id} was not deleted: {e}"
+                            )));
                         }
                     }
                 });
@@ -1415,8 +1507,9 @@ impl App {
                                 }
                             }
                             Err(e) => {
-                                let _ =
-                                    tx.send(crate::event::AppEvent::Error(format!("list: {e}")));
+                                let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                    "memories were not listed: {e}"
+                                )));
                             }
                         }
                     }
@@ -1434,7 +1527,9 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(crate::event::AppEvent::Error(format!("export: {e}")));
+                            let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                "memories were not exported: {e}"
+                            )));
                         }
                     }
                 });
@@ -1465,8 +1560,9 @@ impl App {
                                 }
                             }
                             Err(e) => {
-                                let _ = tx
-                                    .send(crate::event::AppEvent::Error(format!("organize: {e}")));
+                                let _ = tx.send(crate::event::AppEvent::Error(format!(
+                                    "memories were not filed: {e}"
+                                )));
                                 break;
                             }
                         }
@@ -1477,16 +1573,12 @@ impl App {
                     )));
                 });
             }
-            Command::Reindex | Command::Accept => {
-                self.messages.push(crate::app::ChatEntry::System(
-                    "reindex/accept not implemented yet".into(),
-                ));
-            }
             Command::Disable => {
                 self.memory = None;
-                self.memory_disabled_reason = Some("user /memory disable".into());
+                self.memory_disabled_reason =
+                    Some("/memory disable, until chatus is restarted".into());
                 self.messages.push(crate::app::ChatEntry::System(
-                    "memory disabled for this session".into(),
+                    "Memory is off until chatus is restarted.".into(),
                 ));
             }
         }
@@ -1520,6 +1612,7 @@ impl App {
     /// Stop the work in progress, if any, and leave the conversation valid.
     /// What was already shown of the reply is kept.
     pub fn stop_turn(&mut self) {
+        self.end_live(crate::live::Outcome::Stopped);
         self.preempt_maintenance();
         self.discard_compaction();
         self.turn += 1;
@@ -1543,9 +1636,11 @@ impl App {
         self.events.quick = None;
         self.turn_busy = false;
         self.pending_tool_calls.clear();
+        self.seamless_retry = None;
         self.pending_permission = None;
         self.permission_queue.clear();
         self.running_tool = None;
+        self.wait_cancel = None;
         self.tool_output_buffer.clear();
         self.tool_output_lines = 0;
         self.subagent_states.clear();
@@ -1600,29 +1695,41 @@ impl App {
         self.stop_turn();
         self.unqueue_input();
         self.messages.push(ChatEntry::System("Stopped.".into()));
-        self.auto_hold("Ctrl+C");
+        self.auto_hold("the turn was stopped");
     }
 
     pub fn handle_stream_failed(&mut self, error: String) {
-        if std::mem::take(&mut self.oversize_sent) {
-            // A lost connection says nothing about the server. Any other
-            // failure does: asking again would most likely fail the same way.
-            let lost = [
-                "failed to connect to server",
-                "stream read error",
-                "the connection closed before the reply was complete",
-            ];
-            self.oversize_refused = !lost.iter().any(|e| error.starts_with(e));
-            if crate::compact::is_context_overflow(&error) && self.streaming_buffer.is_empty() {
-                self.waiting_for_response = false;
-                self.prompt_progress = None;
-                self.server_wait = None;
-                self.messages.push(ChatEntry::System(
-                    "The server could not compact the conversation: compacting here.".into(),
-                ));
-                self.request_next();
-                return;
+        self.end_live(crate::live::Outcome::Failed);
+        if crate::api::client::backend_gone(&error) {
+            self.relearn_when_back();
+        }
+        if error.contains(crate::api::wire::CARRY_OVER) && self.streaming_buffer.is_empty() {
+            self.waiting_for_response = false;
+            self.prompt_progress = None;
+            self.server_wait = None;
+            if !self.carry_over() {
+                self.messages.push(ChatEntry::System(format!(
+                    "The server does not hold this chat's compaction, and no checkpoint of this \
+                     chat stands in for it: the whole history ({} messages) goes out, and the \
+                     server summarises it from the start. On a long chat that takes hours; a \
+                     new chat does not wait for it.",
+                    self.conversation.len()
+                )));
             }
+            self.request_next();
+            return;
+        }
+        // A server that compacts the conversation itself knows it by its
+        // messages: whatever went wrong, it gets the same history again.
+        let oversize = std::mem::take(&mut self.oversize_sent);
+        let refused = crate::api::client::server_takes_oversize()
+            && crate::compact::is_context_overflow(&error);
+        if (oversize || refused) && self.streaming_buffer.is_empty() {
+            if refused {
+                self.learn_request_overflow(&error);
+            }
+            self.seamless_refused(&error);
+            return;
         }
         // Our estimate said it fits, the server says not: with its count the
         // next request compacts or drops older detail first. Once a reply.
@@ -1648,6 +1755,9 @@ impl App {
         self.unqueue_input();
         self.messages
             .push(ChatEntry::System(format!("Error: {error}")));
+        if let Some(hint) = self.effort_refused_hint(&error) {
+            self.messages.push(ChatEntry::System(hint));
+        }
     }
 
     /// Alt+Enter: while the model works, the message goes into its very next
@@ -1773,19 +1883,25 @@ impl App {
     }
 
     /// Add finished background tasks to the conversation; false if none.
-    fn push_background_results(&mut self) -> bool {
+    /// Also called before every request (`request_next`), so a result that
+    /// comes in while the model is working reaches it at its next step.
+    pub fn push_background_results(&mut self) -> bool {
         let completed = self.bg_tasks.drain_completed();
         let any = !completed.is_empty();
         for r in completed {
             let status = if r.success { "completed" } else { "failed" };
-            let content = format!(
-                "[Background task '{}' ({}) {} after {:.1}s]\n{}",
-                r.label,
-                r.tool_name,
+            let fitted = self.fit_tool_output_for(r.result.clone(), &r.label, Some(&r.tool_name));
+            let content = crate::tools::handover::Done {
+                label: &r.label,
+                tool: &r.tool_name,
                 status,
-                r.elapsed.as_secs_f64(),
-                self.fit_tool_output(r.result, &r.label)
-            );
+                elapsed: r.elapsed,
+                meta: &r.meta,
+                full: &r.result,
+                fitted: &fitted,
+                at: Some(crate::system_prompt::now_to_the_second()),
+            }
+            .message();
             self.conversation.push(Message {
                 role: "system".into(),
                 content: Some(content.clone()),
@@ -1793,9 +1909,109 @@ impl App {
                 tool_call_id: None,
                 reasoning_content: None,
             });
-            self.messages.push(ChatEntry::System(content));
+            self.messages
+                .push(ChatEntry::System(display_head(&content, 30)));
         }
         any
+    }
+
+    /// A background task ended: keep its result for the model and write
+    /// its handover record.
+    pub fn background_done(&mut self, label: &str, result: String, success: bool) {
+        let running = self
+            .bg_tasks
+            .get(label)
+            .is_some_and(|t| t.status == crate::tools::background::BackgroundTaskStatus::Running);
+        if !running {
+            return; // cancelled meanwhile: its record says so already
+        }
+        let elapsed = self.bg_tasks.get(label).map(|t| t.started_at.elapsed());
+        let status = if success { "completed" } else { "failed" };
+        let _ = self.write_task_record(label, status, elapsed, Some(&result));
+        self.bg_tasks.complete(label, result, success);
+        // on_idle, or the next request, passes it on to the model.
+    }
+
+    /// (Re)write a task's handover record. Returns a note for the tool
+    /// result: its path, or why it could not be written.
+    /// A background task's output or progress report: kept for bg_status
+    /// and the header, and in its record, written again at most once a
+    /// minute while it runs (so `cat` shows where an agent is).
+    pub fn background_output(&mut self, label: &str, chunk: String) {
+        if let Some(log) = self.bg_tasks.get(label).and_then(|t| t.meta.log.clone())
+            && let Err(e) = crate::tools::tasklog::append_log(&log, &chunk)
+        {
+            // Once: the task goes on without a log.
+            self.messages.push(ChatEntry::System(format!(
+                "Could not write {}: {e}",
+                log.display()
+            )));
+            if let Some(t) = self.bg_tasks.tasks_mut().get_mut(label) {
+                t.meta.log = None;
+            }
+        }
+        self.bg_tasks.append_output(label, chunk);
+        let due = self.bg_tasks.get(label).is_some_and(|t| {
+            t.meta.record.is_some()
+                && t.status == crate::tools::background::BackgroundTaskStatus::Running
+                && t.meta
+                    .recorded
+                    .is_none_or(|w| w.elapsed() >= std::time::Duration::from_secs(60))
+        });
+        if due {
+            if let Some(t) = self.bg_tasks.tasks_mut().get_mut(label) {
+                t.meta.recorded = Some(std::time::Instant::now());
+            }
+            self.write_task_record(label, "running", None, None);
+        }
+    }
+
+    pub fn write_task_record(
+        &mut self,
+        label: &str,
+        status: &str,
+        elapsed: Option<std::time::Duration>,
+        result: Option<&str>,
+    ) -> String {
+        let Some(t) = self.bg_tasks.get(label) else {
+            return String::new();
+        };
+        let Some(path) = t.meta.record.clone() else {
+            return String::new();
+        };
+        // The index: when it starts and when it ends, not at each
+        // progress rewrite (those set `recorded` first).
+        if status != "running" || t.meta.recorded.is_none() {
+            let e = crate::tools::background::entry_of(t, status, elapsed, result);
+            if let Err(err) = crate::tools::tasklog::save(&self.project_dir, &e) {
+                self.messages.push(ChatEntry::System(format!(
+                    "Could not add {label} to {}: {err}",
+                    crate::tools::tasklog::index_path(&self.project_dir).display()
+                )));
+            }
+        }
+        let written = crate::tools::handover::Record {
+            label,
+            tool: &t.tool_name,
+            arguments: &t.arguments,
+            meta: &t.meta,
+            status,
+            elapsed,
+            result,
+            progress: &t.output_chunks,
+        }
+        .write(&path);
+        match written {
+            Ok(()) => format!(" Record: {}", path.display()),
+            Err(e) => {
+                let note = format!("Could not write {}: {e}", path.display());
+                self.messages.push(ChatEntry::System(note.clone()));
+                if let Some(t) = self.bg_tasks.tasks_mut().get_mut(label) {
+                    t.meta.record = None;
+                }
+                format!(" ({note})")
+            }
+        }
     }
 
     pub fn todo_tool_definitions(&self) -> Vec<ToolDefinition> {
@@ -1852,7 +2068,11 @@ impl App {
                     item.done = true;
                     Ok(format!("Completed: {}", item.text))
                 } else {
-                    Err(format!("Invalid todo index: {}", args.index))
+                    Err(format!(
+                        "Invalid todo index: {} (there are {}, counted from 0)",
+                        args.index,
+                        self.todo_items.len()
+                    ))
                 }
             }
             Err(e) => Err(format!("Invalid todo_complete arguments: {e}")),
@@ -1874,6 +2094,8 @@ impl App {
         self.waiting_for_response = true;
         self.streaming_reply = true;
         self.prompt_progress = None;
+        self.request_sent = Some(std::time::Instant::now());
+        self.auto.progress = std::time::Instant::now();
         self.server_wait = None;
         self.turn_busy = true;
         self.streaming_token_count = 0;
@@ -1882,7 +2104,10 @@ impl App {
             self.config.thinking.loop_guard,
         );
         self.inline_think = false;
-        let request = self.build_request(self.conversation.to_vec(), None);
+        let built = std::time::Instant::now();
+        let request = self.conversation_request(None);
+        self.end_live(crate::live::Outcome::Stopped);
+        self.live = Some(crate::live::Live::new(false, built.elapsed()));
         let tx = self.turn_tx();
         let client = ApiClient::new(self.api_client.server().clone());
         while self.turn_tasks.try_join_next().is_some() {}
@@ -1893,14 +2118,60 @@ impl App {
                     tx.send(AppEvent::Stream(id, event));
                 }
             };
-            let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
-            if let Err(e) = sent {
-                tx.send(AppEvent::StreamFailed(id, format!("{e:#}")));
+            let work = async { tokio::join!(client.chat_stream(request, stream_tx), forward) };
+            let error = match crate::guard::caught(work).await {
+                Ok((sent, ())) => sent.err().map(|e| format!("{e:#}")),
+                Err(e) => Some(e),
+            };
+            if let Some(e) = error {
+                tx.send(AppEvent::StreamFailed(id, e));
             }
         }));
     }
 
+    /// The request of this turn is over: keep where its time went.
+    pub(crate) fn end_live(&mut self, outcome: crate::live::Outcome) {
+        if let Some(live) = self.live.take() {
+            let completion = self
+                .last_token_usage
+                .as_ref()
+                .map(|u| u64::from(u.completion_tokens));
+            self.last_live = Some(live.finish(outcome, completion));
+        }
+    }
+
+    /// What the header's live line learns from a stream event.
+    pub(crate) fn live_signal(&self, event: &StreamEvent) -> Option<crate::live::Signal> {
+        use crate::live::Signal;
+        Some(match event {
+            StreamEvent::Sent { sent, total } => Signal::Sent {
+                sent: *sent,
+                total: *total,
+            },
+            StreamEvent::Accepted => Signal::Accepted,
+            StreamEvent::Beat => Signal::Beat,
+            StreamEvent::ServerWait(s) => Signal::ServerWait(*s),
+            StreamEvent::PromptProgress(pp) => Signal::Progress(*pp),
+            StreamEvent::Reasoning(_) => Signal::Thinking,
+            StreamEvent::Token(_) if self.inline_think => Signal::Thinking,
+            StreamEvent::Token(_) => Signal::Answering,
+            StreamEvent::ToolCallDelta(d) => {
+                Signal::Calling(d.function.as_ref().and_then(|f| f.name.clone()))
+            }
+            StreamEvent::Usage(_) | StreamEvent::ServerContext(_) | StreamEvent::Done => {
+                return None;
+            }
+        })
+    }
+
     pub fn handle_stream_event(&mut self, event: StreamEvent) {
+        if self.live.is_some()
+            && !matches!(event, StreamEvent::Token(_))
+            && let Some(signal) = self.live_signal(&event)
+            && let Some(live) = self.live.as_mut()
+        {
+            live.feed(signal);
+        }
         match event {
             StreamEvent::Reasoning(text) => {
                 // Shown through the existing <think> handling; kept apart
@@ -1922,9 +2193,17 @@ impl App {
                 self.streaming_token_count += 1;
                 self.close_reasoning();
                 self.streaming_buffer.push_str(&text);
-                if self.inline_thinking(&text)
-                    && let Some(verdict) = self.loop_guard.feed(&text)
-                {
+                let thinking = self.inline_thinking(&text);
+                // after `inline_thinking`, which knows whether this is
+                // inside <think>
+                if let Some(live) = self.live.as_mut() {
+                    live.feed(if self.inline_think || thinking {
+                        crate::live::Signal::Thinking
+                    } else {
+                        crate::live::Signal::Answering
+                    });
+                }
+                if thinking && let Some(verdict) = self.loop_guard.feed(&text) {
                     self.cut_thinking(verdict);
                 }
             }
@@ -1959,6 +2238,9 @@ impl App {
                     self.server_wait = Some(secs);
                 }
             }
+            // only the header's line (above)
+            StreamEvent::Sent { .. } | StreamEvent::Accepted | StreamEvent::Beat => {}
+            StreamEvent::ServerContext(n) => self.learn_server_context(n),
             StreamEvent::PromptProgress(pp) => {
                 if self.waiting_for_response {
                     self.server_wait = None;
@@ -1975,10 +2257,17 @@ impl App {
                 if usage.speed.is_some() {
                     self.last_speed = usage.speed;
                 }
+                // strata sends the usage after the end
+                if self.live.is_none()
+                    && let Some(s) = self.last_live.as_mut().filter(|s| !s.warm)
+                {
+                    s.recount(u64::from(usage.completion_tokens));
+                }
                 self.last_token_usage = Some(usage);
             }
             StreamEvent::Done => {
                 self.loop_cuts = 0;
+                self.end_live(crate::live::Outcome::Done);
                 self.finalize_response();
             }
         }
@@ -1996,22 +2285,30 @@ impl App {
         // If the server didn't provide usage stats (e.g. Ollama streaming),
         // build approximate usage from what we can observe.
         if self.last_token_usage.is_none() && self.streaming_token_count > 0 {
-            // Rough estimate: ~4 chars per token for prompt context
-            let prompt_estimate = self
-                .conversation
-                .iter()
-                .filter_map(|m| m.content.as_ref())
-                .map(|c| c.len() as u32 / 4)
-                .sum::<u32>();
-            let completion = self.streaming_token_count;
-            self.last_token_usage = Some(Usage {
-                prompt_tokens: prompt_estimate,
-                completion_tokens: completion,
-                total_tokens: prompt_estimate + completion,
-                prompt_tokens_details: None,
-                speed: None,
-            });
-            self.context_used = Some(((prompt_estimate + completion) as u64, true));
+            // No count for this request: a reply cut short (Ctrl+C, queued
+            // input, an event) or a server that sends none. The server's
+            // last count still holds, with what came after it estimated on
+            // top. Estimating the whole conversation instead called a 50k
+            // prompt on a seamless server 23M tokens (its 28,000 local
+            // messages), and the next request "larger than the context".
+            // On a seamless server, without a count there is nothing to
+            // estimate from (see `estimate_context`): leave it unknown.
+            let counted = self.server_counted();
+            if counted || !crate::api::client::seamless_on() {
+                let prompt_estimate = self.estimate_prompt_tokens().min(u64::from(u32::MAX)) as u32;
+                let completion = self.streaming_token_count;
+                self.last_token_usage = Some(Usage {
+                    prompt_tokens: prompt_estimate,
+                    completion_tokens: completion,
+                    total_tokens: prompt_estimate.saturating_add(completion),
+                    prompt_tokens_details: None,
+                    speed: None,
+                });
+                if !counted {
+                    self.context_used =
+                        Some((u64::from(prompt_estimate.saturating_add(completion)), true));
+                }
+            }
         } else if let Some(ref u) = self.last_token_usage {
             self.context_used = Some((u64::from(u.prompt_tokens + u.completion_tokens), false));
         }
@@ -2112,6 +2409,7 @@ impl App {
 
     /// The rest of a reply: into the conversation, then its tool calls.
     fn finish_reply(&mut self, reply_content: Option<String>, reply_reasoning: Option<String>) {
+        self.maybe_checkpoint();
         // One assistant message per reply: text, reasoning and tool calls.
         let mut reply_content = reply_content;
         let mut tool_calls: Vec<ToolCall> = if self.assembling_tool_calls.is_empty() {
@@ -2153,7 +2451,7 @@ impl App {
         self.usage_conv_len = self.conversation.len();
         self.compacted_since_reply = false;
         self.overflow_retried = false;
-        self.oversize_refused = false;
+        self.seamless_retry = None;
 
         self.turn_busy = !tool_calls.is_empty();
         let waits = |t: &&ToolCall| t.function.name == crate::autonomy::NEXT_CYCLE;
@@ -2178,6 +2476,9 @@ impl App {
 
     pub fn process_next_tool_call(&mut self) {
         let Some(mut tc) = self.pending_tool_calls.first().cloned() else {
+            if self.turn_cannot_end() {
+                return;
+            }
             self.request_next();
             return;
         };
@@ -2248,6 +2549,12 @@ impl App {
     #[cfg(not(tarpaulin_include))]
     fn execute_tool_call(&mut self, tc: ToolCall) {
         self.pending_tool_calls.remove(0);
+        // Claude Code / Codex tasks take minutes: run them as bg_run would.
+        let tc = if self.runs_in_background(&tc.function.name) {
+            self.as_background(tc)
+        } else {
+            tc
+        };
 
         let tool_name = tc.function.name.clone();
         self.running_tool = Some((tool_name.clone(), std::time::Instant::now()));
@@ -2290,6 +2597,25 @@ impl App {
                 }
                 let inner_args_str = args.arguments.to_string();
                 let label = args.label.clone();
+                let started = chrono::Local::now();
+                let record =
+                    crate::tools::handover::record_path(&self.project_dir, &label, started);
+                let mut tags: Vec<String> = Vec::new();
+                for t in &args.tags {
+                    let t = t.trim().trim_start_matches('#').to_string();
+                    if !t.is_empty() && !tags.contains(&t) && tags.len() < 8 {
+                        tags.push(t);
+                    }
+                }
+                let meta = crate::tools::background::TaskMeta {
+                    handover: args.handover.clone().filter(|h| !h.trim().is_empty()),
+                    log: Some(crate::tools::tasklog::log_path(&record)),
+                    record: Some(record),
+                    started: Some(started),
+                    recorded: None,
+                    tags,
+                    cycle: (self.auto.cycle > 0).then_some(self.auto.cycle),
+                };
                 let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
                 let task = crate::tools::background::BackgroundTask {
                     label: label.clone(),
@@ -2303,6 +2629,7 @@ impl App {
                     finished_at: None,
                     abort_tx: Some(abort_tx),
                     acknowledged: false,
+                    meta,
                 };
                 if let Err(e) = self.bg_tasks.insert(task) {
                     tx.send(AppEvent::ToolResult {
@@ -2312,6 +2639,7 @@ impl App {
                     });
                     return;
                 }
+                let record = self.write_task_record(&label, "running", None, None);
                 self.spawn_background_tool(
                     label.clone(),
                     inner_tool.clone(),
@@ -2322,8 +2650,9 @@ impl App {
                 tx.send(AppEvent::ToolResult {
                     tool_call_id: call_id,
                     result: format!(
-                        "Background task '{label}' started ({inner_tool}: {}). Check it with \
-                         bg_status.",
+                        "Background task '{label}' started ({inner_tool}: {}). Its result \
+                         comes back on its own when it is done: do not wait or poll for it. \
+                         bg_status shows progress.{record}",
                         crate::tools::policy::display(&inner_tool, &inner_args_str)
                     ),
                     success: true,
@@ -2388,8 +2717,17 @@ impl App {
 
     #[cfg(not(tarpaulin_include))]
     fn spawn_tool_runner(&mut self, tc: ToolCall, agent: Option<usize>) {
+        self.auto.progress = std::time::Instant::now();
         let env = self.exec_env();
         let tx = self.turn_tx();
+        // A call that only waits may be ended by an urgent event.
+        let cancel = (agent.is_none()
+            && crate::app_events::only_waits(&tc.function.name, &tc.function.arguments))
+        .then(|| {
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            self.wait_cancel = Some(cancel_tx);
+            cancel_rx
+        });
         self.turn_tasks.spawn(async move {
             let name = &tc.function.name;
             let (output_tx, mut output_rx) = mpsc::unbounded_channel();
@@ -2404,7 +2742,15 @@ impl App {
                     tx.send(AppEvent::ToolOutputChunk { agent, chunk });
                 }
             };
-            let ((result, success), ()) = tokio::join!(run, forward);
+            let work = async { tokio::join!(run, forward) };
+            // Ending it drops the run: its processes are killed with it.
+            let ((result, success), ()) = match cancel {
+                Some(cancel_rx) => tokio::select! {
+                    r = work => r,
+                    Ok(()) = cancel_rx => ((crate::app_events::WAIT_ENDED.to_string(), true), ()),
+                },
+                None => work.await,
+            };
             let event = match agent {
                 Some(index) => AppEvent::SubagentToolResult {
                     index,
@@ -2499,8 +2845,25 @@ impl App {
         });
     }
 
+    /// The name of the tool call `id` of the conversation's last replies.
+    fn tool_name_of(&self, id: &str) -> Option<String> {
+        self.conversation
+            .iter()
+            .rev()
+            .take(64)
+            .filter_map(|m| m.tool_calls.as_ref())
+            .flatten()
+            .find(|c| c.id == id)
+            .map(|c| c.function.name.clone())
+    }
+
     pub fn handle_tool_result(&mut self, tool_call_id: String, result: String, success: bool) {
-        self.running_tool = None;
+        let tool_name = self
+            .running_tool
+            .take()
+            .map(|(name, _)| name)
+            .or_else(|| self.tool_name_of(&tool_call_id));
+        self.wait_cancel = None;
         // The live shell view is done; the result carries the full output.
         self.tool_output_buffer.clear();
         self.tool_output_lines = 0;
@@ -2529,7 +2892,7 @@ impl App {
             format!("Error: {full_output}")
         };
 
-        let mut content = self.fit_tool_output(content, &tool_call_id);
+        let mut content = self.fit_tool_output_for(content, &tool_call_id, tool_name.as_deref());
 
         // After repeated failures, nudge the model to change strategy
         if self.consecutive_errors >= 3 {
@@ -2636,7 +2999,11 @@ impl App {
                     }
                 }
             }
-            StreamEvent::ServerWait(_) => {}
+            StreamEvent::ServerWait(_)
+            | StreamEvent::Sent { .. }
+            | StreamEvent::Accepted
+            | StreamEvent::Beat
+            | StreamEvent::ServerContext(_) => {}
             StreamEvent::PromptProgress(pp) => {
                 let state = &mut self.subagent_states[index];
                 if matches!(state.phase, Phase::Waiting | Phase::Reading(_)) {
@@ -2901,6 +3268,7 @@ impl App {
             // default applies (strata: most of the context window).
             reasoning_effort: self.effective_thinking().wire().map(str::to_string),
             reasoning_budget_tokens: self.thinking_budget,
+            wire: None,
         };
 
         let tx = self.turn_tx();
@@ -2916,12 +3284,16 @@ impl App {
                     });
                 }
             };
-            let (sent, ()) = tokio::join!(client.chat_stream(request, stream_tx), forward);
-            if let Err(e) = sent {
+            let work = async { tokio::join!(client.chat_stream(request, stream_tx), forward) };
+            let error = match crate::guard::caught(work).await {
+                Ok((sent, ())) => sent.err().map(|e| format!("{e:#}")),
+                Err(e) => Some(e),
+            };
+            if let Some(error) = error {
                 tx.send(AppEvent::SubagentFailed {
                     index,
                     request: number,
-                    error: format!("{e:#}"),
+                    error,
                 });
             }
         });
@@ -3237,13 +3609,25 @@ mod app_tests {
             })
     }
 
-    /// The text a tool call gets back, run as the main chat runs it.
+    /// The text a failing tool call gets back, run as the main chat runs it.
     fn call_result(
         app: &mut App,
         rx: &mut mpsc::UnboundedReceiver<AppEvent>,
         name: &str,
         args: &str,
     ) -> String {
+        let (result, success) = call_outcome(app, rx, name, args);
+        assert!(!success);
+        result
+    }
+
+    /// What a tool call gets back, run as the main chat runs it.
+    fn call_outcome(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<AppEvent>,
+        name: &str,
+        args: &str,
+    ) -> (String, bool) {
         let tc = ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
@@ -3260,11 +3644,225 @@ mod app_tests {
                     result, success, ..
                 } = *event
             {
-                assert!(!success);
-                return result;
+                return (result, success);
             }
         }
         panic!("no tool result")
+    }
+
+    #[tokio::test]
+    async fn claude_and_codex_tasks_run_in_the_background_when_called_directly() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        for t in ["claude_task", "claude_reply", "codex_task", "agents_status"] {
+            let name = format!("mcp_agents_{t}");
+            app.mcp_tool_map
+                .insert(name.clone(), ("agents".into(), t.into()));
+            app.mcp_tool_defs.push(crate::api::types::ToolDefinition {
+                tool_type: "function".into(),
+                function: crate::api::types::FunctionDefinition {
+                    name,
+                    description: "Hand a task over.".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            });
+        }
+        let project = tempfile::tempdir().unwrap();
+        app.project_dir = project.path().to_path_buf();
+        assert!(app.runs_in_background("mcp_agents_claude_reply"));
+        assert!(!app.runs_in_background("mcp_agents_agents_status"));
+        assert!(!app.runs_in_background("shell"));
+
+        let started = |app: &mut App, rx: &mut _, tool: &str| {
+            let (said, ok) = call_outcome(app, rx, tool, r#"{"prompt":"fix it"}"#);
+            assert!(ok, "{said}");
+            said
+        };
+        let said = started(&mut app, &mut rx, "mcp_agents_claude_task");
+        assert!(
+            said.starts_with("Background task 'claude-1' started (mcp_agents_claude_task")
+                && said.contains("do not wait"),
+            "{said}"
+        );
+        assert!(started(&mut app, &mut rx, "mcp_agents_claude_task").contains("'claude-2'"));
+        assert!(started(&mut app, &mut rx, "mcp_agents_codex_task").contains("'codex-1'"));
+        assert!(app.bg_tasks.has("claude-1") && app.bg_tasks.has("codex-1"));
+
+        let desc = |app: &App, scope| {
+            app.tool_definitions_for(scope)
+                .into_iter()
+                .find(|d| d.function.name == "mcp_agents_codex_task")
+                .unwrap()
+                .function
+                .description
+        };
+        assert!(desc(&app, Scope::Main).contains("runs in the background"));
+        assert_eq!(desc(&app, Scope::Subagent), "Hand a task over.");
+
+        // Off: called directly, they run in the foreground as before.
+        app.config.tools.delegate_background = false;
+        assert!(!app.runs_in_background("mcp_agents_claude_task"));
+        assert_eq!(desc(&app, Scope::Main), "Hand a task over.");
+    }
+
+    /// A task's tags, output and outcome are kept in the project's task
+    /// index and log, so bg_status finds them in a later session too.
+    #[tokio::test]
+    async fn bg_status_finds_tasks_by_tag_and_words_across_sessions() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        app.project_dir = project.path().to_path_buf();
+        app.mcp_tool_map.insert(
+            "mcp_agents_claude_task".into(),
+            ("agents".into(), "claude_task".into()),
+        );
+        app.mcp_tool_defs.push(crate::api::types::ToolDefinition {
+            tool_type: "function".into(),
+            function: crate::api::types::FunctionDefinition {
+                name: "mcp_agents_claude_task".into(),
+                description: "Hand a task over.".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"prompt": {}}}),
+            },
+        });
+        let (said, ok) = call_outcome(
+            &mut app,
+            &mut rx,
+            "mcp_agents_claude_task",
+            r##"{"prompt":"scan the spread","handover":"compare with S076","tags":["s077","#btc-gbp"]}"##,
+        );
+        assert!(ok, "{said}");
+        let t = app.bg_tasks.get("claude-1").unwrap();
+        assert_eq!(
+            t.arguments, r#"{"prompt":"scan the spread"}"#,
+            "tags are not sent on"
+        );
+        assert_eq!(t.meta.tags, ["s077", "btc-gbp"]);
+        app.bg_tasks.tasks_mut().get_mut("claude-1").unwrap().status =
+            crate::tools::background::BackgroundTaskStatus::Running;
+        let _ = app.bg_tasks.drain_completed();
+        for i in 1..=50 {
+            app.background_output(
+                "claude-1",
+                format!("Bash: day {i}{}", if i == 33 { " NaN found" } else { "" }),
+            );
+        }
+        app.background_done(
+            "claude-1",
+            "Spread 4.1 bp.\n\n## Questions\n- which fee tier?\n\n[claude_task] {}".into(),
+            true,
+        );
+
+        let ask = |app: &mut App, args: &str| {
+            let a: crate::tools::background::BgStatusArgs = serde_json::from_str(args).unwrap();
+            let p = app.project_dir.clone();
+            app.bg_tasks.query(&p, &a)
+        };
+        let list = ask(&mut app, r#"{"tag":"S077"}"#);
+        assert!(
+            list.contains("[claude-1] completed, asks questions"),
+            "{list}"
+        );
+        assert!(list.contains("#s077 #btc-gbp"), "{list}");
+        assert!(ask(&mut app, r#"{"tag":"s078"}"#).starts_with("No task matches"));
+
+        // A later session: nothing in memory, the index and log remain.
+        app.bg_tasks = crate::tools::background::BackgroundTaskManager::new();
+        let list = ask(&mut app, r#"{"query":"spread S076","status":"questions"}"#);
+        assert!(list.contains("[claude-1]"), "{list}");
+        let one = ask(&mut app, r#"{"label":"claude-1","grep":"nan"}"#);
+        assert!(one.contains("Your note: compare with S076"), "{one}");
+        assert!(one.contains("Status: completed after"), "{one}");
+        assert!(one.contains("    33: Bash: day 33 NaN found"), "{one}");
+        assert!(one.contains("Result (start): Spread 4.1 bp."), "{one}");
+        let tail = ask(&mut app, r#"{"label":"claude-1","tail":2}"#);
+        assert!(
+            tail.contains("    49: Bash: day 49\n    50: Bash: day 50\n"),
+            "{tail}"
+        );
+
+        // The next delegate is numbered after the history.
+        let (said, _) = call_outcome(
+            &mut app,
+            &mut rx,
+            "mcp_agents_claude_task",
+            r#"{"prompt":"more"}"#,
+        );
+        assert!(said.contains("'claude-2'"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_background_result_comes_back_with_its_handover_and_record() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), McpConfig::default(), tx, None).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        app.project_dir = project.path().to_path_buf();
+        app.mcp_tool_map.insert(
+            "mcp_agents_claude_task".into(),
+            ("agents".into(), "claude_task".into()),
+        );
+        app.mcp_tool_defs.push(crate::api::types::ToolDefinition {
+            tool_type: "function".into(),
+            function: crate::api::types::FunctionDefinition {
+                name: "mcp_agents_claude_task".into(),
+                description: "Hand a task over.".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"prompt": {}}}),
+            },
+        });
+        let def = app
+            .tool_definitions_for(Scope::Main)
+            .into_iter()
+            .find(|d| d.function.name == "mcp_agents_claude_task")
+            .unwrap();
+        assert!(def.function.parameters["properties"]["handover"].is_object());
+
+        let (said, ok) = call_outcome(
+            &mut app,
+            &mut rx,
+            "mcp_agents_claude_task",
+            r#"{"prompt":"fix it","handover":"then run the tests and commit"}"#,
+        );
+        assert!(ok, "{said}");
+        let t = app.bg_tasks.get("claude-1").unwrap();
+        assert_eq!(
+            t.arguments, r#"{"prompt":"fix it"}"#,
+            "the note is not sent on"
+        );
+        assert_eq!(
+            t.meta.handover.as_deref(),
+            Some("then run the tests and commit")
+        );
+        let record = t.meta.record.clone().unwrap();
+        assert!(
+            said.contains(&format!("Record: {}", record.display())),
+            "{said}"
+        );
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert!(text.contains("- status: running"), "{text}");
+
+        // The task's own run (agents not connected) may end first: replace it.
+        app.bg_tasks.tasks_mut().get_mut("claude-1").unwrap().status =
+            crate::tools::background::BackgroundTaskStatus::Running;
+        let _ = app.bg_tasks.drain_completed();
+        app.background_done(
+            "claude-1",
+            "Fixed.\n\n## Handover\n- changed: a.rs\n\n[claude_task] {}".into(),
+            true,
+        );
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert!(text.contains("- status: completed") && text.contains("- changed: a.rs"));
+
+        let before = app.conversation.len();
+        assert!(app.push_background_results());
+        let msg = app.conversation[before].content.clone().unwrap();
+        assert!(
+            msg.starts_with("[Background task 'claude-1' (mcp_agents_claude_task) completed after")
+                && msg.contains("Your note when you started it: then run the tests and commit")
+                && msg.contains(&record.display().to_string())
+                && msg.contains("Result:\nFixed."),
+            "{msg}"
+        );
+        assert!(!app.push_background_results(), "delivered once");
     }
 
     #[test]
@@ -3311,10 +3909,15 @@ mod app_tests {
             "{d}"
         );
         assert!(
-            d.contains("call `mcp_agents_agents_status` first") && d.contains("bg_run"),
+            d.contains("call `mcp_agents_agents_status` first")
+                && d.contains("runs it in the background"),
             "{d}"
         );
         assert!(app.subagents_note().unwrap().contains("Claude Code"));
+        app.config.tools.delegate_background = false;
+        let d2 = subagent_def(&app).unwrap().function.description;
+        assert!(d2.contains("Start it with bg_run"), "{d2}");
+        app.config.tools.delegate_background = true;
         let said = call_result(
             &mut app,
             &mut rx,
@@ -3683,6 +4286,44 @@ mod app_tests {
     }
 
     // --- handle_stream_event ---
+
+    #[test]
+    fn a_reply_cut_short_keeps_the_servers_count() {
+        let mut app = test_app();
+        // A long local history (a seamless server compacts its own copy)...
+        for i in 0..400 {
+            app.conversation.push(Message {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: Some("word ".repeat(500)),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
+        let whole = crate::compact::est_tokens_all(&app.conversation);
+        assert!(whole > 50_000);
+        // ...of which the server counted 5,000 tokens at its last reply.
+        app.context_used = Some((5_000, false));
+        app.usage_conv_len = app.conversation.len();
+        // The next reply is interrupted before its count arrives.
+        app.last_token_usage = None;
+        app.handle_stream_event(StreamEvent::Token("partial answer".into()));
+        app.stop_turn();
+        assert_eq!(app.context_used, Some((5_000, false)), "the count stands");
+        let est = app.estimate_prompt_tokens();
+        assert!(
+            (5_000..6_000).contains(&est),
+            "{est}: the count, not the whole history"
+        );
+        let u = app.last_token_usage.as_ref().unwrap();
+        assert!(u.prompt_tokens < 6_000, "{}", u.prompt_tokens);
+
+        // With no count at all, everything is estimated, as before.
+        let mut fresh = test_app();
+        fresh.handle_stream_event(StreamEvent::Token("hi".into()));
+        fresh.stop_turn();
+        assert!(matches!(fresh.context_used, Some((_, true))));
+    }
 
     #[test]
     fn stream_event_token_appends() {

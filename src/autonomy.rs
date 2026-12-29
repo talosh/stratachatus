@@ -33,8 +33,6 @@ pub const NEXT_CYCLE: &str = "next_cycle";
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// The loop waits while the user is at the keyboard.
 pub const HUMAN_QUIET: Duration = Duration::from_secs(60);
-/// Time to read an answer before the loop goes on.
-pub const AFTER_HUMAN_TURN: Duration = Duration::from_secs(120);
 pub const STARTUP_GRACE: Duration = Duration::from_secs(60);
 /// How long a due cycle waits for compression in progress.
 pub const MAINTENANCE_GRACE: Duration = Duration::from_secs(180);
@@ -109,7 +107,6 @@ pub enum Why {
     Backoff(u32),
     /// Failed turns in a row.
     Error(u32),
-    AfterYou,
     /// next_cycle: the model's reason.
     Asked(String),
     /// `max` cycles in the last hour.
@@ -124,7 +121,6 @@ impl std::fmt::Display for Why {
             Why::Backoff(n) => write!(f, "{n} turns without a tool call"),
             Why::Error(1) => write!(f, "retry after an error"),
             Why::Error(n) => write!(f, "retry after {n} errors"),
-            Why::AfterYou => write!(f, "after your message"),
             Why::Asked(r) if r.is_empty() => write!(f, "asked to wait"),
             Why::Asked(r) => write!(f, "{r}"),
             Why::Cap => write!(f, "hourly limit"),
@@ -161,6 +157,9 @@ struct Turn {
 
 #[derive(Debug)]
 pub struct Autonomy {
+    /// `[schedule] idle_backoff`: the longest wait after turns without a
+    /// tool call; None (the default) for no backoff.
+    pub idle_backoff: Option<Duration>,
     pub lock: Lock,
     pub cycle: u64,
     /// When the next cycle may start, and why not sooner. None while a
@@ -171,6 +170,9 @@ pub struct Autonomy {
     pub last_error: Option<String>,
     /// Told to the model with the first cycle after a restart.
     pub restart_note: Option<String>,
+    /// Told to the model with the next cycle: chatus ended the last turn
+    /// (see `crate::stuck`).
+    pub ended_note: Option<String>,
     pub checkpoint: Option<DateTime<Local>>,
     /// The last stream, tool or compression event.
     pub progress: Instant,
@@ -192,6 +194,7 @@ impl Default for Autonomy {
     fn default() -> Self {
         let now = Instant::now();
         Self {
+            idle_backoff: None,
             lock: Lock::None,
             cycle: 0,
             due: None,
@@ -199,6 +202,7 @@ impl Default for Autonomy {
             held: false,
             last_error: None,
             restart_note: None,
+            ended_note: None,
             checkpoint: None,
             progress: now,
             human: now,
@@ -219,6 +223,13 @@ fn scale(d: Duration, doublings: u32) -> Duration {
 }
 
 impl Autonomy {
+    pub fn with_idle_backoff(cap: Option<Duration>) -> Self {
+        Self {
+            idle_backoff: cap,
+            ..Default::default()
+        }
+    }
+
     pub fn mine(&self) -> bool {
         self.lock == Lock::Mine
     }
@@ -355,18 +366,20 @@ impl Autonomy {
             self.quiet += 1;
         }
         let mut next = (pause, Why::Pause);
-        if self.quiet > 1 {
+        if self.quiet > 1
+            && let Some(cap) = self.idle_backoff
+        {
             let base = pause.max(MIN_BACKOFF_BASE);
-            next = (scale(base, self.quiet - 1), Why::Backoff(self.quiet));
+            let d = scale(base, self.quiet - 1).min(cap);
+            if d > pause {
+                next = (d, Why::Backoff(self.quiet));
+            }
         }
         if self.errors > 0 {
             let d = scale(Duration::from_secs(60), self.errors - 1).max(pause);
             if d > next.0 {
                 next = (d, Why::Error(self.errors));
             }
-        }
-        if turn.origin == Origin::Human && next.0 < AFTER_HUMAN_TURN {
-            next = (AFTER_HUMAN_TURN, Why::AfterYou);
         }
         self.due = Some((now + next.0, next.1));
     }
@@ -442,7 +455,7 @@ pub fn tool_definition(most: Duration) -> crate::api::types::ToolDefinition {
             description: format!(
                 "Continuous operation: when nothing useful can be done now, wait before the \
                  next cycle (at most {most} minutes). It does not block: call it, then end \
-                 your turn. Not for waiting on bg_run tasks or subagents: they start a turn \
+                 your turn with a reply that has no tool call. Not for waiting on bg_run tasks or subagents: they start a turn \
                  when they finish. A scheduled message, the user or a finished background \
                  task can start a turn sooner; such a turn ends the wait unless it calls \
                  next_cycle again."
@@ -567,7 +580,10 @@ mod tests {
     #[test]
     fn without_a_pause_work_goes_on_at_once_and_idle_turns_still_back_off() {
         let now = Instant::now();
-        let mut a = Autonomy::default();
+        let mut a = Autonomy {
+            idle_backoff: Some(MAX_BACKOFF),
+            ..Default::default()
+        };
         let mut turn = |tools: usize| {
             a.count_tools(tools);
             a.observe(true, now, Duration::ZERO);
@@ -587,6 +603,29 @@ mod tests {
     }
 
     #[test]
+    fn idle_turns_do_not_back_off_unless_configured_and_then_up_to_the_cap() {
+        let now = Instant::now();
+        let mut a = Autonomy::default();
+        for _ in 0..6 {
+            a.turn_started(Origin::Continuation);
+            ended(&mut a, now);
+        }
+        assert_eq!(
+            a.next(now, 0),
+            Some((now + PAUSE, Why::Pause)),
+            "off by default"
+        );
+        a.idle_backoff = Some(Duration::from_secs(120));
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            a.turn_started(Origin::Continuation);
+            ended(&mut a, now);
+            waits.push(wait_of(&a, now).as_secs());
+        }
+        assert_eq!(waits, [120, 120, 120, 120], "capped at 2 minutes");
+    }
+
+    #[test]
     fn a_turn_ending_plans_the_next_cycle_after_the_pause() {
         let mut a = Autonomy::default();
         let now = Instant::now();
@@ -602,7 +641,10 @@ mod tests {
 
     #[test]
     fn turns_without_tools_back_off_up_to_half_an_hour() {
-        let mut a = Autonomy::default();
+        let mut a = Autonomy {
+            idle_backoff: Some(MAX_BACKOFF),
+            ..Default::default()
+        };
         let now = Instant::now();
         let mut waits = Vec::new();
         for _ in 0..10 {
@@ -631,12 +673,11 @@ mod tests {
         }
         assert_eq!(a.last_error.as_deref(), Some("connection refused"));
         assert_eq!(a.next(now, 0).unwrap().1, Why::Error(3));
+        // A turn of the user's own goes on after the pause like any other
+        // (it used to hold the loop for two minutes).
         a.turn_started(Origin::Human);
         ended(&mut a, now);
-        assert_eq!(
-            a.next(now, 0),
-            Some((now + AFTER_HUMAN_TURN, Why::AfterYou))
-        );
+        assert_eq!(a.next(now, 0), Some((now + PAUSE, Why::Pause)));
         assert_eq!(a.last_error, None);
     }
 

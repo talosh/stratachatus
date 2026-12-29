@@ -1,6 +1,8 @@
 mod api;
 mod app;
+mod app_backend;
 mod app_btw;
+mod app_checkpoint;
 mod app_commands;
 mod app_context;
 mod app_events;
@@ -8,6 +10,7 @@ mod app_history;
 mod app_loop_guard;
 mod app_prompt_view;
 mod app_schedule;
+mod app_seamless;
 mod app_skills;
 mod app_tools;
 mod app_voice;
@@ -15,6 +18,8 @@ mod autonomy;
 mod background_extract;
 #[cfg(test)]
 mod bench_context;
+mod chat_log;
+mod checkpoint;
 #[allow(
     dead_code,
     reason = "shared with the library, which also exposes legacy compaction helpers"
@@ -24,15 +29,19 @@ mod compression_ledger;
 mod config;
 mod event;
 mod events;
+mod guard;
 mod history;
 mod line_edit;
+mod live;
 mod loop_guard;
 mod mcp;
 mod memory;
 mod migrate;
 mod resume;
 mod schedule;
+mod seamless_view;
 mod skills;
+mod stuck;
 mod subagent;
 mod system_prompt;
 mod thinking;
@@ -163,14 +172,19 @@ async fn main() -> Result<()> {
     if !extract.sessions.is_empty() {
         return background_extract::run(extract, &config, &project_dir).await;
     }
-    let mut chat_store =
-        resume::ChatStore::default_root().map(|root| resume::ChatStore::new(&root, &project_dir));
+    let retention = resume::Retention {
+        keep: config.history.chats_keep,
+        keep_days: config.history.chats_keep_days,
+        max_mb: config.history.chats_max_mb,
+    };
+    let mut chat_store = resume::ChatStore::default_root()
+        .map(|root| resume::ChatStore::new(&root, &project_dir).with_retention(retention));
     let mut saved_chat = None;
     if continue_chat && let Some(s) = &mut chat_store {
         match s.load_last() {
             Ok(chat) => saved_chat = chat,
             Err(e) => {
-                eprintln!("chatus: cannot continue: {e}");
+                eprintln!("chatus: cannot continue: {e}\nWithout -c chatus starts a new chat.");
                 std::process::exit(1);
             }
         }
@@ -194,7 +208,21 @@ async fn main() -> Result<()> {
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
 
+    // before the tools are listed: the shell tool's description names them
+    // and before MCP servers start: they run within them too
+    let shell_limits = crate::tools::shell::set_limits(
+        &config.tools.shell_cpus,
+        config.tools.shell_nice,
+        config.tools.mcp_nice,
+    );
     let mut app = App::new(config, mcp_config.clone(), event_tx.clone(), memory.clone())?;
+    if let Err(e) = shell_limits {
+        app.messages.push(app::ChatEntry::System(format!(
+            "[tools] {e}: shell commands and MCP servers run without limits."
+        )));
+    } else if let Some(text) = crate::tools::shell::limits_report() {
+        app.messages.push(app::ChatEntry::System(text));
+    }
     app.chat_store = chat_store;
     if app.config.history.log {
         app.transcript = transcript::Transcript::default_root()
@@ -368,6 +396,7 @@ async fn main() -> Result<()> {
     let main_thread = std::thread::current().id();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        guard::record(info);
         if std::thread::current().id() == main_thread {
             let _ = disable_raw_mode();
             let _ = execute!(
@@ -470,6 +499,43 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Background compaction on a seamless server: its status every 2 s. A
+    // GET that never reaches the engine; nothing is asked of other servers.
+    let seamless_tx = event_tx.clone();
+    let mut seamless_server = health_watch.subscribe();
+    tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        let mut asked = false;
+        loop {
+            if !crate::api::client::seamless_on() {
+                if asked {
+                    asked = false;
+                    let _ = seamless_tx.send(AppEvent::SeamlessStatus(None));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
+            let server = seamless_server.borrow_and_update().clone();
+            let mut req = client.get(format!("{}/seamless", server.url));
+            if let Some(ref key) = server.api_key {
+                req = req.bearer_auth(key);
+            }
+            let got = match req.timeout(std::time::Duration::from_secs(3)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    r.json::<crate::seamless_view::Status>().await.ok()
+                }
+                _ => None,
+            };
+            asked = true;
+            if seamless_tx.send(AppEvent::SeamlessStatus(got)).is_err() {
+                break;
+            }
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), seamless_server.changed())
+                    .await;
+        }
+    });
+
     let idle_tx = event_tx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -478,18 +544,6 @@ async fn main() -> Result<()> {
             if idle_tx.send(AppEvent::IdleTick).is_err() {
                 break;
             }
-        }
-    });
-
-    let poll_tx = event_tx.clone();
-    let poll_interval = app.config.background.poll_interval;
-    tokio::spawn(async move {
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_secs(poll_interval.max(1)));
-        interval.tick().await; // skip the immediate first tick
-        loop {
-            interval.tick().await;
-            let _ = poll_tx.send(AppEvent::BackgroundTaskPoll);
         }
     });
 
@@ -518,8 +572,12 @@ async fn main() -> Result<()> {
         // While something runs, redraw at least once a second so elapsed
         // times move even when the server is quiet (e.g. a queued request).
         let ticking = !app.idle() || app.btw.as_ref().is_some_and(|b| !b.finished());
-        let mut pending = if ticking {
-            match tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv()).await {
+        // A request in progress: four frames a second, so its timers, bar
+        // and speed move as the server goes.
+        let live = app.live.is_some() || app.warm_live.is_some();
+        let beat = std::time::Duration::from_millis(if live { 250 } else { 1000 });
+        let mut pending = if ticking || live {
+            match tokio::time::timeout(beat, event_rx.recv()).await {
                 Ok(ev) => ev,
                 Err(_) => continue,
             }
@@ -537,29 +595,14 @@ async fn main() -> Result<()> {
                 AppEvent::Turn { event, .. } => *event,
                 other => other,
             };
-            match event {
-                AppEvent::Turn { .. } => {} // unwrapped above
-                AppEvent::Key(_) | AppEvent::Paste(_) | AppEvent::Scroll(_) => {
-                    app.auto.human = std::time::Instant::now();
-                }
-                AppEvent::Resize
-                | AppEvent::IdleTick
-                | AppEvent::BackgroundTaskPoll
-                | AppEvent::HealthCheck(_)
-                | AppEvent::ModelsLoaded(_)
-                | AppEvent::ContextLimit { .. }
-                | AppEvent::MemoryStatus { .. }
-                | AppEvent::MemoryExtractionDone { .. }
-                | AppEvent::MemoryCheckpointDone { .. }
-                | AppEvent::Source { .. }
-                | AppEvent::McpConnected { .. }
-                | AppEvent::McpError { .. }
-                | AppEvent::Live(_)
-                | AppEvent::Error(_)
-                | AppEvent::Notice(_) => {}
-                // Stream, tool, subagent, compression and background events:
-                // the work is moving (see the heartbeat's "stalled").
-                _ => app.auto.progress = std::time::Instant::now(),
+            if matches!(
+                event,
+                AppEvent::Key(_) | AppEvent::Paste(_) | AppEvent::Scroll(_)
+            ) {
+                app.auto.human = std::time::Instant::now();
+            }
+            if event.is_progress() {
+                app.auto.progress = std::time::Instant::now();
             }
             match event {
                 AppEvent::Turn { .. } => {} // unwrapped above
@@ -756,6 +799,7 @@ async fn main() -> Result<()> {
                     app.last_activity = std::time::Instant::now();
                     app.collect_compaction(id);
                 }
+                AppEvent::WarmStream { id, event } => app.on_warm_stream(id, event),
                 AppEvent::CacheWarmed {
                     id,
                     kind,
@@ -770,6 +814,7 @@ async fn main() -> Result<()> {
                     app.schedule_tick();
                     app.skills_poll();
                 }
+                AppEvent::EventsDue => app.events_due(),
                 AppEvent::Paste(text) => {
                     ctrl_x_pending = false;
                     app.last_activity = std::time::Instant::now();
@@ -786,11 +831,11 @@ async fn main() -> Result<()> {
                     model,
                     limit,
                     slots,
+                    info,
                 } => {
                     // Ignore a lookup that finished after a /model or /server switch.
                     if server == app.active_server_name && model == app.active_model {
-                        app.context_limit = limit;
-                        app.server_slots = slots;
+                        app.apply_context_limit(limit, slots, info);
                     }
                 }
                 AppEvent::ModelsLoaded(models) => {
@@ -806,9 +851,16 @@ async fn main() -> Result<()> {
                         )));
                     }
                 }
-                AppEvent::HealthCheck(healthy) => {
-                    app.server_healthy = Some(healthy);
-                }
+                AppEvent::HealthCheck(healthy) => app.health_checked(healthy),
+                AppEvent::Checkpoint { key, outcome } => app.checkpoint_done(key, outcome),
+                AppEvent::SeamlessStatus(status) => match status {
+                    Some(s) => {
+                        if let Some(w) = app.seamless.update(s) {
+                            app.messages.push(app::ChatEntry::System(w));
+                        }
+                    }
+                    None => app.seamless.clear(),
+                },
                 AppEvent::Error(e) => {
                     app.messages
                         .push(app::ChatEntry::System(format!("Error: {e}")));
@@ -859,26 +911,10 @@ async fn main() -> Result<()> {
                     result,
                     success,
                 } => {
-                    app.bg_tasks.complete(&label, result, success);
-                    // on_idle passes it on to the model.
+                    app.background_done(&label, result, success);
                 }
                 AppEvent::BackgroundTaskOutput { label, chunk } => {
-                    app.bg_tasks.append_output(&label, chunk);
-                }
-                AppEvent::BackgroundTaskPoll => {
-                    if app.bg_tasks.has_running_tasks() && app.idle() {
-                        let summary = app.bg_tasks.running_summary();
-                        let content = format!("[Background tasks still running:]\n{}", summary);
-                        app.conversation.push(crate::api::types::Message {
-                            role: "system".into(),
-                            content: Some(content.clone()),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            reasoning_content: None,
-                        });
-                        app.messages.push(app::ChatEntry::System(content));
-                        app.request_next();
-                    }
+                    app.background_output(&label, chunk);
                 }
             }
             app.on_idle();

@@ -12,6 +12,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
+    #[allow(dead_code)] // `[background] poll_interval` is no longer used
     pub background: BackgroundConfig,
     #[serde(default)]
     pub context: ContextConfig,
@@ -29,6 +30,10 @@ pub struct AppConfig {
     pub history: HistoryConfig,
     #[serde(default)]
     pub thinking: ThinkingConfig,
+    #[serde(default)]
+    pub schedule: ScheduleConfig,
+    #[serde(default)]
+    pub seamless: SeamlessConfig,
     /// Streams of events from other programs (`[[events]]`): a market monitor
     /// that tells the chat when a coin moves, for example.
     #[serde(default)]
@@ -333,16 +338,36 @@ pub struct ToolsConfig {
     /// The `subagent` tool: "auto" (off when the server runs one request
     /// at a time, as its /props `total_slots` says), "on" or "off".
     pub subagents: String,
+    /// Run Claude Code and Codex tasks (agents-mcp `claude_task`,
+    /// `codex_task` and their `_reply`s) in the background when the model
+    /// calls them directly, as if through bg_run: the chat goes on and the
+    /// result starts a turn of its own.
+    pub delegate_background: bool,
+    /// CPU threads `shell` commands and stdio MCP servers may run on, with
+    /// all they start (background commands; Claude Code, Codex and their
+    /// scripts), as taskset writes them: "0-3,12-15". Empty: all.
+    pub shell_cpus: String,
+    /// Nice value of `shell` commands, 1-19. 0: as chatus itself. It counts
+    /// among programs of the same cgroup, so not against an engine that runs
+    /// as a system service: `shell_cpus` is for that.
+    pub shell_nice: i32,
+    /// Nice value of stdio MCP servers and all they start. Unset: as
+    /// `shell_nice`.
+    pub mcp_nice: Option<i32>,
 }
 
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
-            deferred: ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
-                .map(String::from)
-                .to_vec(),
+            // bg_run and its status/cancel stay in full: the model should
+            // reach for them first for anything long.
+            deferred: ["subagent", "research"].map(String::from).to_vec(),
             defer_mcp: true,
             subagents: "auto".into(),
+            delegate_background: true,
+            shell_cpus: String::new(),
+            shell_nice: 0,
+            mcp_nice: None,
         }
     }
 }
@@ -486,6 +511,9 @@ pub struct ContextConfig {
     /// can page through. Also capped to a quarter of the compaction
     /// threshold. 0 = no cap.
     pub max_tool_output_tokens: u64,
+    /// `[context.tool_output]`: the same limit for single tools, by name
+    /// (`read_file`, or an MCP tool's own name such as `watch_list`).
+    pub tool_output: HashMap<String, u64>,
     /// Automatic (threshold/idle) compaction only runs if the part to be
     /// summarised is at least this large; smaller gains are not worth a
     /// summary request. /compact ignores it. Idle work also activates staged
@@ -554,6 +582,39 @@ pub struct HistoryConfig {
     /// Delete saved tool outputs, fetched pages and research files older
     /// than this many days (0 = keep).
     pub cache_keep_days: u64,
+    /// Saved chats kept per folder for --continue (the open one included).
+    pub chats_keep: usize,
+    /// Delete closed chats unchanged for this many days (0 = by count and
+    /// size only).
+    pub chats_keep_days: u64,
+    /// Keep at most this much saved chat per folder (MiB on disk; 0 = no
+    /// limit). The oldest closed chats go first; the open one always stays.
+    pub chats_max_mb: u64,
+}
+
+/// `[seamless]`: a server that compacts the conversation itself (strata).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct SeamlessConfig {
+    /// Save each of the server's compactions (its memory of the chat) as a
+    /// checkpoint file; `/checkpoint` lists them and starts a chat from one.
+    pub checkpoints: bool,
+    /// Checkpoints kept per project folder; the oldest go first.
+    pub keep_checkpoints: usize,
+    /// The server's records file (strata `records.json`), read when the
+    /// server does not hand out its compactions (`GET /v1/seamless/base/KEY`).
+    /// Only for a server on this machine; empty = not read.
+    pub records_file: String,
+}
+
+impl Default for SeamlessConfig {
+    fn default() -> Self {
+        Self {
+            checkpoints: true,
+            keep_checkpoints: 200,
+            records_file: String::new(),
+        }
+    }
 }
 
 /// `[thinking]`: cutting thinking that goes in circles (see `loop_guard`).
@@ -569,6 +630,12 @@ pub struct ThinkingConfig {
     pub max_chars: usize,
     /// Cuts in one turn before it is stopped instead.
     pub max_cuts: u32,
+    /// The levels the model thinks at, e.g. ["low", "medium", "high"], for a
+    /// server that does not report them in /v1/models (`reasoning_efforts`,
+    /// `thinking_off`). Empty: as the server says, else every level. A level
+    /// the model lacks is sent as the nearest one it has; side jobs that want
+    /// no thinking get the lowest when "off" is not listed.
+    pub levels: Vec<String>,
 }
 
 impl Default for ThinkingConfig {
@@ -577,6 +644,7 @@ impl Default for ThinkingConfig {
             loop_guard: true,
             max_chars: 50_000,
             max_cuts: 2,
+            levels: Vec::new(),
         }
     }
 }
@@ -590,6 +658,9 @@ impl Default for HistoryConfig {
             log_keep_days: 180,
             log_max_mb: 2048,
             cache_keep_days: 30,
+            chats_keep: 20,
+            chats_keep_days: 90,
+            chats_max_mb: 4096,
         }
     }
 }
@@ -608,7 +679,8 @@ impl Default for ContextConfig {
             warm_after_idle_compact: true,
             warm_on_start: true,
             compact_min_tokens: 4000,
-            max_tool_output_tokens: 12000,
+            max_tool_output_tokens: 4000,
+            tool_output: HashMap::new(),
             summary_max_tokens: 8192,
             summary_thinking: true,
             keep_thinking: "all".into(),
@@ -640,8 +712,32 @@ impl ContextConfig {
     }
 }
 
+/// `[schedule]`: continuous operation (the loop in SCHEDULE.md).
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct ScheduleConfig {
+    /// After turns without a tool call, wait longer before the next cycle
+    /// (doubling, up to this): "off" (the default) or a span such as "2m"
+    /// or "30m".
+    pub idle_backoff: String,
+}
+
+impl ScheduleConfig {
+    /// The backoff's cap, None when off; an error for a value that is
+    /// neither.
+    pub fn idle_backoff(&self) -> Result<Option<std::time::Duration>, String> {
+        match self.idle_backoff.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "no" | "false" | "0" | "0s" | "0m" => Ok(None),
+            s => crate::schedule::parse_span(s).map(Some),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct BackgroundConfig {
+    /// No longer used: running tasks are shown in the header instead of a
+    /// model turn every `poll_interval` seconds. Kept so old configs load.
+    #[allow(dead_code)]
     #[serde(default = "default_poll_interval")]
     pub poll_interval: u64,
 }
@@ -661,8 +757,10 @@ impl Default for BackgroundConfig {
 impl AppConfig {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         if path.exists() {
-            let contents = std::fs::read_to_string(path)?;
-            Ok(toml::from_str(&contents)?)
+            use anyhow::Context;
+            let contents = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            toml::from_str(&contents).with_context(|| format!("{} has a mistake", path.display()))
         } else {
             Ok(Self::default())
         }
@@ -693,6 +791,8 @@ impl Default for AppConfig {
             tools: ToolsConfig::default(),
             history: HistoryConfig::default(),
             thinking: ThinkingConfig::default(),
+            schedule: ScheduleConfig::default(),
+            seamless: SeamlessConfig::default(),
             events: Vec::new(),
             live: LiveConfig::default(),
         }
@@ -730,6 +830,31 @@ impl Default for LiveConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_backoff_is_off_unless_given_a_span() {
+        let cap = |v: &str| {
+            ScheduleConfig {
+                idle_backoff: v.into(),
+            }
+            .idle_backoff()
+        };
+        assert_eq!(cap(""), Ok(None));
+        assert_eq!(cap("off"), Ok(None));
+        assert_eq!(cap("2m"), Ok(Some(std::time::Duration::from_secs(120))));
+        assert_eq!(
+            cap("30 minutes"),
+            Ok(Some(std::time::Duration::from_secs(1800)))
+        );
+        assert!(cap("soon").is_err());
+        let c: AppConfig = toml::from_str("[schedule]\nidle_backoff = \"5m\"\n").unwrap();
+        assert_eq!(
+            c.schedule.idle_backoff(),
+            Ok(Some(std::time::Duration::from_secs(300)))
+        );
+        let c: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(c.schedule.idle_backoff(), Ok(None));
+    }
 
     #[test]
     fn parse_full_config() {

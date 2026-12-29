@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::api::types::ToolDefinition;
+use crate::api::types::{ToolCall, ToolDefinition};
 use crate::app::App;
 use crate::tools::catalog::{self, Catalog};
 use crate::tools::exec::ExecEnv;
@@ -30,6 +30,16 @@ pub enum Scope {
 
 pub type UnattendedPolicy = Arc<dyn Fn(&str, &str) -> Decision + Send + Sync>;
 
+/// agents-mcp tools that hand work to Claude Code or Codex (1-10 minutes).
+const DELEGATE_TOOLS: &[&str] = &["claude_task", "claude_reply", "codex_task", "codex_reply"];
+
+/// Added to their descriptions when chatus runs them in the background.
+const BACKGROUND_NOTE: &str = " In this chat the call runs in the background: it returns at \
+    once with a task label, and the result starts a turn of its own when it is done, so do \
+    not wait or poll for it (bg_status shows progress, bg_cancel stops it). Claude and Codex \
+    can work at the same time. Leave yourself a `handover` note for when the result comes \
+    back, which may be after the chat was compacted.";
+
 impl App {
     /// Every tool definition for `scope`, in a stable order.
     pub(crate) fn tool_definitions_for(&self, scope: Scope) -> Vec<ToolDefinition> {
@@ -37,6 +47,38 @@ impl App {
         defs.extend(crate::web::definitions());
         let mut mcp = self.mcp_tool_defs.clone();
         mcp.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+        if scope == Scope::Main {
+            for d in &mut mcp {
+                if self.runs_in_background(&d.function.name) {
+                    d.function.description.push_str(BACKGROUND_NOTE);
+                    if let Some(props) = d
+                        .function
+                        .parameters
+                        .get_mut("properties")
+                        .and_then(|p| p.as_object_mut())
+                    {
+                        props.insert(
+                            "handover".into(),
+                            serde_json::json!({
+                                "type": "string",
+                                "description": "A note to yourself, given back with the result \
+                                    (not sent to the agent): why you started it, what to do \
+                                    with the result, what to check"
+                            }),
+                        );
+                        props.insert(
+                            "tags".into(),
+                            serde_json::json!({
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Short words to find it by later with bg_status \
+                                    (not sent to the agent): the strategy, the market, the question"
+                            }),
+                        );
+                    }
+                }
+            }
+        }
         defs.extend(mcp);
         defs.extend(self.todo_tool_definitions());
         let mut subagent = crate::subagent::tool_definition();
@@ -94,6 +136,59 @@ impl App {
             .min()
     }
 
+    /// A Claude Code or Codex task (agents-mcp) that the main chat runs in
+    /// the background even when called directly ([tools] delegate_background).
+    pub fn runs_in_background(&self, name: &str) -> bool {
+        self.config.tools.delegate_background
+            && self
+                .mcp_tool_map
+                .get(name)
+                .is_some_and(|(_, tool)| DELEGATE_TOOLS.contains(&tool.as_str()))
+    }
+
+    /// The same call as a bg_run of it, labelled "claude-1", "codex-2", ...
+    pub fn as_background(&self, mut tc: ToolCall) -> ToolCall {
+        let tool = self
+            .mcp_tool_map
+            .get(&tc.function.name)
+            .map(|(_, t)| t.as_str())
+            .unwrap_or("agent");
+        let who = tool.split('_').next().unwrap_or("agent");
+        // Numbered after every earlier task of this project too, so a label
+        // names one task in bg_status's history.
+        let used: std::collections::HashSet<String> =
+            crate::tools::tasklog::load(&self.project_dir)
+                .into_iter()
+                .map(|e| e.label)
+                .collect();
+        let label = (1..)
+            .map(|n| format!("{who}-{n}"))
+            .find(|l| !self.bg_tasks.has(l) && !used.contains(l))
+            .unwrap_or_default();
+        let mut arguments: serde_json::Value =
+            serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| serde_json::json!({}));
+        // chatus's own field: kept for the result, not sent to the agent.
+        let handover = arguments
+            .as_object_mut()
+            .and_then(|o| o.remove("handover"))
+            .unwrap_or(serde_json::Value::Null);
+        let tags = arguments
+            .as_object_mut()
+            .and_then(|o| o.remove("tags"))
+            .filter(|t| t.is_array())
+            .unwrap_or_else(|| serde_json::json!([]));
+        tc.function.arguments = serde_json::json!({
+            "label": label,
+            "tool": tc.function.name,
+            "arguments": arguments,
+            "handover": handover,
+            "tags": tags,
+        })
+        .to_string();
+        tc.function.name = "bg_run".into();
+        tc
+    }
+
     /// Claude Code and Codex task tools (agents-mcp), if connected:
     /// "Claude Code (`mcp_agents_claude_task`)", ...
     fn delegates(&self) -> Option<Vec<String>> {
@@ -129,15 +224,18 @@ impl App {
                 )
             })
             .unwrap_or_else(|| "pick one that has usage left".into());
+        let start = if self.config.tools.delegate_background {
+            "Calling it runs it in the background, so this chat is not blocked"
+        } else {
+            "Start it with bg_run (tool: that name, arguments: as for the tool), so this chat \
+             is not blocked"
+        };
         format!(
-            "{why} Delegate the work to {} instead: {status}. Start it with bg_run (tool: \
-             that name, arguments: as for the tool), so this chat is not blocked: its result \
-             starts a turn of its own when it is done. They share one server, so one runs at \
-             a time and other calls to it wait meanwhile: check usage before, and start the \
-             next when the result is in. Each runs in \
-             the project folder and does not see this conversation or SYSTEM.md, so give it \
-             a self-contained prompt with the rules it must keep. If none has room, or the \
-             task is small, do it in this chat, one step at a time.",
+            "{why} Delegate the work to {} instead: {status}. {start}: its result starts a \
+             turn of its own when it is done. Claude and Codex can work at the same time; \
+             each runs in the project folder and does not see this conversation or \
+             SYSTEM.md, so give it a self-contained prompt with the rules it must keep. If \
+             none has room, or the task is small, do it in this chat, one step at a time.",
             agents.join(" or ")
         )
     }
@@ -241,31 +339,28 @@ impl App {
                 self.handle_next_cycle(arguments)
             }
             "bg_status" if scope == Scope::Main => {
-                let label =
+                let args =
                     serde_json::from_str::<crate::tools::background::BgStatusArgs>(arguments)
-                        .ok()
-                        .and_then(|a| a.label);
-                let result = match label {
-                    Some(l) => self.bg_tasks.status_one(&l).unwrap_or_else(|e| e),
-                    None => {
-                        let s = self.bg_tasks.summary();
-                        if s.is_empty() {
-                            "No background tasks.".into()
-                        } else {
-                            format!("Background tasks:\n{s}")
-                        }
-                    }
-                };
+                        .unwrap_or_default();
+                let project = self.project_dir.clone();
+                let result = self.bg_tasks.query(&project, &args);
                 self.bg_tasks.clear_acknowledged();
                 (result, true)
             }
             "bg_cancel" if scope == Scope::Main => {
                 match serde_json::from_str::<crate::tools::background::BgCancelArgs>(arguments) {
                     Ok(a) => match self.bg_tasks.cancel(&a.label) {
-                        Ok(()) => (format!("Task '{}' cancelled.", a.label), true),
+                        Ok(()) => {
+                            let took = self.bg_tasks.get(&a.label).map(|t| t.started_at.elapsed());
+                            let _ = self.write_task_record(&a.label, "cancelled", took, None);
+                            (format!("Task '{}' cancelled.", a.label), true)
+                        }
                         Err(e) => (e, false),
                     },
-                    Err(e) => (format!("Invalid bg_cancel arguments: {e}"), false),
+                    Err(e) => (
+                        crate::tools::bad_arguments(&crate::tools::background::BgCancelTool, &e),
+                        false,
+                    ),
                 }
             }
             _ => return None,
@@ -313,6 +408,64 @@ impl App {
 }
 
 impl App {
+    /// What stands in front of every request, by part: the system messages,
+    /// each MCP server's tools, the rest. Lines for /tools.
+    pub(crate) fn tools_size_report(&self, deferred: &[String]) -> Vec<String> {
+        use crate::api::context::short;
+        use crate::compact::est_text_tokens;
+        let size = |d: &ToolDefinition| serde_json::to_string(d).map_or(0, |j| est_text_tokens(&j));
+        let mut per: std::collections::BTreeMap<&str, (usize, usize, u64)> = Default::default();
+        for d in &self.mcp_tool_defs {
+            let server = self
+                .mcp_tool_map
+                .get(&d.function.name)
+                .map_or("?", |(s, _)| s.as_str());
+            let e = per.entry(server).or_default();
+            e.0 += 1;
+            if deferred.contains(&d.function.name) {
+                e.1 += 1;
+            } else {
+                e.2 += size(d);
+            }
+        }
+        let mut lines = Vec::new();
+        for (server, (n, held, tokens)) in &per {
+            lines.push(if held == n {
+                format!("  MCP {server}: {n} tools, deferred (by name only)")
+            } else {
+                format!(
+                    "  MCP {server}: {n} tools, ≈{} tokens in every request{}",
+                    short(*tokens),
+                    if *held > 0 {
+                        format!(" ({held} deferred)")
+                    } else {
+                        String::new()
+                    }
+                )
+            });
+        }
+        let tools: u64 = self.all_tool_definitions().iter().map(size).sum();
+        let system: u64 = self
+            .conversation
+            .iter()
+            .take_while(|m| m.role == "system")
+            .map(crate::compact::est_tokens)
+            .sum();
+        let mut out = vec![format!(
+            "In front of every request: ≈{} tokens (system messages ≈{}, tool definitions ≈{}). \
+             The server keeps it cached, but reads it again after a restart or for a new chat; \
+             a change to it mid-chat makes it read the whole conversation again.",
+            short(tools + system),
+            short(system),
+            short(tools)
+        )];
+        if !lines.is_empty() {
+            out.push("Tool definitions by MCP server:".into());
+            out.extend(lines);
+        }
+        out
+    }
+
     /// Register a connected MCP server (or report its failure). `late`: the
     /// first request has already gone out, so the tool list changes.
     pub async fn handle_mcp_event(&mut self, ev: crate::event::AppEvent, late: bool) {
@@ -369,7 +522,9 @@ impl App {
             }
             crate::event::AppEvent::McpError { server_name, error } => {
                 self.messages.push(ChatEntry::System(format!(
-                    "MCP '{server_name}' failed: {error}"
+                    "MCP '{server_name}' failed: {error}. Its entry is in {}; the next start of chatus \
+                     tries again.",
+                    crate::config::shown("mcp.json")
                 )));
             }
             _ => {}
@@ -396,12 +551,13 @@ pub fn project_mcp_notice(
     names.sort();
     Some(format!(
         "{} defines MCP server(s) {}; they were not started (a repository could run any \
-         command this way). To use them, copy them into ~/.config/chatus/mcp.json.",
+         command this way). To use them, copy them into {}.",
         path.display(),
         names
             .iter()
             .map(|n| n.as_str())
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", "),
+        crate::config::shown("mcp.json")
     ))
 }

@@ -54,15 +54,25 @@ pub struct MemoryService {
     chunk_limits: crate::memory::chunk::ChunkLimits,
 }
 
+/// `Store::open`, whose error names the file.
+fn open_store(scope: Scope, path: std::path::PathBuf) -> Result<Store, MemoryError> {
+    let shown = path.display().to_string();
+    Store::open(scope, path).map_err(|e| MemoryError::Disabled(format!("{shown}: {e}")))
+}
+
 impl MemoryService {
     pub async fn open(config: &AppConfig, project_dir: &Path) -> Result<Self, MemoryError> {
         if !config.memory.enabled {
-            return Err(MemoryError::Disabled("memory.enabled = false".into()));
+            return Err(MemoryError::Disabled(format!(
+                "[memory] enabled = true in {} turns it on",
+                crate::config::shown("config.toml")
+            )));
         }
         if config.memory.embedding_model.is_empty() {
-            return Err(MemoryError::Disabled(
-                "memory.embedding_model not set".into(),
-            ));
+            return Err(MemoryError::Disabled(format!(
+                "[memory] embedding_model is not set in {}",
+                crate::config::shown("config.toml")
+            )));
         }
         let server: ServerConfig = config
             .servers
@@ -70,8 +80,9 @@ impl MemoryService {
             .cloned()
             .ok_or_else(|| {
                 MemoryError::Disabled(format!(
-                    "memory.embedding_server '{}' not in [servers]",
-                    config.memory.embedding_server
+                    "[memory] embedding_server '{}' is not among the [servers] of {}",
+                    config.memory.embedding_server,
+                    crate::config::shown("config.toml")
                 ))
             })?;
 
@@ -82,8 +93,8 @@ impl MemoryService {
         if let Some(ref g) = config.memory.global_db {
             paths.global_db = g.clone();
         }
-        let global = Arc::new(Store::open(Scope::Global, paths.global_db)?);
-        let project = Arc::new(Store::open(Scope::Project, paths.project_db)?);
+        let global = Arc::new(open_store(Scope::Global, paths.global_db)?);
+        let project = Arc::new(open_store(Scope::Project, paths.project_db)?);
 
         Ok(Self {
             global,

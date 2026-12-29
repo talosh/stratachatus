@@ -130,11 +130,10 @@ Run a server that provides the OpenAI-compatible `/embeddings` endpoint at the c
 
 ### Slash Commands
 
-| Command | Action |
-|---------|--------|
-| `/remember <text>` | Save a curated memory (user preference, project fact, etc.) |
-| `/forget <id>` | Delete a memory by ID |
-| `/memory [limit]` | List recent memories |
+`/remember`, `/remember-this`, `/forget` and `/memory`: see [Usage](#usage).
+`/remember` saves for this folder; with `--global` for all folders, and with
+`--kind=user|feedback|project|reference` it says what the note is about (else
+`project`). `/forget` takes `--global` too, for the id of a global memory.
 
 ### The memory tool and the table of contents
 
@@ -237,13 +236,23 @@ terminal defaults in every preset.
 
 | Tool | Notes |
 |---|---|
-| `shell` | `sh -c` in the project dir, stdin closed, `timeout_secs` (default 120, max 600); output streams live and the full output (also of failing commands) goes to the model, with hints for timeouts, prompts for input and a bare `cd` |
-| `read_file` | numbered lines, `offset`/`limit` (2000 lines by default), refuses binary files |
+| `shell` | `bash -c` (`sh -c` if there is no bash) in the project dir, stdin closed, `timeout_secs` (default 96, max 600; longer work belongs under `bg_run`); output streams live and the full output (also of failing commands) goes to the model, with hints for timeouts, prompts for input and a bare `cd` |
+| `read_file` | numbered lines, `offset`/`limit` (2000 lines by default), refuses binary files; for a missing file it names similar ones |
 | `write_file`, `edit_file` | `edit_file` needs a unique match or `replace_all`; on a miss it says why (line-number prefixes, whitespace) |
-| `list_files`, `grep` | glob patterns incl. `**`; `grep` uses `rg` if installed, else `grep -rnIE`; `.git`, `target`, `node_modules` skipped; results capped |
+| `list_files`, `grep` | glob patterns incl. `**`; `grep` uses `rg` if installed, else `grep -rnIE`; `.git`, `target`, `node_modules` skipped, and with `rg` files over 100 MB unless named as the path; results capped; after 30 s it stops and returns what it has found |
 | `web_search`, `web_fetch`, `research` | see Web tools |
 | `todo` | Updates the task list. The bottom row shows progress, and `/tasks` shows the full list. |
 | `subagent`, `bg_run`, `bg_status`, `bg_cancel` | parallel agents, background jobs |
+
+**Long commands go to the background.** A plain `shell` call is killed after
+96 s unless it passes a `timeout_secs` (up to 600). That is short on purpose:
+while it runs, the chat waits and the model can do nothing else. Anything
+that may take longer, such as a backtest, a scan over many files, a build or a
+download, belongs under `bg_run` with `shell` (6 hours by default, up to 12):
+the model keeps working and the result comes back on its own. The `shell`
+and `bg_run` descriptions say so, and a command that times out comes back
+with the advice to run it again under `bg_run`. `bg_run`, `bg_status` and
+`bg_cancel` are always offered in full, not deferred.
 
 **Permissions** (the same rules for the main conversation, subagents and
 background jobs):
@@ -276,12 +285,39 @@ answered as `tool_info`:
 
 ```toml
 [tools]
-deferred = ["bg_run", "bg_status", "bg_cancel", "subagent", "research"]
+deferred = ["subagent", "research"]
 defer_mcp = true      # MCP tools too, unless the server has "alwaysLoadTools": true
 subagents = "auto"    # "on", "off"; auto: off on a server that runs one request at a time
+delegate_background = true  # Claude Code / Codex tasks (agents-mcp) run in the background
+shell_cpus = ""       # CPU threads for shell commands and local MCP servers, as taskset writes them: "0-3,12-15" (empty: all)
+shell_nice = 0        # nice value of shell commands, 1-19 (0: as chatus)
+# mcp_nice = 8        # nice value of local MCP servers and what they start (unset: as shell_nice)
 ```
 
-`/tools` lists everything, what is deferred, and the token cost.
+`/tools` lists everything and what is deferred. It also shows what stands in
+front of every request: the system messages, the tool definitions, and each
+MCP server's tools in tokens. That part is cached, but the server reads it
+again after a restart or for a new chat, and a change to it in the middle of a
+chat makes it read the whole conversation again. So a change to the tool list
+(`alwaysLoadTools`, `defer_mcp`) takes effect when chatus starts.
+
+**Shell commands and a local model.** An engine that does part of its work on
+the CPU slows down when the agent's scripts take every core: on 26 Dec 2026
+eleven Python jobs took replies from 27 to 4–11 tokens a second. `shell_cpus`
+keeps `shell` commands (in the background too, and all they start) on the CPU
+threads named. With it set, the shell tool's description tells the model how
+many workers to start, and `OMP_NUM_THREADS` and its kin are set to that
+number.
+
+Local (stdio) MCP servers get the same CPU threads, and so does all they
+start: Claude Code and Codex through agents-mcp, and the scripts those run.
+`mcp_nice` is their own nice value, so that a delegated job gives way to the
+chat's own commands. MCP servers reached over HTTP are not affected.
+
+The nice values only count among programs of one login session. An engine
+that systemd runs as a service is in another control group, and shares a CPU
+equally with them whatever their nice value: `shell_cpus` is what keeps the
+other CPU threads free for it.
 
 ### MCP Servers
 
@@ -326,11 +362,109 @@ as e.g. `/usr/local/bin/chatus-agents-mcp` and add it as a stdio server)
 offers `claude_task` / `claude_reply` (`claude -p`), `codex_task` /
 `codex_reply` (`codex exec`) and `agents_status` (usage left on each). Both
 agents work in the project folder and may edit files there unless the call
-passes `sandbox: "read-only"`. For Claude, the project's
-`.claude/settings.json` deny rules still apply, e.g. `"deny":
-["Edit(/live/**)", "Write(/live/**)"]` keeps it out of `live/`. Claude Code's
+passes `sandbox: "read-only"`. Claude (agents-mcp 1.4.0 and later) then runs
+with `--permission-mode bypassPermissions`: it edits files and runs any
+command, scripts included, without asking, since nobody is there to approve.
+Only the project's `.claude/settings.json` deny rules still apply, e.g.
+`"deny": ["Edit(/live/**)", "Write(/live/**)"]` stops its own edits in
+`live/`. With `sandbox: "read-only"` it may only look, and commands that
+change things are refused.
+
+> **Warning:** deny rules on `Edit` and `Write` stop only Claude's file
+> tools. A script or shell command it runs can still change those files, so
+> a write-enabled task can reach anything the user running chatus can. Use
+> `read-only` for tasks that should not change anything.
+
+Claude Code's
 own `claude mcp serve` is no substitute: its `Agent` tool asks before each
 file write, and an MCP client cannot answer, so every write is refused.
+
+The tasks take minutes, so in the main chat a call to `claude_task`,
+`codex_task`, `claude_reply` or `codex_reply` runs in the background, as
+`bg_run` would run it, even when the model calls the tool directly. The call
+returns at once with a label (`claude-1`, `codex-1`, ...) and the chat goes
+on. `bg_status` shows the tasks and `bg_cancel` stops one; the `claude` or
+`codex` process stops with it. Claude, Codex and `agents_status` can run at
+the same time: chatus sends several calls to a stdio MCP server at once, and
+agents-mcp (1.2.0 and later) answers each in a thread of its own. Subagents
+still wait for the result. `[tools] delegate_background = false` runs direct
+calls in the foreground again. agents-mcp 1.3.0 asks each agent to end its
+reply with a short `## Handover` section: files changed, what is left, how
+to check.
+
+**Watching a Claude or Codex task.** agents-mcp 1.5.0 reports each step an
+agent takes, as it takes it (`Bash: python3 scripts/s077.py`, `Edit:
+src/a.rs`, `says: …`), and a heartbeat every 30 s while a long step runs.
+They come as MCP progress notifications and show in three places:
+- the header, after the task: `⚙ claude-7 4m · Bash: python3 scripts/s077…`;
+- `bg_status`, and the task's record (rewritten at most once a minute while
+  it runs; `cat .chatus/handover/*_claude-7.md`);
+- `~/.cache/chatus/mcp/agents.log` (`tail -f`).
+
+How long chatus waits for a call: the server's `timeout` from `mcp.json`, or
+the call's own `timeout_secs` plus 2 minutes, whichever is longer. Each
+progress report extends the deadline by the server's `timeout` again, up to
+6 hours. Before 0.5.70, the server's `timeout` alone applied, so a Claude
+task asked to run for 25 minutes was cut off at 16 while it worked.
+
+**Questions.** `claude -p` and `codex exec` have nobody to ask while they
+work: Claude's `AskUserQuestion` is turned off. Instead, both are asked to
+stop when they need a decision they cannot make, and to list it under `##
+Questions`. The result then starts with those questions and how to answer
+them: `claude_reply` with the `session_id`, or `codex_reply` with the
+`thread_id`, in the same session. The model may also ask you.
+
+**When a background task ends.** Every `bg_run` task, Claude and Codex
+included, comes back on its own; the model does not poll. A result that
+arrives while the model is working joins its next request; when it is idle,
+the result starts a turn. The header lists running tasks with their age
+(`⚙ claude-1 4m, codex-1 52s`); there are no "still running" turns.
+
+- **Note to itself.** `bg_run`, and the Claude/Codex tools in the main chat,
+  take an optional `handover`: why the model started the task and what to do
+  with the result. It is not sent to the tool. It comes back with the result,
+  which may be after the chat was compacted.
+- **Tags.** They also take `tags`, short words to find the task by later
+  (`["s077", "btc-gbp"]`), likewise not sent to the tool.
+- **Record.** Each task has a file `.chatus/handover/<date>_<time>_<label>.md`
+  in the project: tool, arguments (the prompt), the note, start and end,
+  status, the last 40 progress reports, and the whole result (with Claude's
+  `session_id` or Codex's `thread_id` for a follow-up). It is written when
+  the task starts, at most once a minute while it reports progress, and when
+  it ends or is cancelled. One still at `status: running` and not changing
+  belongs to a task that chatus quit before it finished.
+- **The message.** `[Background task 'claude-1' (mcp_agents_claude_task)
+  completed after 5m 12s]`, the agent's questions if it stopped with any,
+  the note, the record's path, and the result, shortened to fit the context.
+  When it is shortened, the agent's `## Handover` section is given in full
+  first.
+- **Output.** Everything the task prints or reports goes to a log next to
+  its record (`<date>_<time>_<label>.log`, up to 10 MiB), not into the
+  context.
+
+**Looking tasks up.** Each task's start and end also go to
+`.chatus/handover/tasks.jsonl` (the newest 1000 tasks), so `bg_status` knows
+this project's tasks from earlier sessions too, not only the running ones:
+
+| `bg_status` | shows |
+|---|---|
+| `{}` | running tasks with their latest step, then the newest finished (15) |
+| `{"tag": "s077"}`, `{"query": "spread btc"}` | tasks with that tag; with all these words in the label, command, tags, note or result |
+| `{"status": "failed", "since": "24h"}` | `running`, `completed`, `failed`, `cancelled`, `finished`, `questions` (agents that stopped with some); started in the last `90s`, `30m`, `6h`, `3d`, `2w` |
+| `{"label": "claude-7"}` | one task: what it ran, status, start (and loop cycle), tags, note, record, the last 40 lines of its log, the start of its result |
+| `{"label": "claude-7", "grep": "error"}` | the log's lines containing the text, numbered; `tail: N` the last N; `offset: N` a page from line N (`limit` lines) |
+
+```
+2 of 37 tasks that match:
+[claude-9] running · 12-24 04:12 · 4m 10s · mcp_agents_claude_task: Scan book_uk for… #s077 · now: Bash: python3 scripts/s077.py
+[claude-7] completed, asks questions · 12-23 22:53 · 25m 03s · mcp_agents_claude_task: Contingent spread… #s077 #btc-gbp
+```
+
+A task left at running by a chatus that quit shows as `not running here
+(chatus quit while it ran?)`. Claude and Codex tasks are numbered after the
+project's history (`claude-8` follows `claude-7` from yesterday), so a label
+names one task; with `bg_run`'s own labels, the newest task with that label
+is shown, and its id (the record's name) picks an older one.
 
 ## Usage
 
@@ -339,30 +473,174 @@ chatus          # normal mode
 chatus --continue   # (-c) go on with the last chat in this folder
 chatus --yolo   # skip all permission prompts
 chatus --ask    # ask before running tools, even with yolo = true in the config
+chatus --version    # (-V); --help (-h) lists the options
 ```
 
 To skip the prompts every time, set `yolo = true` under `[defaults]` in
 `~/.config/chatus/config.toml`.
 
-The header shows the model and server, then the context in use with the
-last request's prefill and generation speed, then compression:
+The header shows the model and server, then the request in progress, then
+the context in use and compression:
 
 ```
-Context: 62.3k / 98.3k (63.3%) · last 62.3k in (59.1k cached) / 1.4k out · prefill 3.1k @ 839 t/s · gen 102 t/s
-Compression: idle from 34.4k, full at 78.6k · compressing segment 31 · 2 staged −9.8k · recovered 55.9k · last segment 2.9k→212 in 14s
+Model: qwen4  Server: strata  Status: ● Online  ⚙ claude-1 4m  ↻ cycle 14
+◐ Reading prompt 12s ▕██████▉         ▏ 40.0k / 76.0k 43% · 1.25k t/s · ~28s left · 13.0k cached
+Context: 62.3k / 98.3k (63.3%) · Compression: idle from 34.4k, full at 78.6k · compressing segment 31 · 2 staged −9.8k
 ```
 
-Speeds come from the server's `timings` (llama.cpp, strata). Prefill counts
-only the tokens read, not those served from the prompt cache. Servers without
-`timings` are timed by chatus and marked `≈` (network and queueing included).
-The compression line shows where idle work and full compaction start, what
+The second line follows each request (and each cache warm-up) stage by stage,
+four times a second, each stage with its own timer:
+
+- `Sending the request ▕███▏ 34 / 75 MB`: the upload, counted as it goes.
+- `Server is preparing the request`: the body is out and the server has not
+  answered yet (it parses it and matches the conversation).
+- `Waiting for the engine`: the server answered and sends only keep-alives.
+  The request is queued (behind background compaction, a read-ahead or
+  another chat) or read from the cache.
+- `Server compacts the conversation first`: strata holds the request.
+- `Reading prompt`: progress bar, the speed over the last 3 s, time left.
+- `Thinking`, `Answering`, `Writing a call to <tool>`: tokens and speed.
+
+On a seamless strata server, the third line shows the server's background
+compaction instead of chatus's own thresholds, read from its `GET
+/v1/seamless` every 2 s (the Python and the Rust server both answer it):
+
+```
+Context: 50.1k / 147k (34.0%) · ◐ Compaction #5 writing memory 1m 32s · memory 3.0k tokens · 33 t/s · from a 66.6k view · engine 25% · 4 done
+Context: 50.1k / 147k (34.0%) · Compaction: idle · starts at 65.5k · urgent at 110k · last #5 66.6k → 3.2k memory in 2m 05s, 12m ago · 5 done
+```
+
+While a job writes its memory, the speed is taken over its last 8 s on the
+server's clock; then it reads the compacted conversation, and the next
+request switches over. A failed job is shown in red.
+
+A failed job, and one the server had to make without the model (its
+`emergencies` counter, where it has one), is also said in the chat once,
+with the reason when the server gives one (`last_failure`).
+
+**The server owns the history.** A server that compacts a conversation of
+any size knows the chat by a hash of its messages (role, content, tool
+calls; not thinking), and its compactions apply only while the history it
+is sent starts with the messages it compacted. On such a server chatus
+never changes a message it has sent: no summary of its own, no dropped or
+shortened tool outputs, whatever the size (only old thinking may be left
+out). On 25 Dec 2026 a strata compaction failed, chatus shortened one old
+tool output to make room, every compaction stopped matching, and the next
+request was the whole 9.65M-token history.
+
+When the server refuses the conversation, chatus sends the same history
+again after 30 s, 2 min and 10 min (its compaction may finish meanwhile),
+and says so. After the last try, continuous operation and scheduled
+messages are held, nothing in the history has changed, and `/schedule
+start` goes on once the server can compact again; a new chat is the other
+way out. `/system reload` warns that a new system prompt makes the server
+compact the whole history again.
+
+**Only what follows the compacted part is sent.** After a compaction the
+server answers `X-Strata-Seamless: compacted; replaced=K; …; base=<key>`.
+When its `/health` says `"seamless_base": true`, the next requests send only
+the messages from K on, plus `"strata_base": {"key", "k"}`. That makes the
+request the size of the server's view instead of the whole chat (75 MB and
+28k messages in the trading chat).
+
+chatus still keeps the whole chat. A base is used only while the K messages
+it stands for are unchanged, checked by a signature of each message that
+leaves thinking out. These cases fall back to the whole chat once:
+
+- the server no longer holds the base: it answers 409 `strata_base_unknown`
+  (unless a checkpoint can stand in, see below);
+- the reply does not show the base was taken: no `base=` and no
+  `job=waiting`.
+
+The base is saved with the chat, so `chatus -c` after a restart sends only
+the tail too. `/usage` shows "N of M messages sent". `CHATUS_SEAMLESS_BASE=0`
+turns it off. Summaries, `/btw`, memory and subagents always send their own
+whole requests.
+
+**Checkpoints.** Each compaction the server makes of the chat is saved as a
+file, after the reply that first names its base. Files go in the project's
+chat folder, `~/.local/state/chatus/chats/<project>/checkpoints/`, readable by
+you only:
+
+- `<time>-n<N>-<key>.json`: the server's record (its memory messages, `k`,
+  the compaction number, token counts);
+- a `.md` next to it, for reading.
+
+chatus gets the record from `GET /v1/seamless/base/<key>`. A server without
+that endpoint is asked once a session. For a strata server on this machine,
+the records file can be named instead:
+
+```toml
+[seamless]
+checkpoints = true        # save them (default)
+keep_checkpoints = 200    # per project folder; the oldest go first
+records_file = "/path/to/strata/home/seamless/records.json"   # when the server has no endpoint
+```
+
+`/checkpoint` lists the newest ten. It marks the ones from this chat, and a
+memory that lost sections the one before it had. `/checkpoint save` asks
+again now. `/checkpoint start [N]` begins a new chat from checkpoint N (the
+newest by default):
+
+- the new chat has the current system prompt and the checkpoint's memory;
+- when the checkpoint is this chat's newest compaction, the messages that
+  followed it come too, which is exactly what the server's model was reading;
+- the old chat is saved as it was.
+
+`/checkpoint start` is never automatic: a memory can come out short, so
+starting a new chat from one is your choice.
+
+**A new or restarted server.** A server that does not hold the chat's
+compaction (another model, a restart that lost its records) would get the
+whole chat and summarise it from the start: on 26 Dec 2026 that was 9,800
+messages and 4.9M tokens, about three hours of engine time. Instead, chatus
+sends the newest checkpoint of this very chat in place of the messages it
+stands for, followed by the rest. That is the same thing the old server's
+model was reading. The chat itself is not changed, and the carried-over
+memory is saved with it, so `chatus -c` keeps sending it. A checkpoint is
+used only when the messages it stands for are still the ones the chat sent:
+each checkpoint keeps their signature. With no such checkpoint, the whole
+chat goes out once, and chatus says that this can take hours.
+
+**Another context size or model on the same port.** strata names its context
+window on every reply (`X-Strata-Context`). A new value is taken at once, for
+the next threshold check already, and the model's name and thinking levels
+are looked up again. The running turn goes on. With a server that does not
+send the header, chatus looks it up again once its `/health` answers after a
+request that found no server (or a 502/503), and when the periodic health
+check sees it come back. Nothing known is forgotten while a lookup runs: until
+it answers, the old size stands, not `compact_at_tokens`.
+
+`last heard 8s ago` appears when the server has been quiet for 3 s. When
+the request is over, the line says where its time went:
+
+```
+Last request 52s: send 0.1s 75 MB · server 5.1s · queue 2.0s · read 19.6s 19.4k @ 1.0k t/s · think 26s 2.7k @ 102 t/s
+```
+
+Only what an OpenAI-compatible stream already carries is used.
+[docs/live-status-design.md](docs/live-status-design.md) describes what a
+server could add, compatibly, to show why a request waits and the server's
+background work (compaction stage, progress, engine share, time left).
+
+A continuous loop shows its cycle on the first line, and its state only
+when it needs attention or says what comes next (`held · /schedule start`,
+`stalled`, `waiting · next cycle 14:05:00`); what a running cycle does is
+on the second line.
+
+`/usage` has the server's own numbers for the last request: tokens, cached
+tokens, and prefill and generation speed from its `timings` (llama.cpp,
+strata). Prefill there counts only the tokens read, not those served from the
+prompt cache. Servers without `timings` are timed by chatus and marked `≈`.
+The compression part shows where idle work and full compaction start, what
 runs now, summaries staged and the tokens they will free, the tokens already
 recovered, and the last summary. `waits for a reply` means idle work starts
 once the server has read this context. Parts that do not fit the terminal
 width are left off from the end.
 
-Chats are saved as they go, in `~/.local/state/chatus/chats/<folder>/` (the
-last 20 per folder, readable by you only). `--continue` reopens the last one
+Chats are saved as they go, in `~/.local/state/chatus/chats/<folder>/`, one
+folder per chat (readable by you only; see "Saved chats" under History for
+the layout and limits). `--continue` reopens the last one
 with everything the model had: messages, tool calls and results, model,
 thinking level and to-do list. Commands still running when it closed are not
 restarted. After `/clear` the next message starts a new saved chat.
@@ -373,7 +651,7 @@ restarted. After `/clear` the next message starts a new saved chat.
 |---------|--------|
 | `/model [name]` | Switch model or list available |
 | `/server [name]` | Switch server or list configured |
-| `/tools` | List active tools |
+| `/tools` | List active tools and their size in the prompt |
 | `/skills` | List skills |
 | `/tasks` | Show the full task list in the chat |
 | `/thinking` | Toggle thinking display |
@@ -381,23 +659,29 @@ restarted. After `/clear` the next message starts a new saved chat.
 | `/mouse` | Toggle mouse-wheel scrolling |
 | `/init` | Generate AGENTS.md for the project |
 | `/remember <text>` | Save a memory (if memory enabled) |
+| `/remember-this` | Save the last reply as a memory |
 | `/forget <id>` | Delete a memory by ID |
-| `/memory` | List recent memories |
+| `/memory [list [--global\|--project]\|organize\|export\|disable]` | List the newest memories; file them under topics; write them as files; no memory until a restart |
 | `/clear` | Clear conversation (runs extraction if enabled) |
-| `/context` | Context window breakdown (grid by category, auto-compact threshold) |
+| `/context [summary\|log]` | Context window breakdown (grid by category, auto-compact threshold); the last summary; what compaction did |
 | `/compact [focus]` | Summarise older context now; optional focus instructions for the summary |
 | `/history` | What is kept: entries on screen, the saved chat, the compression ledger, the transcript log |
 | `/btw <question>` | Side question about the conversation, answered in a panel below the chat while the model keeps working; not added to the conversation (Esc closes it) |
-| `/think [level]` | Show or set the thinking level: `default`, `off`, `low`, `medium`, `high`, `max` (sent as `reasoning_effort`) |
-| `/think budget <n\|off>` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
+| `/checkpoint [list\|save\|start [N]]` | The server's compactions, saved as checkpoints; start a new chat from one |
+| `/think [default\|off\|low\|medium\|high\|max\|budget <tokens\|off>]` | Show or set the thinking level (sent as `reasoning_effort`; only the model's own levels when the server reports them), or a hard cap on thinking tokens (`reasoning_budget_tokens`). Also `/effort` |
 | `/system [show\|reload]` | Which `SYSTEM.md` is in use; print it; re-read it |
-| `/schedule [run NAME\|pause\|resume\|stop\|start\|reload]` | Scheduled messages and continuous operation from `SCHEDULE.md` |
+| `/schedule [list\|start\|stop\|pause\|resume\|run NAME\|reload]` | Scheduled messages and continuous operation from `SCHEDULE.md`: `stop` holds and `start` goes on with continuous operation, `pause` and `resume` are for everything scheduled |
+| `/events` | Event sources (`[[events]]`): state and counts |
 | `/usage` | Token numbers: window size, in use, free, last turn, cached prompt tokens, last speed |
-| `/stop` | Stop the model and its tools (or a compaction) |
+| `/live [on\|off]` | Live voice (branch `ikuri`): open or close the microphone |
+| `/stop` | Stop the model and its tools, or a compaction. Stopping a turn also holds continuous operation (`/schedule start` goes on) |
 | `/always [pattern]`, `/allow`, `/deny` | Answer a permission prompt (see Tools) |
 | `/rules [remove N]` | What is always allowed in this folder; remove a rule |
-| `/help [command]` | Show all commands, or one |
+| `/help [command]` | Show all commands and keys, or one command with its subcommands |
 | `/exit`, `/quit` | Quit (runs extraction if enabled) |
+
+After a command and a space, the menu lists its subcommands: `↑` `↓` choose, `Tab`
+or `Enter` fills one in, and the next `Enter` runs it.
 
 Skills are invoked by name: `/review`, `/explain`, etc.
 
@@ -660,10 +944,10 @@ request, and on `/server` and `/model` changes. With 1:
 - If Claude Code or Codex is connected through `contrib/agents-mcp.py`
   (`*_claude_task`, `*_codex_task`), the `subagent` tool stays listed, but
   its description, and the answer to a call, point there. The model is told
-  to check usage with `agents_status` first and to start the task with
-  `bg_run`, so the chat goes on and the result starts a turn of its own.
-  Calls to one MCP server run one at a time, so it starts the next task when
-  a result is in. The agent does not see the conversation or `SYSTEM.md`, so
+  to check usage with `agents_status` first. The task runs in the
+  background (see "Handing work to Claude Code and Codex"), so the chat
+  goes on and the result starts a turn of its own. Claude and Codex can work
+  at the same time. The agent does not see the conversation or `SYSTEM.md`, so
   its prompt must carry the rules. With no usage left, or for a small task,
   the model does the work itself.
 - If neither is connected, there is no `subagent` tool.
@@ -731,6 +1015,25 @@ max_chars = 50000   # cut thinking longer than this (about 4 per token; 0 = no l
 max_cuts = 2        # cuts in a row before the turn stops
 ```
 
+**A turn that cannot end.** A turn ends only with a reply that has no tool
+call. A model that believes every reply needs one writes its summary, adds
+`echo "turn ended"`, gets the echo back, and is asked for another reply. In
+one trading chat this went on for about 50 replies a cycle. chatus counts the
+replies in a row that go nowhere: their tool calls only print (a bare `echo`,
+`printf`, `true` or `:`, with no redirect, pipe or `&&`), or their text says
+again what an earlier reply of the same turn said (8 words or more, 80% of
+them shared). A new user message, scheduled message, event or background
+result starts the count again.
+
+- After 2 such replies the last tool result gets a note: a tool call never
+  ends a turn; if the work is done, reply with text and no tool call.
+- After 4, chatus ends the turn itself and says so. In continuous operation
+  the next cycle tells the model that its last turn was ended for this.
+
+The cycle's closing instruction and the `next_cycle` tool also say how a turn
+ends: a reply with no tool call ends it; every tool call, echo included,
+continues it.
+
 Where the server supports it, `/think budget <tokens>` ends long thinking
 more gently: the server closes it and the model answers with what it has.
 
@@ -739,12 +1042,77 @@ Start-up defaults: `[defaults] reasoning_effort = "medium"` and
 into the prompt, so changing it makes the next request re-read the context once
 (the prompt cache cannot be reused); the budget does not affect the prompt.
 
+**Models with fewer levels.** Not every model has every level. Some always
+think and have no off, and some top out at high. A server can say which levels
+its model has in its `/v1/models` entry:
+
+```json
+{"id": "nemochonk-nano", "context_length": 131072,
+ "reasoning_efforts": ["low", "medium", "high"], "thinking_off": false}
+```
+
+chatus then:
+
+- **Sends the nearest level the model has.** That is the next level up, else
+  the next one down. `max` and `ultrathink` go as the highest level and `off`
+  as the lowest. The header and `/think` show what is sent.
+- **Limits the controls.** `/think`, Alt+T and Shift+arrows offer only the
+  model's levels. Asking for a missing level says so and sets the nearest one.
+- **Uses the lowest level for quiet side jobs.** Memory notes, filing and a
+  summary with `summary_thinking = false` would otherwise ask for no thinking.
+
+For a server that does not report levels, name them yourself. This setting
+also wins over what the server says:
+
+```toml
+[thinking]
+levels = ["low", "medium", "high"]
+```
+
+If neither the server nor the setting names any levels, every level is
+offered and sent as it is. When a server refuses a level, the error is
+followed by a note pointing to `/think` and this setting.
+
+When the server lists exactly one model and its name is not the configured
+one, chatus shows the server's name. Such a server serves its one model
+whatever name it is sent.
+
 ### Large tool outputs
 
-A tool output larger than `[context] max_tool_output_tokens` (default 12000,
-and at most a quarter of the compaction threshold) keeps its head and tail in the
-conversation; the full output is saved to `~/.cache/chatus/tool-output/`
-(newest 200 kept) and the model is told how to read the rest with `sed`/`grep`.
+A tool output larger than `[context] max_tool_output_tokens` (default 4000,
+and at most a quarter of the compaction threshold) is cut before it is first
+sent. It is never shortened after that: the server would have to read
+everything behind it again. The full output is saved to
+`~/.cache/chatus/tool-output/` (newest 200 kept), and the model is told how to
+read the rest.
+
+- Tool output is counted at 3 bytes a token at most (digits at 1 each). It is
+  mostly JSON and numbers, which the tokenizer splits finer than prose.
+- A JSON output loses whole entries of its longest list, not parts of them:
+  the first entries and the last stay, a string in their place says which were
+  left out, the rest stays as the server wrote it, and the note gives a `jq`
+  command for the others.
+- Other output keeps its first and last lines.
+- Single tools can have their own limit, by name, or by an MCP tool's own name:
+
+```toml
+[context.tool_output]
+watch_list = 2000
+read_file = 8000
+```
+
+The better fix is in the MCP server: a short form of its answers (only what is
+active, a `limit`, chosen fields).
+
+### Tools that crash or hang
+
+Every tool call ends with a result, so a turn never waits for one that is
+gone. A tool that crashes returns an error the model reads, and the crash is
+kept in `~/.cache/chatus/panics.log`. `shell`, MCP tools and `research` have
+their own time limits; the file tools, `grep` and `memory` are given up after
+120 s, `web_fetch` and `web_search` after five times `[web] timeout_secs` plus
+30 s. After 10 minutes without progress the header and the heartbeat file say
+`stalled`.
 
 ### Web tools
 
@@ -845,6 +1213,11 @@ instruction from you:
   the event read at once, so a long reply does not make it wait. A tool that
   runs, such as an order being placed, is never stopped, and a stopped reply
   happens at most once in 30 seconds;
+- a tool that only waits (a shell command that only sleeps) is ended at once
+  by an event at `interrupt` severity, with the result "ended early: an event
+  is waiting". Tools that do work are never stopped;
+- events that come together go out together: an idle chat waits until none has
+  come for 0.3 s (at most 1 s after the first), so a burst costs one request;
 - the first reply to an event thinks at most `react_thinking` tokens (1500 by
   default): react fast, and think more only when acting;
 - Ctrl+C on continuous operation or `/schedule pause` holds events too: they
@@ -882,6 +1255,7 @@ Re-read the todo list and say in one line whether you are on track.
 | `missed` | `skip` (default) or `once`: a run missed while chatus was not running is sent once at startup |
 | `enabled` | `true` (default) / `false` |
 | `pick` | `cycle` or `random`: the message is several variants separated by `---` lines (below) |
+| `depth` | with `pick: random`: up to this many variants combined in one message (default `1`; below) |
 
 With `pick`, an entry holds several messages. Put a `---` line between them.
 A `---` inside a code fence is not a separator.
@@ -912,6 +1286,23 @@ still exists. The position in the cycle or deck survives restarts. Without
 for `when: continuous` too, where it varies what each cycle focuses on. The
 chat shows which variant was sent (`◷ NAME (2/3)`, `↻ NAME (2/3) · cycle 7`),
 and `/schedule` shows how many variants each entry has.
+
+`depth` combines variants at random. With `depth: 3`, each message is made of
+one, two or three variants, each number equally often, joined with an empty
+line between them:
+
+```markdown
+## Autonomous operation
+- when: continuous
+- pick: random
+- depth: 3
+```
+
+They come from the same deck, so each variant is still sent once per round. No
+variant is in a message twice, or in two messages in a row while there are
+others. The chat shows which were combined: `↻ NAME (2+5+1/9) · cycle 7`.
+chatus before 0.5.84 does not know `depth` and takes the line, and all below
+it, as message text: update first.
 
 The model sees `[Scheduled message "NAME" (when)]` before the text; the chat
 shows `◷ NAME`. A message that is still waiting is not queued twice. Files are
@@ -951,15 +1342,34 @@ starts when all of these are true:
 
 - the model is idle, the input line is empty and no key was pressed for a
   minute;
-- the pause has passed. It doubles after each turn that called no tool (up
-  to 30 minutes, from at least 10 seconds), grows after a failed request (1, 2, 4… minutes) and is 2
-  minutes after a message of yours;
+- the pause has passed. It grows after a failed request (1, 2, 4…
+  minutes). A turn that answered a message of yours is followed by the same
+  pause as any other. With `[schedule] idle_backoff` set (below), it also
+  doubles after each turn that called no tool;
 - fewer than `max` cycles started in the last hour;
 - no context compression is running (it gets up to 3 minutes to finish).
 
-The model sees `[Continuous operation "NAME" · cycle N]`, the message, any
-running background tasks ("do not start them again") and how the last cycle
-failed, if it did. The chat shows each cycle as `↻ NAME · cycle N` followed
+**Idle backoff** (`config.toml`, off by default):
+
+```toml
+[schedule]
+idle_backoff = "2m"   # "off" (default), or the longest wait, e.g. "2m", "30m"
+```
+
+When it is set, the second turn in a row without a tool call waits twice the
+pause (at least 20 s), the next four times, and so on, up to `idle_backoff`.
+A tool call, a `next_cycle` wait or a message of yours resets it. It saves
+engine time when a model only answers in text, but it also leaves gaps in a
+loop meant to keep watching, so it is off unless asked for. The header then
+says `next cycle 11:32:27 (6 turns without a tool call)`.
+
+The model sees `[Continuous operation "NAME" · cycle N · Thu 2026-12-24
+13:18:05 UTC]`, the message, any running background tasks ("do not start them
+again") and how the last cycle failed, if it did. The closing instruction
+tells it to take the time and cycle number from that header, not to work them
+out from its earlier replies: a model that heads each reply with them
+otherwise counts on from its last one, a minute and a cycle at a time, and
+drifts by hours when cycles come seconds apart. The chat shows each cycle as `↻ NAME · cycle N` followed
 by the message. The closing instruction is the same every cycle, so only
 the prompt view (`/prompt`) shows it. With `wait` set it can call `next_cycle(minutes, reason)`
 (up to `wait`) when nothing useful can be done; a scheduled message, you or a
@@ -971,7 +1381,8 @@ exec` need no `nohup … &`, which chatus cannot follow. The chat is saved befor
 cycle. The header shows the cycle and what is going on, e.g. `↻ cycle 14 ·
 waiting · next cycle 14:32:10 (pause)`.
 
-Ctrl+C holds the loop, as does `/schedule stop`; `/schedule start` goes on at
+Ctrl+C while the model works stops the turn and holds the loop (between cycles
+it quits); `/schedule stop` holds it and lets a running turn end; `/schedule start` goes on at
 once, and `/schedule pause` stops it with the other messages. The first cycle
 comes a minute after chatus starts, so `chatus -c` picks the loop up again
 after a restart.
@@ -1000,8 +1411,8 @@ log.
 - **Drawing** lays out each entry once and keeps it; a frame draws only
   what is in view. It costs the same after an hour or a month.
 - **The saved chat** (`--continue`) holds the screen's entries, the
-  conversation and the ledger. It is written and synced by a thread of its
-  own, so the screen never waits for the disk.
+  conversation and the ledger. A save writes only what changed, on a thread
+  of its own, so the screen never waits for the disk (see below).
 - **The compression ledger** keeps what the live prompt needs. Superseded
   records and the originals behind committed summaries go to the log.
 - **Background tasks**: the 32 newest finished ones are kept for
@@ -1031,7 +1442,46 @@ log_rotate_mb = 16     # new log file past this size (compressed)
 log_keep_days = 180    # delete log files older than this (0 = by size only)
 log_max_mb = 2048      # at most this much log per folder (0 = by age only)
 cache_keep_days = 30   # saved tool outputs and research files (0 = keep)
+chats_keep = 20        # saved chats per folder for --continue
+chats_keep_days = 90   # delete closed chats unchanged this long (0 = by count and size)
+chats_max_mb = 4096    # at most this much saved chat per folder (0 = no limit)
 ```
+
+#### Saved chats
+
+On a seamless server nothing leaves the conversation: the server compacts
+its own copy and needs every original message to recognise the chat. A chat
+that runs for weeks reaches tens of thousands of messages, so it is kept as
+a segmented log rather than one file:
+
+```
+<id>.chat/
+  state.json               # small parts, and which files hold the rest
+  conv/000000000000-000003.jsonl.zst   # cold segments: zstd level 19
+  conv/000000024911-000019.jsonl       # the two newest: plain, appended to
+  screen-000412.json.zst   # the screen's entries
+  ledger-000408.json.zst   # the compression ledger
+<id>.lock                  # held while the chat is open
+```
+
+- One message per line, `{"id": …, "m": …}`. A segment rolls past 4 MiB;
+  all but the two newest are compressed (about 5.7x; read them with
+  `zstdcat`).
+- A save compares message IDs with what is on disk: new messages are
+  appended, a few edited ones are patched in their segment, and a history
+  that changed in its structure is cut and written from there. On a
+  28,000-message chat a save took ~170 ms of the screen's time and wrote
+  90 MB; now it takes ~1.5 ms and writes what is new.
+- Crash safety: replaced files get new names and are synced before
+  `state.json`, the commit point, names them; `state.json` is replaced
+  atomically. Only the lines it counts are read, so a line half-written in
+  a crash is ignored.
+- Closed chats are deleted past `chats_keep` per folder, after
+  `chats_keep_days` unchanged, and the oldest first while the folder holds
+  more than `chats_max_mb`. The open chat is never deleted.
+- A chat saved as one `.json` file by an older chatus is converted on its
+  first save; converting a 90 MB chat takes about a minute on the writer
+  thread.
 
 ### System prompt
 
@@ -1054,7 +1504,8 @@ default): the ones you type, Alt+Enter messages, scheduled and cycle messages
 and loop-guard notes. An event from a monitor carries the same stamp in its
 header (`[Event · market · WARNING · Tue 2026-12-15 08:53 UTC]`, the time it
 happened); the chat shows only the clock time. It goes into the message, not
-the system prompt, so the prompt cache stays valid.
+the system prompt, so the prompt cache stays valid. Cycle headers and
+background results carry the time to the second whether this is on or not.
 
 `/system` shows which file is in use, `/system show` prints it, and
 `/system reload` re-reads it into the running session. The server's prompt

@@ -140,12 +140,74 @@ pub struct CompactOutcome {
 
 impl App {
     /// Level for the next request: `ultrathink` turns win over the setting.
+    /// A level the model lacks goes as the nearest one it has.
     pub fn effective_thinking(&self) -> crate::thinking::Level {
-        if self.turn_ultrathink {
+        let level = if self.turn_ultrathink {
             crate::thinking::Level::Max
         } else {
             self.thinking_level
+        };
+        crate::thinking::clamp_in(crate::thinking::available().as_ref(), level)
+    }
+
+    /// What /v1/models says of the model: the name it runs under and the
+    /// levels it thinks at (`[thinking] levels` wins over the server).
+    pub fn apply_model_info(&mut self, info: crate::api::context::ModelInfo) {
+        use crate::thinking::{Levels, available, set_available};
+        if let Some(id) = info.served {
+            let was = std::mem::replace(&mut self.active_model, id.clone());
+            self.messages.push(ChatEntry::System(format!(
+                "The server runs {id}; shown under that name instead of {was} \
+                 (the server serves one model and ignores the name it is sent)."
+            )));
         }
+        let own = &self.config.thinking.levels;
+        let levels = if !own.is_empty() {
+            Levels::from_words(own, None)
+        } else {
+            match (info.efforts.as_deref(), info.thinking_off) {
+                (Some(words), off) => Levels::from_words(words, off),
+                (None, Some(false)) => {
+                    Levels::from_words(&["low", "medium", "high", "xhigh"], Some(false))
+                }
+                (None, _) => None,
+            }
+        };
+        if levels == available() {
+            return;
+        }
+        set_available(levels.clone());
+        let Some(l) = levels else { return };
+        let mut text = format!("This model thinks at {}", l.names());
+        if !l.has(crate::thinking::Level::Off) {
+            text.push_str(" (it cannot think not at all)");
+        }
+        let sent = l.clamp(self.thinking_level);
+        if sent != self.thinking_level {
+            text.push_str(&format!(
+                ". Your level {} is sent as {}",
+                self.thinking_level.name(),
+                sent.name()
+            ));
+        }
+        text.push('.');
+        self.messages.push(ChatEntry::System(text));
+    }
+
+    /// A server that refused the thinking level: what to do about it.
+    pub(crate) fn effort_refused_hint(&self, error: &str) -> Option<String> {
+        let e = error.to_ascii_lowercase();
+        if !(e.contains("reasoning effort") || e.contains("reasoning_effort")) {
+            return None;
+        }
+        Some(format!(
+            "The server refused the thinking level ({} sent). /think lists the levels; \
+             /think default sends none. If the server does not report its levels in \
+             /v1/models, name them in {}: [thinking] levels = [\"low\", \
+             \"medium\", \"high\"].",
+            self.effective_thinking().wire().unwrap_or("nothing"),
+            crate::config::shown("config.toml")
+        ))
     }
 
     /// End an open reasoning block in the streaming buffer.
@@ -161,10 +223,19 @@ impl App {
             format!("budget {} tokens", grouped(b.into()))
         });
         let default_note = if self.thinking_level == crate::thinking::Level::Default {
-            " (server/model decides)"
+            " (server/model decides)".to_string()
         } else {
-            ""
+            String::new()
         };
+        let model_note = crate::thinking::available().map_or(String::new(), |l| {
+            let sent = l.clamp(self.thinking_level);
+            let sent = if sent == self.thinking_level {
+                String::new()
+            } else {
+                format!(", sent as {}", sent.name())
+            };
+            format!(" · this model: {}{sent}", l.names())
+        });
         let t = &self.config.thinking;
         let guard = match (t.loop_guard, t.max_chars) {
             (false, 0) => "no loop guard".to_string(),
@@ -180,12 +251,24 @@ impl App {
             ),
         };
         format!(
-            "Thinking: {}{default_note} · {budget} · {guard}",
+            "Thinking: {}{default_note}{model_note} · {budget} · {guard}",
             self.thinking_level.name()
         )
     }
 
     pub fn set_thinking_level(&mut self, level: crate::thinking::Level) {
+        if let Some(l) = crate::thinking::available()
+            && !l.has(level)
+        {
+            let near = l.clamp(level);
+            self.messages.push(ChatEntry::System(format!(
+                "This model has no {} level ({}): {} instead.",
+                level.name(),
+                l.names(),
+                near.name()
+            )));
+            return self.set_thinking_level(near);
+        }
         if level == self.thinking_level {
             self.messages
                 .push(ChatEntry::System(self.thinking_status()));
@@ -206,13 +289,16 @@ impl App {
     }
 
     pub fn cycle_thinking_level(&mut self) {
-        let next = self.thinking_level.next();
+        let levels = crate::thinking::available();
+        let next = crate::thinking::next_in(levels.as_ref(), self.thinking_level);
         self.set_thinking_level(next);
     }
 
     /// Shift+→ / Shift+←.
     pub fn step_thinking_level(&mut self, up: bool) {
-        self.set_thinking_level(self.thinking_level.step(up));
+        let levels = crate::thinking::available();
+        let next = crate::thinking::step_in(levels.as_ref(), self.thinking_level, up);
+        self.set_thinking_level(next);
     }
 
     pub fn handle_think_command(&mut self, arg: Option<&str>) {
@@ -224,13 +310,18 @@ impl App {
                 } else {
                     ""
                 };
+                let choices = crate::thinking::available()
+                    .map_or("default|off|low|medium|high|max".to_string(), |l| {
+                        format!("default|{}", l.names().replace(", ", "|"))
+                    });
                 self.messages.push(ChatEntry::System(format!(
-                    "{}{ultra}\n  /think <default|off|low|medium|high|max> — set the level \
+                    "{}{ultra}\n  /think <{choices}> — set the level \
                      (sent as reasoning_effort)\n  /think budget <tokens|off> — hard cap on \
                      thinking tokens\n  Shift+→/← raise or lower the level, Alt+T cycles it · put \"ultrathink\" in a \
                      message for one max-effort turn\n  Start-up default: [defaults] \
-                     reasoning_effort / reasoning_budget_tokens in config.toml",
-                    self.thinking_status()
+                     reasoning_effort / reasoning_budget_tokens in {}",
+                    self.thinking_status(),
+                    crate::config::shown("config.toml")
                 )));
             }
             Command::Set(level) => self.set_thinking_level(level),
@@ -239,9 +330,10 @@ impl App {
                 self.messages
                     .push(ChatEntry::System(self.thinking_status()));
             }
-            Command::Invalid(e) => self
-                .messages
-                .push(ChatEntry::System(format!("/think: {e}"))),
+            Command::Invalid(e) => self.messages.push(ChatEntry::System(format!(
+                "/think: {e}. {}",
+                crate::app_commands::usage("/think")
+            ))),
         }
     }
 
@@ -272,7 +364,7 @@ impl App {
             },
             Some("show") => match (&self.system_prompt_path, self.conversation.first()) {
                 (Some(_), Some(m)) if m.role == "system" => m.content.clone().unwrap_or_default(),
-                _ => "No system prompt (no SYSTEM.md found).".into(),
+                _ => format!("No system prompt (no SYSTEM.md found).\n\n{lookup}"),
             },
             Some("reload") => {
                 if !self.idle() {
@@ -305,16 +397,24 @@ impl App {
                 if !changed {
                     format!("System prompt unchanged {state}.")
                 } else if compact::head_len(&self.conversation) < self.conversation.len() {
+                    let seamless = if crate::api::client::seamless_on() {
+                        " The server's compactions of this conversation no longer match either: \
+                         it compacts the whole history again, which on a long chat takes a long \
+                         time. A new chat avoids that."
+                    } else {
+                        ""
+                    };
                     format!(
                         "System prompt reloaded {state}. The next request re-reads the whole \
-                         conversation (the server's prompt cache starts at the system prompt)."
+                         conversation (the server's prompt cache starts at the system prompt).\
+                         {seamless}"
                     )
                 } else {
                     self.warm_prefix();
                     format!("System prompt reloaded {state}.")
                 }
             }
-            Some(other) => format!("/system: unknown subcommand '{other}' (show|reload)"),
+            Some(other) => crate::app_commands::unknown_sub("/system", other),
         }
     }
 
@@ -322,13 +422,41 @@ impl App {
     /// and tail are kept and the full text is saved under `tool_output_dir`
     /// with instructions for reading the rest.
     pub fn fit_tool_output(&self, text: String, label: &str) -> String {
-        let (max_tokens, dir) = self.tool_output_limits();
+        self.fit_tool_output_for(text, label, None)
+    }
+
+    /// `fit_tool_output` for the output of `tool` (its limit in
+    /// `[context.tool_output]`, if any). Each output is cut once, before it
+    /// is first sent: one that was sent is never shortened, or the server
+    /// would read everything after it again.
+    pub fn fit_tool_output_for(&self, text: String, label: &str, tool: Option<&str>) -> String {
+        let (max_tokens, dir) = self.tool_output_limits_for(tool);
         fit_output(text, label, max_tokens, dir.as_deref())
     }
 
     /// (token budget, save directory) for tool outputs; 0 = no cap.
     pub fn tool_output_limits(&self) -> (u64, Option<std::path::PathBuf>) {
-        let mut max_tokens = self.config.context.max_tool_output_tokens;
+        self.tool_output_limits_for(None)
+    }
+
+    /// The limit of `tool`: its own (`[context.tool_output]`, by its name or
+    /// an MCP tool's own name: `watch_list` for `mcp_dzambala_revolutx_watch_list`),
+    /// else `max_tool_output_tokens`.
+    fn tool_output_limits_for(&self, tool: Option<&str>) -> (u64, Option<std::path::PathBuf>) {
+        let own = tool.and_then(|name| {
+            let per = &self.config.context.tool_output;
+            per.get(name).copied().or_else(|| {
+                name.starts_with("mcp_")
+                    .then(|| {
+                        per.iter()
+                            .filter(|(k, _)| name.ends_with(&format!("_{k}")))
+                            .max_by_key(|(k, _)| k.len())
+                            .map(|(_, v)| *v)
+                    })
+                    .flatten()
+            })
+        });
+        let mut max_tokens = own.unwrap_or(self.config.context.max_tool_output_tokens);
         if max_tokens > 0
             && let Some(t) = self.compact_threshold_for(false)
         {
@@ -367,7 +495,7 @@ impl App {
     /// `server_waits`: the server compacts this conversation and holds a
     /// request until it has. Our own summary then waits until the prompt no
     /// longer fits, whatever threshold is configured.
-    fn compact_threshold_for(&self, server_waits: bool) -> Option<u64> {
+    pub(crate) fn compact_threshold_for(&self, server_waits: bool) -> Option<u64> {
         let window = self.context_limit.map(|(n, _)| n);
         let t = self.config.context.threshold_tokens(window)?;
         if server_waits && let Some(w) = window {
@@ -394,6 +522,20 @@ impl App {
 
     fn history_cut(&self) -> Option<usize> {
         self.eligibility().iter().rposition(|&e| e).map(|i| i + 1)
+    }
+
+    /// Edited messages have new IDs: retire the idle work planned on them.
+    /// Not where the server compacts the conversation itself and nothing is
+    /// staged here: no idle work is planned then (`maybe_idle_compact`
+    /// steps aside), and on a 28,000-message chat this walk held the screen
+    /// for ~0.9 s at the end of every turn. Idle work and /compact plan
+    /// before they start in any case.
+    fn retire_planned(&mut self) {
+        if crate::api::client::seamless_on() && self.ledger.staged() == 0 {
+            return;
+        }
+        let eligible = self.eligibility();
+        self.ledger.plan(&self.conversation, &eligible);
     }
 
     fn eligibility(&self) -> Vec<bool> {
@@ -439,6 +581,7 @@ impl App {
         self.preempt_maintenance();
         self.inject_events();
         self.inject_scheduled();
+        self.push_background_results();
         self.inject_steer();
         // Before the threshold check: what it leaves out does not count.
         self.drop_settled_thinking();
@@ -467,22 +610,32 @@ impl App {
         }
     }
 
-    /// A conversation larger than the window, on a server that summarises
-    /// such a history in parts: it goes out whole, before anything is
-    /// summarised or dropped here. Returns whether it was sent.
-    fn hand_to_server(&mut self, takes_oversize: bool) -> bool {
-        if !takes_oversize
-            || self.oversize_refused
-            || !self.config.context.auto_compact
-            || self.fits_window()
-        {
+    /// A server that compacts a conversation of any size (strata's seamless
+    /// compaction) owns the history: it knows the conversation by a hash of
+    /// its messages, and its compactions apply only while they match. So the
+    /// history goes out as it is, whatever its size: nothing is summarised,
+    /// dropped or shortened here (thinking, which the hash leaves out, is the
+    /// exception). When the server refuses it, the same history is sent again
+    /// later (`seamless_refused`). Returns whether it was sent.
+    pub(crate) fn hand_to_server(&mut self, takes_oversize: bool) -> bool {
+        if !takes_oversize {
             return false;
         }
-        self.messages.push(ChatEntry::System(format!(
-            "The conversation (≈{} tokens) is larger than the model's context: the server \
-             compacts it first. This can take a few minutes.",
-            short(self.estimate_prompt_tokens()),
-        )));
+        if self.fits_window() {
+            self.start_streaming();
+            return true;
+        }
+        // Only when the server's own count says so. Without one, all there
+        // is is an estimate of the whole local history, which on a seamless
+        // server is far larger than what it reads (23M "tokens" for a 50k
+        // prompt): the request goes out the same way, without the warning.
+        if self.server_counted() {
+            self.messages.push(ChatEntry::System(format!(
+                "The conversation (≈{} tokens) is larger than the model's context: the server \
+                 compacts it first. This can take a few minutes.",
+                short(self.estimate_prompt_tokens()),
+            )));
+        }
         self.start_streaming();
         self.oversize_sent = true;
         true
@@ -618,7 +771,15 @@ impl App {
         let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             // Segments have their own retries, in idle time.
-            let outcome = run_summary(client, request, progress_tx, !incremental).await;
+            let work = run_summary(client, request, progress_tx, !incremental);
+            let outcome = crate::guard::caught(work)
+                .await
+                .unwrap_or_else(|e| CompactOutcome {
+                    result: Err(e),
+                    usage: None,
+                    incomplete: false,
+                    partial: None,
+                });
             let _ = outcome_tx.send(outcome);
             let _ = tx.send(AppEvent::CompactDone { id });
         });
@@ -791,8 +952,7 @@ impl App {
     /// (An estimate of everything alone would be far too high on a server
     /// that compacts the conversation itself.)
     fn after_dropping(&mut self, before: u64, counted: u64, scale: f64) {
-        let eligible = self.eligibility();
-        self.ledger.plan(&self.conversation, &eligible);
+        self.retire_planned();
         self.context_revision += 1;
         self.request_seq += 1;
         let whole = compact::scaled(
@@ -807,6 +967,9 @@ impl App {
     /// valuable first, until it does. Returns whether it fits.
     fn make_room(&mut self) -> bool {
         let keep = self.config.context.keep_thoughts;
+        // Never on a server that owns the history (see `hand_to_server`):
+        // only thinking may go there.
+        let owned = crate::api::client::server_takes_oversize();
         if keep > 0 {
             let before = self.estimate_prompt_tokens();
             let n = self.strip_thoughts(keep);
@@ -820,9 +983,11 @@ impl App {
                 return true;
             }
         }
-        self.drop_old_detail();
-        if self.fits_window() {
-            return true;
+        if !owned {
+            self.drop_old_detail();
+            if self.fits_window() {
+                return true;
+            }
         }
         let before = self.estimate_prompt_tokens();
         if self.strip_thoughts(0) > 0 {
@@ -831,7 +996,9 @@ impl App {
                 return true;
             }
         }
-        self.shorten_tool_outputs();
+        if !owned {
+            self.shorten_tool_outputs();
+        }
         self.fits_window()
     }
 
@@ -991,6 +1158,7 @@ impl App {
         self.unqueue_input();
         self.messages.push(ChatEntry::System(text));
         self.auto_hold("the conversation does not fit the context");
+        self.pause_scheduled();
     }
 
     /// The summary request for a compaction job. Both kinds extend the
@@ -1020,9 +1188,14 @@ impl App {
             ),
         };
         let mut request = self.build_request(messages, Some(cap));
-        if !cfg.summary_thinking {
+        let can_off = crate::thinking::can_turn_off_in(crate::thinking::available().as_ref());
+        if !cfg.summary_thinking && can_off {
             request.chat_template_kwargs = Some(serde_json::json!({ "enable_thinking": false }));
         } else {
+            if !cfg.summary_thinking {
+                // A model that always thinks: its lowest level, budgeted below.
+                request.reasoning_effort = crate::thinking::quiet_word();
+            }
             // The turns' thinking level, not "off": templates that render it
             // into the prompt (Qwen4: the first system line) would otherwise
             // be read again from the start. A budget leaves room to answer.
@@ -1165,7 +1338,19 @@ impl App {
     fn estimate_context(&mut self) {
         self.context_used = None;
         self.usage_conv_len = 0;
-        self.context_used = Some((self.estimate_prompt_tokens(), true));
+        // On a seamless server the local history is far longer than what
+        // the server reads (it compacts its own copy): an estimate of it
+        // is no size at all. "—" until the server counts.
+        if !crate::api::client::seamless_on() {
+            self.context_used = Some((self.estimate_prompt_tokens(), true));
+        }
+    }
+
+    /// The context size comes from the server's count (plus estimates of
+    /// what was added since), not from an estimate of the whole history.
+    pub(crate) fn server_counted(&self) -> bool {
+        matches!(self.context_used, Some((_, false)))
+            && self.usage_conv_len <= self.conversation.len()
     }
 
     fn apply_compaction(&mut self, job: &Compaction, outcome: CompactOutcome) -> bool {
@@ -1425,9 +1610,7 @@ impl App {
             }
         }
         if dropped > 0 {
-            // Edited messages have new IDs: retire the idle work planned on them.
-            let eligible = self.eligibility();
-            self.ledger.plan(&self.conversation, &eligible);
+            self.retire_planned();
             self.context_revision += 1;
             self.request_seq += 1;
             // The server's count less what was left out, rather than an
@@ -1510,7 +1693,20 @@ impl App {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             },
+            wire: None,
         }
+    }
+
+    /// A request with the whole conversation, from the wire cache: only
+    /// messages new since the last request are encoded.
+    pub(crate) fn conversation_request(&mut self, max_tokens: Option<u32>) -> ChatRequest {
+        let mut wire = self
+            .wire_cache
+            .build(self.conversation.ids(), &self.conversation);
+        wire.carry_on_lost = self.may_carry_over();
+        let mut request = self.build_request(Vec::new(), max_tokens);
+        request.wire = Some(wire);
+        request
     }
 
     /// After a memory extraction: read the conversation into the cache again
@@ -1530,7 +1726,7 @@ impl App {
     fn warm_cache(&mut self) {
         self.warm_revision = self.context_revision;
         self.warm_len = self.conversation.len();
-        let request = self.build_request(self.conversation.to_vec(), Some(1));
+        let request = self.conversation_request(Some(1));
         self.send_warm_up(request, WarmKind::Conversation);
     }
 
@@ -1606,21 +1802,29 @@ impl App {
         let started = Instant::now();
         self.warm_seq += 1;
         let id = self.warm_seq;
+        self.end_warm_live(crate::live::Outcome::Stopped);
+        self.warm_live = Some(crate::live::Live::new(true, std::time::Duration::ZERO));
         self.warm_task = Some(tokio::spawn(async move {
             let (stx, mut srx) = mpsc::unbounded_channel();
-            let res = client
-                .chat_stream_with(
+            // Events go to the header as they come; the usage is kept.
+            let forward = async {
+                let mut prompt = None;
+                while let Some(ev) = srx.recv().await {
+                    if let StreamEvent::Usage(u) = &ev {
+                        prompt = Some(u.prompt_tokens);
+                    }
+                    let _ = tx.send(AppEvent::WarmStream { id, event: ev });
+                }
+                prompt
+            };
+            let (res, prompt) = tokio::join!(
+                client.chat_stream_with(
                     request,
                     serde_json::json!({"strata_checkpoint": false}),
                     stx,
-                )
-                .await;
-            let mut prompt = None;
-            while let Ok(ev) = srx.try_recv() {
-                if let StreamEvent::Usage(u) = ev {
-                    prompt = Some(u.prompt_tokens);
-                }
-            }
+                ),
+                forward
+            );
             let _ = tx.send(AppEvent::CacheWarmed {
                 id,
                 kind,
@@ -1629,6 +1833,27 @@ impl App {
                 error: res.err().map(|e| e.to_string()),
             });
         }));
+    }
+
+    /// A warm-up's stream event: only the header's line learns from it.
+    pub fn on_warm_stream(&mut self, id: u64, event: StreamEvent) {
+        if id != self.warm_seq {
+            return;
+        }
+        let signal = match event {
+            StreamEvent::Reasoning(_) => Some(crate::live::Signal::Thinking),
+            StreamEvent::Token(_) => Some(crate::live::Signal::Answering),
+            ref e => self.live_signal(e),
+        };
+        if let (Some(live), Some(signal)) = (self.warm_live.as_mut(), signal) {
+            live.feed(signal);
+        }
+    }
+
+    fn end_warm_live(&mut self, outcome: crate::live::Outcome) {
+        if let Some(live) = self.warm_live.take() {
+            self.last_live = Some(live.finish(outcome, None));
+        }
     }
 
     pub fn on_cache_warmed(
@@ -1642,6 +1867,11 @@ impl App {
         if id != self.warm_seq {
             return;
         }
+        self.end_warm_live(if error.is_none() {
+            crate::live::Outcome::Done
+        } else {
+            crate::live::Outcome::Failed
+        });
         self.warm_task = None;
         self.warming = false;
         if kind == WarmKind::Conversation
@@ -1684,6 +1914,7 @@ impl App {
             task.abort();
             self.warm_seq += 1;
         }
+        self.end_warm_live(crate::live::Outcome::Stopped);
         self.warming = false;
         self.warm_again = false;
     }
@@ -2018,11 +2249,10 @@ pub fn fit_output(
     if max_tokens == 0 {
         return text;
     }
-    let budget = compact::char_budget(&text, max_tokens);
-    let (out, info) = compact::cap_output(&text, budget);
-    let Some((lines, chars, total)) = info else {
+    let budget = compact::tool_char_budget(&text, max_tokens);
+    if text.len() <= budget {
         return text;
-    };
+    }
     let saved = dir.and_then(|dir| {
         let safe: String = label
             .chars()
@@ -2044,6 +2274,37 @@ pub fn fit_output(
         prune_dir(dir, 200);
         Some(path)
     });
+    // A JSON list loses whole entries, not parts of them.
+    if let Some(cut) = compact::cap_json_list(&text, budget) {
+        let (from, to, path) = (cut.from, cut.to, &cut.path);
+        let how = match &saved {
+            Some(p) => {
+                let p = p.display();
+                let jq = if path == "." {
+                    format!(".[{from}:{to}]")
+                } else {
+                    format!("{path}[{from}:{to}]")
+                };
+                format!(
+                    "The full output is saved to {p}: read the entries left out with e.g. \
+                     `jq '{jq}' {p}`, or grep it; prefer filtering over printing it whole."
+                )
+            }
+            None => "The full output was not saved; ask for fewer entries (a filter or a \
+                     limit) to see the others."
+                .to_string(),
+        };
+        return format!(
+            "{}\n[... chatus: {} of {} entries of {path} left out here to save context. {how}]",
+            cut.text,
+            to - from,
+            cut.total
+        );
+    }
+    let (out, info) = compact::cap_output(&text, budget);
+    let Some((lines, chars, total)) = info else {
+        return text;
+    };
     let how = match saved {
         Some(p) => {
             let p = p.display();
@@ -2156,7 +2417,13 @@ async fn summary_attempt(
                     progress.send_replace(SummaryProgress::Reading(pp));
                 }
                 StreamEvent::Usage(u) => usage = Some(u),
-                StreamEvent::ToolCallDelta(_) | StreamEvent::ServerWait(_) | StreamEvent::Done => {}
+                StreamEvent::ToolCallDelta(_)
+                | StreamEvent::ServerWait(_)
+                | StreamEvent::Sent { .. }
+                | StreamEvent::Accepted
+                | StreamEvent::Beat
+                | StreamEvent::ServerContext(_)
+                | StreamEvent::Done => {}
             }
         }
         (text, usage)
@@ -2196,6 +2463,30 @@ mod tests {
         config.context.keep_thoughts = 0; // the tests of `keep_thoughts` turn it on
         cfg(&mut config);
         App::new(config, McpConfig::default(), tx, None).unwrap()
+    }
+
+    #[test]
+    fn a_single_model_server_names_the_model_shown() {
+        // No levels in the answer, so the shared level list is left alone.
+        let mut app = app_with(|_| {});
+        app.active_model = "strata-q5-2x".into();
+        app.apply_model_info(crate::api::context::ModelInfo {
+            served: Some("nemochonk-nano".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.active_model, "nemochonk-nano");
+        assert!(
+            matches!(app.messages.last(), Some(ChatEntry::System(t)) if t.contains("strata-q5-2x"))
+        );
+    }
+
+    #[test]
+    fn a_refused_level_points_at_the_setting() {
+        let app = app_with(|_| {});
+        let e = r#"400 {"error":{"message":"unknown reasoning effort \"xhigh\": use low, medium or high"}}"#;
+        let hint = app.effort_refused_hint(e).unwrap();
+        assert!(hint.contains("[thinking] levels"));
+        assert_eq!(app.effort_refused_hint("400 context too long"), None);
     }
 
     fn push(app: &mut App, role: &str, chars: usize) {
@@ -2272,6 +2563,49 @@ mod tests {
         assert_eq!(app.fit_tool_output("ok".into(), "c"), "ok");
         app.tool_output_dir = None;
         assert!(app.fit_tool_output(big, "c").contains("not saved"));
+    }
+
+    #[test]
+    fn a_tool_with_its_own_limit_and_a_json_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(|c| {
+            c.context.max_tool_output_tokens = 4000;
+            c.context.tool_output.insert("watch_list".into(), 500);
+            c.context.tool_output.insert("read_file".into(), 8000);
+        });
+        app.tool_output_dir = Some(dir.path().join("out"));
+        let rows: Vec<String> = (0..300)
+            .map(|i| {
+                format!("    {{\"id\": \"w-{i}\", \"symbol\": \"LTC/USD\", \"active\": true}}")
+            })
+            .collect();
+        let text = format!(
+            "{{\n  \"ok\": true,\n  \"result\": [\n{}\n  ]\n}}",
+            rows.join(",\n")
+        );
+        let out =
+            app.fit_tool_output_for(text.clone(), "c1", Some("mcp_dzambala_revolutx_watch_list"));
+        assert!(out.len() < 500 * 3 + 600, "its own limit: {}", out.len());
+        assert!(
+            out.contains("entries of .result left out") && out.contains("jq '.result["),
+            "{out}"
+        );
+        let json_part = out.rsplit_once("\n[... chatus:").unwrap().0;
+        assert!(serde_json::from_str::<serde_json::Value>(json_part).is_ok());
+        // another tool: the default (4000 tokens: about 12,000 bytes)
+        let small = format!("{{\n  \"result\": [\n{}\n  ]\n}}", rows[..100].join(",\n"));
+        assert!(small.len() < 12_000);
+        let other = app.fit_tool_output_for(
+            small.clone(),
+            "c2",
+            Some("mcp_dzambala_revolutx_get_orders"),
+        );
+        assert_eq!(other, small, "under the default: uncut");
+        let big =
+            app.fit_tool_output_for(text.clone(), "c3", Some("mcp_dzambala_revolutx_get_orders"));
+        assert!(big.len() < 12_000 + 600 && big.contains("entries of .result left out"));
+        assert_eq!(app.tool_output_limits_for(Some("read_file")).0, 8000);
+        assert_eq!(app.tool_output_limits_for(None).0, 4000);
     }
 
     #[test]
@@ -2944,6 +3278,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_too_large_warning_needs_the_servers_count() {
+        // No count: only an estimate of the whole local history, which on a
+        // seamless server is no size at all. Handed over without a warning.
+        let mut app = oversized();
+        assert!(app.hand_to_server(true));
+        assert!(
+            !last_note(&app).contains("larger than the model"),
+            "{}",
+            last_note(&app)
+        );
+        app.stop_turn();
+        // A stale estimate counts as none.
+        let mut app = oversized();
+        app.context_used = Some((6_904_574, true));
+        assert!(app.hand_to_server(true));
+        assert!(!last_note(&app).contains("larger than the model"));
+        app.stop_turn();
+        // The server counted more than fits: then it is said.
+        let mut app = oversized();
+        app.context_used = Some((40_000, false));
+        app.usage_conv_len = app.conversation.len();
+        assert!(app.hand_to_server(true));
+        assert!(last_note(&app).contains("larger than the model"));
+        app.stop_turn();
+    }
+
+    #[tokio::test]
     async fn an_oversized_conversation_goes_to_a_server_that_takes_it() {
         let mut app = oversized();
         let before = app.conversation.to_vec().len();
@@ -2955,19 +3316,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_conversation_that_fits_is_not_handed_over() {
+    async fn a_conversation_that_fits_goes_as_it_is() {
         let mut app = oversized();
         app.context_limit = Some((1_000_000, "test"));
-        assert!(!app.hand_to_server(true));
+        assert!(app.hand_to_server(true));
+        assert!(!app.oversize_sent && app.waiting_for_response);
     }
 
     #[tokio::test]
-    async fn a_server_that_could_not_is_not_asked_twice() {
+    async fn a_server_that_could_not_gets_the_same_history_later() {
         let mut app = oversized();
+        let before = app.conversation.to_vec();
         assert!(app.hand_to_server(true));
         app.handle_stream_failed("server error: request exceeds the context window".into());
-        assert!(app.oversize_refused);
-        assert!(!app.hand_to_server(true));
+        assert!(app.seamless_retry.is_some());
+        assert_eq!(app.conversation.to_vec(), before);
+        assert!(app.hand_to_server(true), "asked again");
     }
 
     #[tokio::test]
@@ -2998,30 +3362,6 @@ mod tests {
             );
         }
         assert!(!app.waiting_for_response, "the reply must have ended");
-    }
-
-    #[tokio::test]
-    async fn a_dropped_connection_is_not_a_server_that_could_not_compact() {
-        let mut app = oversized();
-        assert!(app.hand_to_server(true));
-        app.handle_stream_failed("stream read error: connection reset by peer".into());
-        assert!(!app.oversize_refused);
-        assert!(app.hand_to_server(true));
-    }
-
-    #[tokio::test]
-    async fn a_server_that_fails_an_oversized_request_is_not_asked_again() {
-        for error in [
-            "API error 500 Internal Server Error: compaction failed",
-            "API error 413 Payload Too Large: ",
-            "API error 504 Gateway Timeout: ",
-            "server error: out of memory",
-        ] {
-            let mut app = oversized();
-            assert!(app.hand_to_server(true));
-            app.handle_stream_failed(error.into());
-            assert!(!app.hand_to_server(true), "{error}");
-        }
     }
 
     #[test]

@@ -24,12 +24,15 @@ pub struct Hit {
 }
 
 pub async fn run(arguments: &str) -> Result<String> {
+    run_with(arguments, &setup().web).await
+}
+
+async fn run_with(arguments: &str, cfg: &WebConfig) -> Result<String> {
     let args: Args = serde_json::from_str(arguments).context("invalid web_search arguments")?;
     let query = args.query.trim();
     if query.is_empty() {
         bail!("empty query");
     }
-    let cfg = &setup().web;
     let n = args.num_results.unwrap_or(cfg.max_results).clamp(1, 20);
     let range = args
         .time_range
@@ -41,9 +44,14 @@ pub async fn run(arguments: &str) -> Result<String> {
         .build()?;
 
     let mut notes = Vec::new();
+    let mut searxng_empty = false;
     for backend in &cfg.search_backends {
         let result = match backend.as_str() {
-            "searxng" => searxng(&client, cfg, query, n, range).await,
+            "searxng" => {
+                let r = searxng(&client, cfg, query, n, range, None).await;
+                searxng_empty = r.as_ref().map_or_else(no_results, Vec::is_empty);
+                r
+            }
             "exa" => match key(&cfg.exa_api_key, "EXA_API_KEY") {
                 Some(k) => exa(&client, &k, query, n, range).await,
                 None => continue,
@@ -69,10 +77,26 @@ pub async fn run(arguments: &str) -> Result<String> {
             Err(e) => notes.push(format!("{backend}: {e:#}")),
         }
     }
+    // Its web engines are often blocked (CAPTCHA, too many requests) while its
+    // news engines, which are other ones, still answer.
+    if searxng_empty {
+        match searxng(&client, cfg, query, n, range, Some("news")).await {
+            Ok(hits) if !hits.is_empty() => {
+                return Ok(format_hits(query, "searxng, news only", &hits, n, &notes));
+            }
+            Ok(_) => notes.push("searxng news: no results".into()),
+            Err(e) => notes.push(format!("searxng news: {e:#}")),
+        }
+    }
     if notes.is_empty() {
         bail!("no search backend configured ([web] search_backends)");
     }
     bail!("web search failed: {}", notes.join("; "))
+}
+
+/// Whether SearXNG answered, but with nothing (not: it is down).
+fn no_results(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with(NO_RESULTS)
 }
 
 fn key(configured: &Option<String>, env: &str) -> Option<String> {
@@ -135,18 +159,24 @@ async fn get_json(req: reqwest::RequestBuilder) -> Result<Value> {
 
 // --- SearXNG -------------------------------------------------------------
 
+const NO_RESULTS: &str = "no results";
+
 async fn searxng(
     client: &reqwest::Client,
     cfg: &WebConfig,
     q: &str,
     n: usize,
     range: Option<&str>,
+    category: Option<&str>,
 ) -> Result<Vec<Hit>> {
     let mut req = client
         .get(format!("{}/search", cfg.searxng_url.trim_end_matches('/')))
         .query(&[("q", q), ("format", "json")]);
     if let Some(r) = range {
         req = req.query(&[("time_range", r)]);
+    }
+    if let Some(c) = category {
+        req = req.query(&[("categories", c)]);
     }
     let v = get_json(req)
         .await
@@ -168,7 +198,7 @@ async fn searxng(
                 })
             })
             .collect();
-        bail!("no results; engines failing: {}", names.join(", "));
+        bail!("{NO_RESULTS}; engines failing: {}", names.join(", "));
     }
     Ok(hits.into_iter().take(n).collect())
 }
@@ -398,6 +428,53 @@ mod tests {
         assert!(out.contains("Earlier backends failed: searxng: no results"));
     }
 
+    /// A SearXNG whose web engines are blocked; the news ones answer if `news`.
+    async fn blocked_searxng(news: bool) -> WebConfig {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let asked_news = String::from_utf8_lossy(&buf[..n]).contains("categories=news");
+                let body = if asked_news && news {
+                    json!({"results": [{"title": "N", "url": "https://n", "content": "c"}]})
+                } else {
+                    json!({"results": [], "unresponsive_engines": [["duckduckgo", "CAPTCHA"]]})
+                }
+                .to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all((head + &body).as_bytes()).await.ok();
+            }
+        });
+        WebConfig {
+            searxng_url: url,
+            search_backends: vec!["searxng".into()],
+            ..WebConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn news_engines_answer_when_the_web_engines_are_blocked() {
+        let cfg = blocked_searxng(true).await;
+        let out = run_with(r#"{"query": "q"}"#, &cfg).await.unwrap();
+        assert!(out.contains("(searxng, news only)"), "{out}");
+        assert!(
+            out.contains("https://n") && out.contains("duckduckgo CAPTCHA"),
+            "{out}"
+        );
+        let cfg = blocked_searxng(false).await;
+        let e = run_with(r#"{"query": "q"}"#, &cfg)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("searxng news: no results"), "{e}");
+    }
+
     #[tokio::test]
     async fn unreachable_searxng_reports_failure() {
         // Port 9 (discard) is normally closed: connection refused quickly.
@@ -406,7 +483,10 @@ mod tests {
             searxng_url: "http://127.0.0.1:9".into(),
             ..WebConfig::default()
         };
-        let err = searxng(&client, &cfg, "x", 3, None).await.unwrap_err();
+        let err = searxng(&client, &cfg, "x", 3, None, None)
+            .await
+            .unwrap_err();
+        assert!(!no_results(&err), "down, not empty");
         assert!(format!("{err:#}").contains("SearXNG at http://127.0.0.1:9"));
     }
 }

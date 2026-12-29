@@ -34,6 +34,9 @@
 //!         shuffled deck: each once per round, a round never starting with
 //!         the one just sent (random). Without it the text is one message,
 //!         `---` lines included.
+//! depth   pick: random only: up to this many variants in one message. Each
+//!         time a random number from 1 to `depth` of them is dealt and
+//!         joined (default 1).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -96,8 +99,10 @@ pub struct Entry {
     /// The variants (one without `pick:`).
     pub bodies: Vec<String>,
     pub pick: Pick,
-    /// Which variant `body` is (0-based).
-    pub variant: usize,
+    /// Which variants `body` is made of, in order (0-based).
+    pub variants: Vec<usize>,
+    /// Random: the most variants one message combines.
+    pub depth: usize,
     pub source: PathBuf,
     /// Continuous: time between cycles.
     pub pause: Duration,
@@ -117,18 +122,31 @@ impl Entry {
         self.when == When::Continuous
     }
 
-    /// This entry with variant `v` as its text (the first if there is no `v`).
-    pub fn with_variant(&self, v: usize) -> Entry {
-        let v = if v < self.bodies.len() { v } else { 0 };
+    /// This entry with the variants `vs`, joined, as its text. Those that do
+    /// not exist are left out; the first variant if none is left.
+    pub fn with_variants(&self, vs: &[usize]) -> Entry {
         let mut e = self.clone();
-        e.variant = v;
-        e.body = self.bodies.get(v).cloned().unwrap_or_default();
+        e.variants = vs
+            .iter()
+            .copied()
+            .filter(|v| *v < self.bodies.len())
+            .collect();
+        if e.variants.is_empty() {
+            e.variants.push(0);
+        }
+        let texts: Vec<&str> = e
+            .variants
+            .iter()
+            .filter_map(|v| self.bodies.get(*v).map(String::as_str))
+            .collect();
+        e.body = texts.join("\n\n");
         e
     }
 
-    /// "2/3" when there are several variants.
+    /// "2/3" when there are several variants, "2+5+1/9" for combined ones.
     pub fn variant_label(&self) -> Option<String> {
-        (self.bodies.len() > 1).then(|| format!("{}/{}", self.variant + 1, self.bodies.len()))
+        let nums: Vec<String> = self.variants.iter().map(|v| (v + 1).to_string()).collect();
+        (self.bodies.len() > 1).then(|| format!("{}/{}", nums.join("+"), self.bodies.len()))
     }
 }
 
@@ -449,7 +467,7 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             };
             let k = k.trim().to_ascii_lowercase();
             if ![
-                "when", "mode", "missed", "enabled", "pause", "max", "wait", "pick",
+                "when", "mode", "missed", "enabled", "pause", "max", "wait", "pick", "depth",
             ]
             .contains(&k.as_str())
             {
@@ -465,7 +483,11 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             continue;
         }
         let Some(when_text) = settings.get("when").cloned() else {
-            errors.push(ctx("missing '- when: ...'".into()));
+            errors.push(ctx(
+                "missing '- when: ...' right below the heading (every 30m, at 09:00, \
+                 continuous, or five cron fields)"
+                    .into(),
+            ));
             continue;
         };
         let when = match parse_when(&when_text) {
@@ -523,6 +545,21 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
                 continue;
             }
         };
+        let depth = match settings.get("depth").map(|d| d.parse::<usize>()) {
+            None => 1,
+            Some(Ok(d)) if d > 0 && pick == Pick::Random => d,
+            Some(Ok(d)) if d > 0 => {
+                errors.push(ctx("depth is for 'pick: random' only".into()));
+                continue;
+            }
+            Some(_) => {
+                errors.push(ctx(format!(
+                    "depth '{}' (use a whole number from 1)",
+                    settings["depth"]
+                )));
+                continue;
+            }
+        };
         let bodies = match pick {
             Pick::One => vec![body.clone()],
             _ => split_variants(&body),
@@ -561,7 +598,7 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             None => DEFAULT_PAUSE,
             Some(Ok(p)) => p,
             Some(Err(e)) => {
-                errors.push(ctx(e));
+                errors.push(ctx(format!("pause: {e}")));
                 continue;
             }
         };
@@ -569,7 +606,7 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             None => DEFAULT_MAX_PER_HOUR,
             Some(Ok(n)) => n,
             Some(Err(e)) => {
-                errors.push(ctx(e));
+                errors.push(ctx(format!("max: {e}")));
                 continue;
             }
         };
@@ -577,11 +614,14 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             None => None,
             Some(Ok(w)) if (MIN_WAIT..=MAX_WAIT).contains(&w) => Some(w),
             Some(Ok(_)) => {
-                errors.push(ctx("wait must be from 1m to 12h".into()));
+                errors.push(ctx(format!(
+                    "wait '{}' (it must be from 1m to 12h)",
+                    settings["wait"]
+                )));
                 continue;
             }
             Some(Err(e)) => {
-                errors.push(ctx(e));
+                errors.push(ctx(format!("wait: {e}")));
                 continue;
             }
         };
@@ -595,7 +635,8 @@ pub fn parse(text: &str, source: &Path) -> (Vec<Entry>, Vec<String>) {
             body: bodies[0].clone(),
             bodies,
             pick,
-            variant: 0,
+            variants: vec![0],
+            depth,
             source: source.to_path_buf(),
             pause,
             max_per_hour,
@@ -637,6 +678,9 @@ struct Picks {
     /// The variant sent last.
     #[serde(default)]
     last: Option<usize>,
+    /// Random: all variants of the last message (`last` is its last one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sent: Vec<usize>,
 }
 
 /// The state file. Before variants it was the `last` map alone.
@@ -682,17 +726,41 @@ fn random_below(n: usize) -> usize {
     (u64::from_le_bytes(b) % n as u64) as usize
 }
 
-/// A new round of `n` variants in random order, not starting with `last`.
-fn shuffled(n: usize, last: Option<usize>) -> Vec<usize> {
+/// A new round of `n` variants in random order.
+fn shuffled(n: usize) -> Vec<usize> {
     let mut deck: Vec<usize> = (0..n).collect();
     for i in (1..n).rev() {
         deck.swap(i, random_below(i + 1));
     }
-    if n > 1 && Some(deck[0]) == last {
-        let j = 1 + random_below(n - 1);
-        deck.swap(0, j);
-    }
     deck
+}
+
+impl Picks {
+    /// Deal `count` different ones of `n` variants, each once per round. While
+    /// there are others, none that was in the message before.
+    fn deal(&mut self, n: usize, count: usize) -> Vec<usize> {
+        // An edit may have removed variants since the deck was dealt.
+        self.deck.retain(|&i| i < n);
+        let before: Vec<usize> = self.sent.drain(..).chain(self.last).collect();
+        let mut dealt: Vec<usize> = Vec::new();
+        while dealt.len() < count.min(n) {
+            if self.deck.is_empty() {
+                self.deck = shuffled(n);
+            }
+            let new = |i: &usize| !dealt.contains(i);
+            let Some(at) = self
+                .deck
+                .iter()
+                .position(|i| new(i) && !before.contains(i))
+                .or_else(|| self.deck.iter().position(new))
+            else {
+                break;
+            };
+            dealt.push(self.deck.remove(at));
+        }
+        self.sent = dealt.clone();
+        dealt
+    }
 }
 
 fn stamp_of(p: &Path) -> Option<Stamp> {
@@ -728,10 +796,17 @@ impl Scheduler {
         self.errors.clear();
         for (path, stamp) in &mut self.files {
             *stamp = stamp_of(path);
-            if let Ok(text) = std::fs::read_to_string(&*path) {
-                let (e, err) = parse(&text, path);
-                self.entries.extend(e);
-                self.errors.extend(err);
+            match std::fs::read_to_string(&*path) {
+                Ok(text) => {
+                    let (e, err) = parse(&text, path);
+                    self.entries.extend(e);
+                    self.errors.extend(err);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => self.errors.push(format!(
+                    "{} cannot be read ({e}): its entries are off",
+                    path.display()
+                )),
             }
         }
         // One loop: a second enabled continuous entry is reported, not run.
@@ -845,32 +920,25 @@ impl Scheduler {
         self.save();
     }
 
-    /// The variant to send this time, as the entry's `pick` says; the
-    /// returned copy carries it as its text. Advances and saves the state.
+    /// The variant (or several, with `depth`) to send this time, as the
+    /// entry's `pick` says; the returned copy carries it as its text. Advances and saves the state.
     pub fn pick(&mut self, e: &Entry) -> Entry {
         let n = e.bodies.len();
         if n <= 1 || e.pick == Pick::One {
-            return e.with_variant(0);
+            return e.with_variants(&[0]);
         }
         let p = self.picks.entry(e.key()).or_default();
-        let v = match e.pick {
+        let vs = match e.pick {
             Pick::Cycle => {
                 let v = p.next % n;
                 p.next = (v + 1) % n;
-                v
+                vec![v]
             }
-            _ => {
-                // An edit may have removed variants since the deck was dealt.
-                p.deck.retain(|&i| i < n);
-                if p.deck.is_empty() {
-                    p.deck = shuffled(n, p.last);
-                }
-                p.deck.remove(0)
-            }
+            _ => p.deal(n, 1 + random_below(e.depth.clamp(1, n))),
         };
-        p.last = Some(v);
+        p.last = vs.last().copied();
         self.save();
-        e.with_variant(v)
+        e.with_variants(&vs)
     }
 
     /// Write the state. Another chatus (another project) shares the file:
@@ -1270,7 +1338,10 @@ Review a trade.\n```\n---\nnot a separator in code\n```\n\n----\n\nDelegate rese
         assert_eq!(e[1].pick, Pick::One);
         assert_eq!(e[1].bodies, ["One message\n---\nwith a rule in it."]);
         assert_eq!(e[1].variant_label(), None);
-        assert_eq!(e[2].with_variant(1).variant_label().as_deref(), Some("2/3"));
+        assert_eq!(
+            e[2].with_variants(&[1]).variant_label().as_deref(),
+            Some("2/3")
+        );
         assert_eq!(err.len(), 2, "{err:?}");
         assert!(err[0].contains("'Hole'") && err[0].contains("variant 2 of 3"));
         assert!(err[1].contains("pick 'sometimes'"));
@@ -1312,7 +1383,7 @@ Review a trade.\n```\n---\nnot a separator in code\n```\n\n----\n\nDelegate rese
         let mut last = None;
         let mut firsts = HashSet::new();
         for _ in 0..50 {
-            let mut round: Vec<usize> = (0..4).map(|_| s.pick(&e).variant).collect();
+            let mut round: Vec<usize> = (0..4).map(|_| s.pick(&e).variants[0]).collect();
             assert_ne!(Some(round[0]), last, "a round starts with what just ran");
             firsts.insert(round[0]);
             last = round.last().copied();
@@ -1327,11 +1398,73 @@ Review a trade.\n```\n---\nnot a separator in code\n```\n\n----\n\nDelegate rese
             &d.path().join("s.json"),
         );
         let e = s.entries[0].clone();
-        let seq: Vec<_> = (0..6).map(|_| s.pick(&e).variant).collect();
+        let seq: Vec<_> = (0..6).map(|_| s.pick(&e).variants[0]).collect();
         assert!(seq.windows(2).all(|w| w[0] != w[1]), "{seq:?}");
         let mut one = e.clone();
         one.bodies.truncate(1);
         assert_eq!(s.pick(&one).body, "a");
+    }
+
+    #[test]
+    fn depth_combines_a_random_number_of_variants() {
+        let st = tempfile::tempdir().unwrap();
+        let state = st.path().join("state.json");
+        let text = "## R\n- when: continuous\n- pick: random\n- depth: 3\n\n\
+                    a\n---\nb\n---\nc\n---\nd\n---\ne\n---\nf\n---\ng\n---\nh\n";
+        let (_d, mut s) = scheduler_with(text, &state);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        let e = s.entries[0].clone();
+        assert_eq!((e.depth, e.bodies.len()), (3, 8));
+        let (mut sizes, mut times) = ([0; 4], [0i32; 8]);
+        let mut before = Vec::new();
+        for _ in 0..600 {
+            let m = s.pick(&e);
+            let texts: Vec<_> = m.variants.iter().map(|v| e.bodies[*v].clone()).collect();
+            assert_eq!(m.body, texts.join("\n\n"));
+            let mut set = m.variants.clone();
+            set.sort_unstable();
+            set.dedup();
+            assert_eq!(set.len(), m.variants.len(), "none twice in a message");
+            assert!(!set.iter().any(|v| before.contains(v)), "nor in the next");
+            sizes[set.len()] += 1;
+            set.iter().for_each(|v| times[*v] += 1);
+            let (min, max) = (times.iter().min().unwrap(), times.iter().max().unwrap());
+            assert!(max - min <= 1, "each once per round: {times:?}");
+            before = set;
+        }
+        assert!(sizes[1..].iter().all(|n| *n > 120), "{sizes:?}");
+        assert_eq!(
+            e.with_variants(&[1, 4, 0]).variant_label().as_deref(),
+            Some("2+5+1/8")
+        );
+        // More than there are: all of them at most.
+        let (mut few, d2) = (e.clone(), tempfile::tempdir().unwrap());
+        few.bodies.truncate(2);
+        few.depth = 9;
+        let (_d, mut s) = scheduler_with(text, &d2.path().join("s.json"));
+        let most = (0..60).map(|_| s.pick(&few).variants.len()).max();
+        assert_eq!(most, Some(2));
+    }
+
+    #[test]
+    fn depth_needs_random_and_a_number() {
+        let entry = |set: &str| {
+            let text = format!("## R\n- when: every 1h\n{set}\n\na\n---\nb\n");
+            parse(&text, Path::new("/p/SCHEDULE.md"))
+        };
+        for (set, why) in [
+            ("- depth: 2", "'pick: random' only"),
+            ("- pick: cycle\n- depth: 2", "'pick: random' only"),
+            ("- pick: random\n- depth: 0", "depth '0'"),
+            ("- pick: random\n- depth: deep", "depth 'deep'"),
+        ] {
+            let (e, err) = entry(set);
+            assert!(
+                e.is_empty() && err.len() == 1 && err[0].contains(why),
+                "{err:?}"
+            );
+        }
+        assert_eq!(entry("- pick: random").0[0].depth, 1);
     }
 
     #[test]

@@ -82,7 +82,7 @@ pub fn rank(severity: &str) -> u8 {
 pub fn resolve(c: &EventSourceConfig, mcp: &McpConfig) -> Result<Source, String> {
     let name = c.name.trim();
     if name.is_empty() || name.chars().any(|ch| ch.is_control() || "[]·".contains(ch)) {
-        return Err("a name without brackets is needed".into());
+        return Err("it needs a name, without [ ] or ·".into());
     }
     if !["INFO", "WARNING", "ACTION_REQUIRED", "CRITICAL"].contains(&c.min_severity.as_str()) {
         return Err(format!(
@@ -100,14 +100,27 @@ pub fn resolve(c: &EventSourceConfig, mcp: &McpConfig) -> Result<Source, String>
         }
     };
     let (base, headers) = if !c.mcp.is_empty() {
-        let e = mcp
-            .mcp_servers
-            .get(&c.mcp)
-            .ok_or_else(|| format!("mcp.json has no server '{}'", c.mcp))?;
-        let url = e
-            .url
-            .clone()
-            .ok_or_else(|| format!("server '{}' in mcp.json has no url", c.mcp))?;
+        let e = mcp.mcp_servers.get(&c.mcp).ok_or_else(|| {
+            let mut names: Vec<&str> = mcp.mcp_servers.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            format!(
+                "{} has no server '{}' (it has: {})",
+                crate::config::shown("mcp.json"),
+                c.mcp,
+                if names.is_empty() {
+                    "none".into()
+                } else {
+                    names.join(", ")
+                }
+            )
+        })?;
+        let url = e.url.clone().ok_or_else(|| {
+            format!(
+                "server '{}' in {} has no url",
+                c.mcp,
+                crate::config::shown("mcp.json")
+            )
+        })?;
         let mut h: Vec<_> = e.headers.clone().into_iter().collect();
         h.sort();
         (url, h)
@@ -126,9 +139,9 @@ pub fn resolve(c: &EventSourceConfig, mcp: &McpConfig) -> Result<Source, String>
     } else {
         return Err("`mcp` (a server in mcp.json) or `url` is needed".into());
     };
-    let mut url = reqwest::Url::parse(&base).map_err(|e| format!("address: {e}"))?;
+    let mut url = reqwest::Url::parse(&base).map_err(|e| format!("address '{base}': {e}"))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err("the address must be http or https".into());
+        return Err(format!("address '{base}': it must be http or https"));
     }
     if c.mcp.is_empty() {
         let path = url.path().trim_end_matches('/').to_string();

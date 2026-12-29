@@ -24,13 +24,22 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     }
     let sel = app.menu_selected(items.len());
     let first = (sel + 1).saturating_sub(rows);
+    // A long list of subcommands is shown once the command is typed.
+    let usage = |m: &crate::app_commands::MenuItem| {
+        let long = format!("{} {}", m.name, m.args);
+        if items.len() > 1 && long.chars().count() > 30 {
+            format!("{} […]", m.name)
+        } else {
+            long
+        }
+    };
     let lines: Vec<Line> = items
         .iter()
         .enumerate()
         .skip(first)
         .take(rows)
         .map(|(i, m)| {
-            let usage = format!("{} {}", m.name, m.args);
+            let usage = usage(m);
             let (pointer, color) = if i == sel {
                 ("▸ ", theme.accent)
             } else {

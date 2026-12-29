@@ -1,4 +1,4 @@
-//! `shell`: `sh -c` with stdin closed, non-interactive env, a timeout, and
+//! `shell`: `bash -c` (`sh -c` without bash) with stdin closed, non-interactive env, a timeout, and
 //! hints in the result for the usual failure modes.
 
 use std::time::Duration;
@@ -11,7 +11,9 @@ use tokio::sync::mpsc;
 
 use crate::tools::Tool;
 
-pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Short on purpose: anything longer belongs under bg_run, where the chat
+/// goes on and the result comes back on its own.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 96;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// Under bg_run nobody waits for the command, so long jobs (a codex run, a
 /// backtest) fit: 6 hours unless timeout_secs says otherwise, 12 at most.
@@ -19,6 +21,197 @@ pub const BG_DEFAULT_TIMEOUT_SECS: u64 = 6 * 3600;
 pub const BG_MAX_TIMEOUT_SECS: u64 = 12 * 3600;
 
 pub struct ShellTool;
+
+/// Where and how `shell` commands run (`[tools] shell_cpus`, `shell_nice`):
+/// the engine of a local server does part of its work on the CPU, and a
+/// dozen busy scripts of the agent took its replies from 27 to 4-11 tokens a
+/// second. Children inherit both.
+///
+/// The CPU list is what keeps them away from the engine. The nice value only
+/// counts among programs of the same cgroup: an engine that systemd runs
+/// (system.slice) and a chatus in a terminal (user.slice) share a CPU equally
+/// whatever it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Limits {
+    pub cpus: Vec<usize>,
+    pub nice: i32,
+}
+
+static LIMITS: std::sync::RwLock<Option<Limits>> = std::sync::RwLock::new(None);
+/// The same for stdio MCP servers and all they start (Claude Code and Codex
+/// through agents-mcp, and the scripts those run).
+static MCP_LIMITS: std::sync::RwLock<Option<Limits>> = std::sync::RwLock::new(None);
+
+impl Limits {
+    /// Start `cmd` within the limits. Sets environment variables too: call it
+    /// before setting any that must win.
+    pub fn apply(&self, cmd: &mut tokio::process::Command) {
+        let nice = self.nice;
+        let cpuset = (!self.cpus.is_empty()).then(|| {
+            // Worker pools of numeric libraries size themselves by these, not
+            // by the CPUs allowed.
+            for var in [
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_MAX_THREADS",
+            ] {
+                if std::env::var_os(var).is_none() {
+                    cmd.env(var, self.cpus.len().to_string());
+                }
+            }
+            // SAFETY: a zeroed cpu_set_t is the empty set; CPU_SET stays in it
+            // (parse_cpus: below 1024).
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            for &c in &self.cpus {
+                unsafe { libc::CPU_SET(c, &mut set) };
+            }
+            set
+        });
+        // SAFETY: setpriority and sched_setaffinity are system calls, safe
+        // between fork and exec; nothing is allocated.
+        unsafe {
+            cmd.pre_exec(move || {
+                if nice > 0 {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                }
+                if let Some(set) = &cpuset {
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set);
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+/// "0-3,12-15" -> [0, 1, 2, 3, 12, 13, 14, 15].
+pub fn parse_cpus(list: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let bad = || format!("shell_cpus: '{part}' is not a CPU number or range (0-3)");
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (part, part),
+        };
+        let (a, b): (usize, usize) = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?);
+        if a > b || b >= 1024 {
+            return Err(bad());
+        }
+        out.extend(a..=b);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// The limits of (shell commands, stdio MCP servers). `mcp_nice` None: as the
+/// shell.
+fn make_limits(
+    cpus: &str,
+    nice: i32,
+    mcp_nice: Option<i32>,
+) -> Result<(Option<Limits>, Option<Limits>), String> {
+    let cpus = parse_cpus(cpus)?;
+    let of = |nice: i32| {
+        (!cpus.is_empty() || nice > 0).then(|| Limits {
+            cpus: cpus.clone(),
+            nice: nice.clamp(0, 19),
+        })
+    };
+    Ok((of(nice), of(mcp_nice.unwrap_or(nice))))
+}
+
+/// Set the limits from the config (at startup, before MCP servers start). An
+/// error leaves none.
+pub fn set_limits(cpus: &str, nice: i32, mcp_nice: Option<i32>) -> Result<(), String> {
+    let made = make_limits(cpus, nice, mcp_nice);
+    let (shell, mcp) = made.clone().unwrap_or_default();
+    *LIMITS.write().unwrap() = shell;
+    *MCP_LIMITS.write().unwrap() = mcp;
+    made.map(|_| ())
+}
+
+pub fn limits() -> Option<Limits> {
+    LIMITS.read().unwrap().clone()
+}
+
+pub fn mcp_limits() -> Option<Limits> {
+    MCP_LIMITS.read().unwrap().clone()
+}
+
+/// The limits in force, for the user.
+pub fn limits_report() -> Option<String> {
+    let (shell, mcp) = (limits(), mcp_limits());
+    let cpus = &shell.as_ref().or(mcp.as_ref())?.cpus;
+    let threads = if cpus.is_empty() {
+        "all CPU threads".to_string()
+    } else {
+        let list: Vec<String> = cpus.iter().map(usize::to_string).collect();
+        format!("CPU threads {}", list.join(","))
+    };
+    let nice = |l: &Option<Limits>| l.as_ref().map_or(0, |l| l.nice);
+    Some(format!(
+        "On {threads} ([tools] shell_cpus): shell commands at nice {}, local MCP servers and \
+         what they start (Claude Code, Codex) at nice {}.",
+        nice(&shell),
+        nice(&mcp)
+    ))
+}
+
+/// What the model is told of them, in the tool's description: it starts as
+/// many workers as it has CPU threads.
+fn limits_note(l: &Limits) -> String {
+    let mut note = String::new();
+    if !l.cpus.is_empty() {
+        note.push_str(&format!(
+            " Commands run on {} CPU threads (the rest serve the model): start at most {} \
+             workers (processes, threads, -j {}).",
+            l.cpus.len(),
+            l.cpus.len(),
+            l.cpus.len()
+        ));
+    }
+    if l.nice > 0 {
+        note.push_str(" They run at low priority.");
+    }
+    note
+}
+
+/// The shell commands run in: models write bash (`${s//a/b}`, `[[ ]]`, `<(...)`),
+/// and sh is often dash, which refuses it.
+fn shell_name() -> &'static str {
+    static NAME: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+        if crate::web::find_executable("bash").is_some() {
+            "bash"
+        } else {
+            "sh"
+        }
+    });
+    *NAME
+}
+
+const DESCRIPTION: &str = " in the project directory. Each call is a new \
+     shell (cd does not persist; chain with &&); stdin is closed, so use non-interactive flags. \
+     Killed after 96 s unless timeout_secs says otherwise. Anything that may take longer (a \
+     backtest, a scan over many files, a build, a download) goes to bg_run with shell: you keep \
+     working and its result comes back on its own.";
+
+/// The description for the limits in force (made once for each).
+fn description() -> &'static str {
+    static MADE: std::sync::Mutex<Vec<(Option<Limits>, &'static str)>> =
+        std::sync::Mutex::new(Vec::new());
+    let now = limits();
+    let mut made = MADE.lock().unwrap();
+    if let Some((_, d)) = made.iter().find(|(l, _)| *l == now) {
+        return d;
+    }
+    let note = now.as_ref().map(limits_note).unwrap_or_default();
+    let d: &'static str = Box::leak(
+        format!("Run a command with {} -c{DESCRIPTION}{note}", shell_name()).into_boxed_str(),
+    );
+    made.push((now, d));
+    d
+}
 
 #[derive(Deserialize)]
 struct ShellArgs {
@@ -33,8 +226,7 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &str {
-        "Run a command with sh -c in the project directory. Each call is a new shell (cd \
-         does not persist; chain with &&); stdin is closed, so use non-interactive flags."
+        description()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -44,7 +236,7 @@ impl Tool for ShellTool {
                 "command": {"type": "string"},
                 "timeout_secs": {
                     "type": "integer",
-                    "description": "Default 120, max 600; under bg_run default 21600 (6h), max 43200 (12h)"
+                    "description": "Default 96, max 600; under bg_run default 21600 (6h), max 43200 (12h)"
                 }
             },
             "required": ["command"]
@@ -175,7 +367,17 @@ pub async fn run(
     timeout: Duration,
     live: Option<mpsc::UnboundedSender<String>>,
 ) -> ShellOutput {
-    let mut cmd = tokio::process::Command::new("sh");
+    run_with(command, timeout, live, limits()).await
+}
+
+/// `run` within `limits` (CPU threads, nice value).
+pub async fn run_with(
+    command: &str,
+    timeout: Duration,
+    live: Option<mpsc::UnboundedSender<String>>,
+    limits: Option<Limits>,
+) -> ShellOutput {
+    let mut cmd = tokio::process::Command::new(shell_name());
     cmd.arg("-c")
         .arg(command)
         .stdin(std::process::Stdio::null())
@@ -186,6 +388,9 @@ pub async fn run(
         .env("npm_config_yes", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
+    if let Some(l) = &limits {
+        l.apply(&mut cmd);
+    }
     // Its own session: everything it starts can be killed together, and a
     // password prompt cannot take over our terminal.
     // SAFETY: setsid is async-signal-safe.
@@ -200,7 +405,7 @@ pub async fn run(
         Ok(c) => c,
         Err(e) => {
             return ShellOutput {
-                text: format!("could not start sh: {e}"),
+                text: format!("could not start {}: {e}", shell_name()),
                 success: false,
             };
         }
@@ -374,8 +579,9 @@ pub fn hints(command: &str, output: &str, timed_out: bool) -> Vec<String> {
     let mut h = Vec::new();
     if timed_out {
         h.push(format!(
-            "Pass a larger timeout_secs (max {MAX_TIMEOUT_SECS}), or start long jobs with \
-             bg_run (up to 12h): you get a turn when they finish."
+            "Run it again with bg_run and shell (up to 12h): you keep working and its result \
+             comes back on its own. A larger timeout_secs (max {MAX_TIMEOUT_SECS}) only for \
+             something just over the limit."
         ));
     }
     if detaches(command) {
@@ -426,6 +632,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpu_lists_are_read_as_taskset_writes_them() {
+        assert_eq!(
+            parse_cpus("0-3,12-15").unwrap(),
+            [0, 1, 2, 3, 12, 13, 14, 15]
+        );
+        assert_eq!(parse_cpus(" 5 , 1-2 ,5").unwrap(), [1, 2, 5]);
+        assert_eq!(parse_cpus("").unwrap(), Vec::<usize>::new());
+        assert!(parse_cpus("3-1").is_err() && parse_cpus("a").is_err());
+        let note = limits_note(&Limits {
+            cpus: vec![0, 1, 12, 13],
+            nice: 19,
+        });
+        assert!(
+            note.contains("4 CPU threads")
+                && note.contains("-j 4")
+                && note.contains("low priority")
+        );
+    }
+
+    #[test]
+    fn mcp_servers_get_the_same_cpus_and_their_own_nice() {
+        let (shell, mcp) = make_limits("8-9", 5, None).unwrap();
+        assert_eq!(shell, mcp, "unset: as the shell");
+        let (shell, mcp) = make_limits("8-9", 5, Some(8)).unwrap();
+        assert_eq!(shell.unwrap().nice, 5);
+        let mcp = mcp.unwrap();
+        assert_eq!((mcp.cpus, mcp.nice), (vec![8, 9], 8));
+        assert_eq!(make_limits("", 0, None).unwrap(), (None, None));
+        assert!(make_limits("x", 5, Some(8)).is_err());
+    }
+
+    #[tokio::test]
+    async fn commands_run_in_bash() {
+        if crate::web::find_executable("bash").is_none() {
+            return;
+        }
+        let script = "s=BTC/USD; echo ${s//\\//_}; [[ $s == BTC* ]] && cat <(echo sub)";
+        let out = run(script, Duration::from_secs(10), None).await;
+        assert!(
+            out.text.contains("BTC_USD") && out.text.contains("sub"),
+            "{}",
+            out.text
+        );
+        assert!(
+            ShellTool
+                .description()
+                .starts_with("Run a command with bash -c in the project")
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_and_what_they_start_keep_to_the_limits() {
+        let limits = Limits {
+            cpus: vec![0],
+            nice: 7,
+        };
+        let out = run_with(
+            "grep Cpus_allowed_list /proc/self/status; sh -c 'nice; echo $OMP_NUM_THREADS'",
+            Duration::from_secs(10),
+            None,
+            Some(limits),
+        )
+        .await;
+        assert!(out.success, "{}", out.text);
+        let lines: Vec<&str> = out.text.lines().collect();
+        assert_eq!(lines, ["Cpus_allowed_list:\t0", "7", "1"], "{}", out.text);
+        // without limits: as chatus
+        let free = run_with("nice", Duration::from_secs(10), None, None).await;
+        assert_eq!(free.text.trim(), "0", "{}", free.text);
+    }
+
+    #[test]
     fn background_commands_may_run_for_hours() {
         assert_eq!(extract_bg_timeout(r#"{"command":"x"}"#).as_secs(), 6 * 3600);
         assert_eq!(
@@ -446,7 +724,7 @@ mod tests {
         );
         assert_eq!(extract_command("not json"), None);
         assert_eq!(extract_command(r#"{"other": "value"}"#), None);
-        assert_eq!(extract_timeout(r#"{"command":"x"}"#).as_secs(), 120);
+        assert_eq!(extract_timeout(r#"{"command":"x"}"#).as_secs(), 96);
         assert_eq!(
             extract_timeout(r#"{"command":"x","timeout_secs":9999}"#).as_secs(),
             600

@@ -65,11 +65,26 @@ impl App {
             ),
             None => "not kept ([history] log = false)".into(),
         };
-        let saved = self
+        let saved = match self
             .chat_store
             .as_ref()
-            .and_then(|s| s.chat_id())
-            .unwrap_or_else(|| "not saved yet".into());
+            .and_then(|s| Some((s.chat_id()?, s.sizes())))
+        {
+            None => "not saved yet".into(),
+            Some((id, Some((disk, plain)))) if plain > 0 => format!(
+                "{id} ({:.1} MiB on disk, conversation {:.1} MiB uncompressed; closed chats: \
+                 {} kept, {} days, {})",
+                disk as f64 / 1048576.0,
+                plain as f64 / 1048576.0,
+                h.chats_keep,
+                h.chats_keep_days,
+                match h.chats_max_mb {
+                    0 => "no size limit".to_string(),
+                    m => format!("{m} MiB"),
+                }
+            ),
+            Some((id, _)) => id,
+        };
         let m = &self.config.memory;
         let memory = match &self.memory {
             None => "off".to_string(),
@@ -123,8 +138,11 @@ impl App {
                 if !self.transcript_failed {
                     self.transcript_failed = true;
                     self.messages.push(ChatEntry::System(format!(
-                        "The transcript log could not be written ({e}): older entries stay on \
-                         screen until it can, up to twice [history] scrollback."
+                        "The transcript log in {} could not be written ({e}): older entries stay on \
+                         screen until it can, up to twice [history] scrollback.",
+                        self.transcript
+                            .as_ref()
+                            .map_or_else(String::new, |t| t.dir().display().to_string())
                     )));
                 }
                 false

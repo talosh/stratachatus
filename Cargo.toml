@@ -1,6 +1,6 @@
 [package]
 name = "stratachatus"
-version = "0.5.64"
+version = "0.5.85"
 edition = "2024"
 description = "chatus: a terminal chat and coding agent for local LLM servers (Strata, llama.cpp, Ollama)"
 license = "MIT"
@@ -26,6 +26,7 @@ serde_json = "1"
 toml = "0.8"
 tokio-stream = "0.1"
 futures = "0.3"
+bytes = "1"
 dirs = "6"
 glob = "0.3"
 anyhow = "1"
@@ -37,6 +38,8 @@ dom_smoothie = "0.20.0"
 htmd = "0.6.1"
 chrono = { version = "0.4.44", default-features = false, features = ["clock", "std"] }
 zstd = "0.13"
+flate2 = "1"
+brotli-decompressor = "6"
 
 [dev-dependencies]
 tempfile = "3"
