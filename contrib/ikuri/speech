@@ -4,7 +4,7 @@
 # IKURI_PLAY=file.raw (s16le, 16 kHz): a recording in a simulated room instead of microphone and loudspeaker, for tests.
 # `ikuri remote` writes "remote" into logs/live/where (or set IKURI_WHERE): ears, mouth and eyes are then a phone,
 # through the virtual microphone, loudspeaker and camera of the telepresence service.
-S=/nvme/speechlab; K=/nvme/ikuri; T=${IKURI_LOGS:-$K/logs/live}; F=$T/voice.fifo; L=${IKURI_LANG-en,uk}
+S=/nvme/speechlab; K=/nvme/ikuri; T=${IKURI_LOGS:-$K/logs/live}; F=$T/voice.fifo; L=${IKURI_LANG-}
 umask 077; mkdir -p $T; exec > $T/speech.log 2>&1   # what people say stays in this folder, not in the system journal
 W=${IKURI_WHERE:-$(cat $T/where 2>/dev/null)}; CAM=(); ECHO=
 if [ "$W" = remote ]; then
@@ -23,8 +23,20 @@ fi
 up() { curl -s -m 2 "http://127.0.0.1:$1/status" >/dev/null; }
 up 8097 && { echo "another voice server is on :8097 (ikuri.service, or ikuri-live?)"; exit 1; }
 rm -f $F; mkfifo $F
-trap 'kill $(jobs -p) 2>/dev/null; wait; rm -f $F' EXIT; trap 'exit 0' TERM INT
-$K/voxrs/target/release/voxrs serve 1 8096 "file:$F,raw" > $T/voice.log 2>&1 &
+# IKURI_GAIN=C615:Mic: the ears turn the microphone down when it is driven into its limit, and up when people are faint. Off: in the simulated room
+# it leaves less of the own voice, but did not save words (2026-12-25); not yet tried in the real room.
+# They put the volume back when the microphone closes; if they are stopped before that, this does.
+GAIN=$IKURI_GAIN; VOL=
+if [ "$W" != remote ] && [ -z "$IKURI_MIC" ] && [ -z "$IKURI_PLAY" ] && [ -n "$GAIN" ]; then
+  VOL=$(amixer -c "${GAIN%%:*}" sget "${GAIN#*:}" 2>/dev/null | sed -n 's/.*: Capture \([0-9]\+\) \[.*/\1/p' | head -1)
+fi
+back() { [ -n "$VOL" ] && amixer -q -c "${GAIN%%:*}" sset "${GAIN#*:}" "$VOL" 2>/dev/null; }
+trap 'kill $(jobs -p) 2>/dev/null; wait; back; rm -f $F' EXIT; trap 'exit 0' TERM INT
+# The voice and the ears have the RTX 4000 (8 GB) to themselves, the LLM has the RTX 6000s (2026-12-24). By UUID: the card is number 0 for
+# nvidia-smi and 2 for CUDA. It is found by its name; IKURI_GPU= (empty), or no such card: the voice on cuda:1 and the ears on cuda:0, as before.
+G=${IKURI_GPU-$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader | awk -F', ' '/RTX 4000/ {print $1; exit}')}; VG=1; SHARE=()
+if [ -n "$G" ] && nvidia-smi -L | grep -q "$G"; then export CUDA_VISIBLE_DEVICES=$G; VG=0; SHARE=(share=1.5); echo "voice and ears on $G"; else echo "voice on cuda:1, ears on cuda:0"; fi
+$K/voxrs/target/release/voxrs serve $VG 8096 "file:$F,raw" > $T/voice.log 2>&1 &
 # a camera worker that is left over from elsewhere may be looking at the other camera
 if up 8101 && [ "$W" = remote ] && ! curl -s -m 2 http://127.0.0.1:8101/status | grep -q "\"dev\": \"${CAM[1]}\""; then
   echo "remote: a camera worker for another camera is on :8101 (ikuri-down stops it)"; exit 1
@@ -32,7 +44,13 @@ fi
 if ! up 8101; then /nvme/yolo/.venv/bin/python $K/bin/vision.py --port 8101 "${CAM[@]}" >> $K/logs/vision.log 2>&1 & fi
 A=(serve=127.0.0.1:8097 voice=127.0.0.1:8096 "fifo=$F" "mic=$MIC" "book=$T/voices.json" "log=$T/$(date +%Y%m%d-%H%M%S).jsonl")
 [ -n "$L" ] && A+=("lang=$L")
+# languages spoken here: another one needs clear evidence, 1.5 s of speech or more (IKURI_NEAR=en,fr,.. ; empty: all are equal)
+N=${IKURI_NEAR-en,fr,uk,ru}; [ -n "$N" ] && [ -z "$L" ] && A+=("near=$N")
+[ -n "$VOL" ] && A+=("gain=$GAIN")
+# the echo of this room, from one time to the next
+[ "$W" != remote ] && [ -z "$IKURI_PLAY" ] && A+=("room=$T/room.json")
 [ -n "$ECHO" ] && A+=("echo=$ECHO")
+A+=("${SHARE[@]}")   # no LLM on that card: the ears may use more of it
 if [ -n "$IKURI_PLAY" ]; then A+=("play=$IKURI_PLAY" out=sim "sim=${IKURI_ROOM:-$S/data/talk/room3.f32}"); else A+=("out=$OUT"); fi
 $S/bin/voxrs-live live $S/models/packed $S/models/DiCoW_v3_3_large/tokenizer.json mic 0 "${A[@]}" & E=$!
 if [ "$W" = remote ]; then
