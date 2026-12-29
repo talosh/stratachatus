@@ -360,7 +360,7 @@ fn btw_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme) {
 fn pending_lines<'a>(lines: &mut Vec<Line<'a>>, app: &App, theme: &Theme, width: u16) {
     subagent_status_lines(lines, app, theme);
     btw_lines(lines, app, theme);
-    if let Some(heard) = app.live.pending() {
+    if let Some(heard) = app.voice.pending() {
         if lines.last().is_some_and(|l| l.width() > 0) {
             lines.push(Line::raw(""));
         }

@@ -709,7 +709,7 @@ pub struct LiveConfig {
     pub url: String,
     /// Greet the room at the start of a new chat.
     pub greet: bool,
-    /// Replaces the text that tells the model how speech arrives (`live::NOTE`).
+    /// Replaces the text that tells the model how speech arrives (`voice::NOTE`).
     pub note: String,
     /// Most thinking tokens for a reaction while people are still talking (0: as the thinking level says).
     pub quick_thinking: u32,

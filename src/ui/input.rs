@@ -127,7 +127,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     };
     let hint_style = Style::default().fg(theme.border);
     let mut footer = Vec::new();
-    if let Some((badge, on)) = app.live.badge() {
+    if let Some((badge, on)) = app.voice.badge() {
         let color = if on { theme.tool_ok } else { theme.tool_denied };
         footer.push(Span::styled(badge, Style::default().fg(color)));
         footer.push(Span::styled(" · /live  ", hint_style));

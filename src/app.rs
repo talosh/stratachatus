@@ -153,7 +153,7 @@ pub struct App {
     /// request (after the current tool results) instead of waiting.
     pub steer_input: Vec<String>,
     /// Live voice: what is heard (see `crate::app_live`).
-    pub live: crate::live::Live,
+    pub voice: crate::voice::Live,
     /// The /btw panel, if open.
     pub btw: Option<crate::app_btw::Btw>,
     pub btw_seq: u64,
@@ -522,7 +522,7 @@ impl App {
             turn_tasks: tokio::task::JoinSet::new(),
             queued_input: Vec::new(),
             steer_input: Vec::new(),
-            live: Default::default(),
+            voice: Default::default(),
             btw: None,
             btw_seq: 0,
             permission_queue: std::collections::VecDeque::new(),
@@ -850,7 +850,7 @@ impl App {
             }
         }
 
-        self.live.quick = input.ends_with(crate::live::MORE);
+        self.voice.quick = input.ends_with(crate::voice::MORE);
         self.turn_ultrathink = crate::thinking::wants_ultrathink(&input);
         if self.turn_ultrathink && self.thinking_level != crate::thinking::Level::Max {
             self.messages.push(ChatEntry::System(
@@ -889,7 +889,7 @@ impl App {
 
         self.messages.push(shown);
         // Spoken words are in the model's context already: what else is sent goes after them.
-        let live = std::mem::take(&mut self.live.sending);
+        let live = std::mem::take(&mut self.voice.sending);
         let mut content = match recalled {
             Some(block) if live => format!("{input}\n\n{}", block.trim_end()),
             Some(block) => format!("{}\n\n{input}", block.trim_end()),
@@ -1729,7 +1729,7 @@ impl App {
     /// Alt+Enter messages as user turns.
     pub fn inject_steer(&mut self) {
         for text in std::mem::take(&mut self.steer_input) {
-            self.live.quick = text.ends_with(crate::live::MORE);
+            self.voice.quick = text.ends_with(crate::voice::MORE);
             self.messages.push(ChatEntry::User(text.clone()));
             self.conversation.push(Message {
                 role: "user".into(),

@@ -1728,7 +1728,7 @@ impl App {
         }
         if !self.config.context.auto_compact
             || self.compaction.is_some()
-            || self.live.talking()
+            || self.voice.talking()
             || self.warming
             || self.memory_checkpoint.is_some()
             || self.subagents_pending > 0
